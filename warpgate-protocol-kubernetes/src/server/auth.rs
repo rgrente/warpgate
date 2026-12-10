@@ -206,7 +206,9 @@ pub async fn authorize_kubernetes_target(
     session_id: UserSessionId,
     services: &Services,
 ) -> poem::Result<TargetAuthorization<TargetKubernetesOptions>> {
-    if warpgate_common::authzen::deny_uncovered_protocols() {
+    if warpgate_common::authzen::deny_uncovered_protocols()
+        && !warpgate_core::approvals::protocol_authzen_active()
+    {
         return Err(poem::Error::from_status(poem::http::StatusCode::FORBIDDEN));
     }
 
@@ -216,7 +218,25 @@ pub async fn authorize_kubernetes_target(
     // factor on top of the transport identity; otherwise use the identity directly.
     let identity =
         authorize_kubernetes_identity(services, user, client_ip, &target.name, session_id).await?;
-    authorize_k8s_target(services.config_provider.as_ref(), target, &identity).await
+    let authorization =
+        authorize_k8s_target(services.config_provider.as_ref(), target, &identity).await?;
+
+    match warpgate_core::approvals::evaluate_protocol_authzen(
+        &services.db,
+        session_id,
+        &authorization.target().name,
+        authorization.target().id,
+        warpgate_common::Protocol::Kubernetes,
+        user.id,
+    )
+    .await
+    {
+        warpgate_core::approvals::ProtocolAuthzenOutcome::Disabled
+        | warpgate_core::approvals::ProtocolAuthzenOutcome::Allowed => Ok(authorization),
+        warpgate_core::approvals::ProtocolAuthzenOutcome::Denied => {
+            Err(poem::Error::from_status(poem::http::StatusCode::FORBIDDEN))
+        }
+    }
 }
 
 /// For joining a session another node admitted. Re-checks roles but skips the
@@ -226,7 +246,9 @@ pub async fn authorize_kubernetes_join(
     target: Target,
     services: &Services,
 ) -> poem::Result<TargetAuthorization<TargetKubernetesOptions>> {
-    if warpgate_common::authzen::deny_uncovered_protocols() {
+    if warpgate_common::authzen::deny_uncovered_protocols()
+        || warpgate_core::approvals::protocol_authzen_active()
+    {
         return Err(poem::Error::from_status(poem::http::StatusCode::FORBIDDEN));
     }
 

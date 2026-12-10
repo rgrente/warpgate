@@ -25,11 +25,13 @@ use warpgate_db_entities::{Parameters, SessionApprovalRequest};
 use crate::auth_state_store::TIMEOUT;
 use crate::helpers::i64_seconds_to_duration;
 
+pub mod authzen;
 mod gate;
 mod self_approval;
 mod subject;
 mod wait;
 
+pub use authzen::{ProtocolAuthzenOutcome, evaluate_protocol_authzen, protocol_authzen_active};
 pub use gate::*;
 pub(crate) use self_approval::*;
 use subject::*;
@@ -93,6 +95,20 @@ pub async fn fresh_ssh_authzen_subject(
     target: &str,
     expected_user_id: UserId,
 ) -> Result<Option<AuthzenSubject>, WarpgateError> {
+    fresh_protocol_authzen_subject(db, session_id, target, Protocol::Ssh, expected_user_id).await
+}
+
+/// Returns the verified OIDC projection from the exact web approval consumed by
+/// this session for this target and protocol. Remembered approvals, tickets,
+/// admin approvals, other protocols and stale ID-token projections deliberately
+/// do not satisfy this lookup.
+pub async fn fresh_protocol_authzen_subject(
+    db: &DatabaseConnection,
+    session_id: UserSessionId,
+    target: &str,
+    protocol: Protocol,
+    expected_user_id: UserId,
+) -> Result<Option<AuthzenSubject>, WarpgateError> {
     use SessionApprovalRequest::{ApprovalRequestStatus, Column};
 
     let Some(row) = SessionApprovalRequest::Entity::find()
@@ -100,7 +116,7 @@ pub async fn fresh_ssh_authzen_subject(
         .filter(Column::UserId.eq(expected_user_id))
         .filter(Column::Kind.eq(warpgate_common::auth::ApprovalKind::User))
         .filter(Column::Target.eq(target))
-        .filter(Column::Protocol.eq(Protocol::Ssh.to_string()))
+        .filter(Column::Protocol.eq(protocol.to_string()))
         .filter(Column::TicketId.is_null())
         .filter(Column::Status.eq(ApprovalRequestStatus::Approved))
         .filter(Column::ConsumedAt.is_not_null())
