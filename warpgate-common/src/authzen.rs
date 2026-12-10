@@ -4,8 +4,9 @@
 //! made. Callers provide a typed target and protocol; the private wire
 //! projection preserves the existing per-protocol policy resource names.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue};
@@ -120,10 +121,10 @@ impl AuthzenTargetVocabulary {
         &self.resource_type
     }
 
-    fn protocol_default(protocol: Protocol) -> Self {
+    fn protocol_default(_protocol: Protocol) -> Self {
         Self {
             action: AuthzenAction("connect".to_owned()),
-            resource_type: AuthzenResourceType(resource_kind(protocol).to_owned()),
+            resource_type: AuthzenResourceType("target".to_owned()),
         }
     }
 }
@@ -562,6 +563,225 @@ pub fn validate_resource_search_endpoint(
     Ok(())
 }
 
+/// Environment variable names for one AuthZEN protocol or shared configuration.
+#[derive(Clone, Copy, Debug)]
+pub struct AuthzenEnvKeys {
+    pub endpoint: &'static str,
+    pub bearer: &'static str,
+    pub model_header: &'static str,
+    pub model_id: &'static str,
+    pub allow_insecure_http: &'static str,
+    pub required: &'static str,
+    pub search_endpoint: Option<&'static str>,
+    pub action: &'static str,
+    pub resource_type: &'static str,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum AuthzenEnvConfigError {
+    #[error("incomplete AuthZEN configuration")]
+    Incomplete,
+    #[error("invalid AuthZEN endpoint")]
+    InvalidEndpoint,
+    #[error("invalid AuthZEN client configuration")]
+    InvalidClient,
+    #[error("invalid AuthZEN insecure-HTTP opt-in")]
+    InvalidInsecureHttpOptIn,
+    #[error("invalid AuthZEN required-mode value")]
+    InvalidRequired,
+    #[error("invalid AuthZEN environment value")]
+    InvalidEnvironment,
+    #[error("invalid AuthZEN Resource Search endpoint")]
+    InvalidSearchEndpoint,
+    #[error("invalid AuthZEN vocabulary")]
+    InvalidVocabulary,
+    #[error("missing AuthZEN Resource Search endpoint")]
+    MissingSearchEndpoint,
+}
+
+#[derive(Clone, Debug)]
+pub struct AuthzenEnvConfig {
+    pub endpoint: Url,
+    pub search_endpoint: Option<Url>,
+    pub bearer: String,
+    pub model: Option<(String, String)>,
+    pub vocabulary: AuthzenTargetVocabulary,
+}
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct ClientPoolKey {
+    endpoint: String,
+    bearer: String,
+    model: Option<(String, String)>,
+}
+
+static CLIENT_POOL: OnceLock<Mutex<HashMap<ClientPoolKey, Arc<AuthzenClient>>>> = OnceLock::new();
+
+impl AuthzenEnvConfig {
+    pub fn from_env(
+        keys: &AuthzenEnvKeys,
+        require_search_when_required: bool,
+    ) -> Result<Option<Self>, AuthzenEnvConfigError> {
+        Self::from_os_environment(keys, require_search_when_required, |name| {
+            std::env::var_os(name)
+        })
+    }
+
+    pub fn from_os_environment(
+        keys: &AuthzenEnvKeys,
+        require_search_when_required: bool,
+        mut get: impl FnMut(&str) -> Option<std::ffi::OsString>,
+    ) -> Result<Option<Self>, AuthzenEnvConfigError> {
+        let mut names = vec![
+            keys.endpoint,
+            keys.bearer,
+            keys.model_header,
+            keys.model_id,
+            keys.allow_insecure_http,
+            keys.required,
+            keys.action,
+            keys.resource_type,
+        ];
+        if let Some(search) = keys.search_endpoint {
+            names.push(search);
+        }
+        let mut values = HashMap::new();
+        for name in names {
+            if let Some(raw) = get(name) {
+                let value = raw
+                    .into_string()
+                    .map_err(|_| AuthzenEnvConfigError::InvalidEnvironment)?;
+                values.insert(name, value);
+            }
+        }
+        Self::parse(keys, require_search_when_required, |name| {
+            values.get(name).cloned()
+        })
+    }
+
+    pub fn parse(
+        keys: &AuthzenEnvKeys,
+        require_search_when_required: bool,
+        mut get: impl FnMut(&str) -> Option<String>,
+    ) -> Result<Option<Self>, AuthzenEnvConfigError> {
+        let endpoint = get(keys.endpoint);
+        let bearer = get(keys.bearer);
+        let model_header = get(keys.model_header);
+        let model_id = get(keys.model_id);
+        let search_endpoint = keys.search_endpoint.and_then(&mut get);
+        let action = get(keys.action);
+        let resource_type = get(keys.resource_type);
+        let required = match get(keys.required).as_deref() {
+            None | Some("false") => false,
+            Some("true") => true,
+            Some(_) => return Err(AuthzenEnvConfigError::InvalidRequired),
+        };
+        let allow_insecure_http = match get(keys.allow_insecure_http).as_deref() {
+            None => false,
+            Some("true") => true,
+            Some(_) => return Err(AuthzenEnvConfigError::InvalidInsecureHttpOptIn),
+        };
+
+        if endpoint.is_none()
+            && bearer.is_none()
+            && model_header.is_none()
+            && model_id.is_none()
+            && search_endpoint.is_none()
+            && action.is_none()
+            && resource_type.is_none()
+            && !allow_insecure_http
+        {
+            return if required {
+                Err(AuthzenEnvConfigError::Incomplete)
+            } else {
+                Ok(None)
+            };
+        }
+        let (Some(endpoint), Some(bearer)) = (endpoint, bearer) else {
+            return Err(AuthzenEnvConfigError::Incomplete);
+        };
+        let model = match (model_header, model_id) {
+            (None, None) => None,
+            (Some(header), Some(id)) => Some((header, id)),
+            _ => return Err(AuthzenEnvConfigError::Incomplete),
+        };
+        let endpoint = endpoint
+            .parse::<Url>()
+            .map_err(|_| AuthzenEnvConfigError::InvalidEndpoint)?;
+        let permitted_scheme =
+            endpoint.scheme() == "https" || (allow_insecure_http && endpoint.scheme() == "http");
+        if !permitted_scheme
+            || endpoint.host_str().is_none()
+            || !endpoint.username().is_empty()
+            || endpoint.password().is_some()
+            || endpoint.fragment().is_some()
+        {
+            return Err(AuthzenEnvConfigError::InvalidEndpoint);
+        }
+        let search_endpoint = search_endpoint
+            .map(|value| {
+                value
+                    .parse::<Url>()
+                    .map_err(|_| AuthzenEnvConfigError::InvalidSearchEndpoint)
+            })
+            .transpose()?;
+        if require_search_when_required && required && search_endpoint.is_none() {
+            return Err(AuthzenEnvConfigError::MissingSearchEndpoint);
+        }
+        if let Some(search_endpoint) = &search_endpoint {
+            validate_resource_search_endpoint(&endpoint, search_endpoint)
+                .map_err(|_| AuthzenEnvConfigError::InvalidSearchEndpoint)?;
+        }
+        let vocabulary = AuthzenTargetVocabulary::new(
+            action.unwrap_or_else(|| "connect".to_owned()),
+            resource_type.unwrap_or_else(|| "target".to_owned()),
+        )
+        .map_err(|_| AuthzenEnvConfigError::InvalidVocabulary)?;
+        Ok(Some(Self {
+            endpoint,
+            search_endpoint,
+            bearer,
+            model,
+            vocabulary,
+        }))
+    }
+
+    pub fn client(&self) -> Result<Arc<AuthzenClient>, AuthzenEnvConfigError> {
+        let key = ClientPoolKey {
+            endpoint: self.endpoint.as_str().to_owned(),
+            bearer: self.bearer.clone(),
+            model: self.model.clone(),
+        };
+        let pool = CLIENT_POOL.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = pool.lock()
+            && let Some(cached) = guard.get(&key)
+        {
+            return Ok(Arc::clone(cached));
+        }
+
+        let client = AuthzenClient::new(
+            self.endpoint.clone(),
+            &self.bearer,
+            AuthzenTimeouts {
+                request: Duration::from_secs(5),
+                connect: Duration::from_secs(2),
+            },
+        )
+        .map_err(|_| AuthzenEnvConfigError::InvalidClient)?;
+        let client = match &self.model {
+            Some((header, id)) => client
+                .with_model_id_header(header, id)
+                .map_err(|_| AuthzenEnvConfigError::InvalidClient)?,
+            None => client,
+        };
+        let client = Arc::new(client);
+        if let Ok(mut guard) = pool.lock() {
+            guard.insert(key, Arc::clone(&client));
+        }
+        Ok(client)
+    }
+}
+
 async fn checked_json_body(mut response: reqwest::Response) -> Result<Vec<u8>, AuthzenClientError> {
     if response.status() != reqwest::StatusCode::OK {
         return Err(AuthzenClientError::HttpStatus(response.status()));
@@ -658,20 +878,23 @@ impl<'a> From<&'a AuthzenDecisionRequest> for EvaluationRequest<'a> {
             resource: Resource {
                 id: decision.resource.target_id,
                 kind: decision.vocabulary.resource_type().as_str(),
+                properties: ResourceProperties {
+                    protocol: protocol_name(decision.resource.protocol),
+                },
             },
         }
     }
 }
 
-const fn resource_kind(protocol: Protocol) -> &'static str {
+pub const fn protocol_name(protocol: Protocol) -> &'static str {
     match protocol {
-        Protocol::Http => "http_target",
-        Protocol::Ssh => "ssh_target",
-        Protocol::MySql => "mysql_target",
-        Protocol::Postgres => "postgres_target",
-        Protocol::Kubernetes => "kubernetes_target",
-        Protocol::Vnc => "vnc_target",
-        Protocol::Rdp => "rdp_target",
+        Protocol::Http => "http",
+        Protocol::Ssh => "ssh",
+        Protocol::MySql => "mysql",
+        Protocol::Postgres => "postgres",
+        Protocol::Kubernetes => "kubernetes",
+        Protocol::Vnc => "vnc",
+        Protocol::Rdp => "rdp",
     }
 }
 
@@ -699,6 +922,12 @@ struct Resource<'a> {
     id: Uuid,
     #[serde(rename = "type")]
     kind: &'a str,
+    properties: ResourceProperties,
+}
+
+#[derive(Serialize)]
+struct ResourceProperties {
+    protocol: &'static str,
 }
 
 #[derive(Serialize)]
@@ -978,8 +1207,11 @@ mod tests {
                 },
                 "action": { "name": "connect" },
                 "resource": {
-                    "type": "http_target",
-                    "id": "8d6e5de4-305f-4ade-b76b-2aa92645bdaa"
+                    "type": "target",
+                    "id": "8d6e5de4-305f-4ade-b76b-2aa92645bdaa",
+                    "properties": {
+                        "protocol": "http"
+                    }
                 }
             })
         );
@@ -988,19 +1220,20 @@ mod tests {
     #[test]
     fn every_protocol_mode_has_an_explicit_resource_namespace() {
         let modes = [
-            (Protocol::Http, "http_target"),
-            (Protocol::Ssh, "ssh_target"),
-            (Protocol::MySql, "mysql_target"),
-            (Protocol::Postgres, "postgres_target"),
-            (Protocol::Kubernetes, "kubernetes_target"),
-            (Protocol::Vnc, "vnc_target"),
-            (Protocol::Rdp, "rdp_target"),
+            (Protocol::Http, "http"),
+            (Protocol::Ssh, "ssh"),
+            (Protocol::MySql, "mysql"),
+            (Protocol::Postgres, "postgres"),
+            (Protocol::Kubernetes, "kubernetes"),
+            (Protocol::Vnc, "vnc"),
+            (Protocol::Rdp, "rdp"),
         ];
 
-        for (protocol, expected) in modes {
+        for (protocol, expected_protocol) in modes {
             let request = decision(Uuid::nil(), protocol);
             let projection = serde_json::to_value(EvaluationRequest::from(&request)).unwrap();
-            assert_eq!(projection["resource"]["type"], expected);
+            assert_eq!(projection["resource"]["type"], "target");
+            assert_eq!(projection["resource"]["properties"]["protocol"], expected_protocol);
         }
     }
 
@@ -1010,7 +1243,8 @@ mod tests {
         let projection = serde_json::to_value(EvaluationRequest::from(&request)).unwrap();
 
         assert_eq!(projection["action"], json!({ "name": "connect" }));
-        assert_eq!(projection["resource"]["type"], "ssh_target");
+        assert_eq!(projection["resource"]["type"], "target");
+        assert_eq!(projection["resource"]["properties"]["protocol"], "ssh");
         assert!(projection.get("context").is_none());
     }
 
@@ -1098,8 +1332,11 @@ mod tests {
                 },
                 "action": { "name": "connect" },
                 "resource": {
-                    "type": "ssh_target",
-                    "id": "8d6e5de4-305f-4ade-b76b-2aa92645bdaa"
+                    "type": "target",
+                    "id": "8d6e5de4-305f-4ade-b76b-2aa92645bdaa",
+                    "properties": {
+                        "protocol": "ssh"
+                    }
                 }
             })
         );

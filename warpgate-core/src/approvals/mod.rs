@@ -109,9 +109,26 @@ pub async fn fresh_protocol_authzen_subject(
     protocol: Protocol,
     expected_user_id: UserId,
 ) -> Result<Option<AuthzenSubject>, WarpgateError> {
+    fresh_protocol_authzen_subject_with_ttl(db, session_id, target, protocol, expected_user_id, None)
+        .await
+}
+
+/// Like [`fresh_protocol_authzen_subject`], but for non-SSH native protocols
+/// (`MySql`, `Postgres`, `Kubernetes`, `Rdp`, `Vnc`) optionally allows reusing a
+/// recently consumed user approval for the exact `(user_id, target, protocol)`
+/// within `approval_ttl` as long as its verified OIDC claims have not expired.
+/// SSH always remains strict one-shot on `session_id`.
+pub async fn fresh_protocol_authzen_subject_with_ttl(
+    db: &DatabaseConnection,
+    session_id: UserSessionId,
+    target: &str,
+    protocol: Protocol,
+    expected_user_id: UserId,
+    approval_ttl: Option<Duration>,
+) -> Result<Option<AuthzenSubject>, WarpgateError> {
     use SessionApprovalRequest::{ApprovalRequestStatus, Column};
 
-    let Some(row) = SessionApprovalRequest::Entity::find()
+    if let Some(row) = SessionApprovalRequest::Entity::find()
         .filter(Column::SessionId.eq(session_id))
         .filter(Column::UserId.eq(expected_user_id))
         .filter(Column::Kind.eq(warpgate_common::auth::ApprovalKind::User))
@@ -122,30 +139,60 @@ pub async fn fresh_protocol_authzen_subject(
         .filter(Column::ConsumedAt.is_not_null())
         .one(db)
         .await?
-    else {
+    {
+        return Ok(extract_unexpired_subject(row));
+    }
+
+    if protocol == Protocol::Ssh {
+        return Ok(None);
+    }
+    let Some(ttl) = approval_ttl else {
         return Ok(None);
     };
 
+    let now = OffsetDateTime::now_utc();
+    #[allow(clippy::cast_possible_wrap)]
+    let cutoff = now - time::Duration::seconds(ttl.as_secs() as i64);
+
+    let mut rows = SessionApprovalRequest::Entity::find()
+        .filter(Column::UserId.eq(expected_user_id))
+        .filter(Column::Kind.eq(warpgate_common::auth::ApprovalKind::User))
+        .filter(Column::Target.eq(target))
+        .filter(Column::Protocol.eq(protocol.to_string()))
+        .filter(Column::TicketId.is_null())
+        .filter(Column::Status.eq(ApprovalRequestStatus::Approved))
+        .filter(Column::ConsumedAt.is_not_null())
+        .filter(Column::ConsumedAt.gte(cutoff))
+        .all(db)
+        .await?;
+
+    rows.sort_by(|a, b| b.consumed_at.cmp(&a.consumed_at));
+    for row in rows {
+        if let Some(subject) = extract_unexpired_subject(row) {
+            return Ok(Some(subject));
+        }
+    }
+    Ok(None)
+}
+
+fn extract_unexpired_subject(row: SessionApprovalRequest::Model) -> Option<AuthzenSubject> {
     let (Some(issuer), Some(sub), Some(groups), Some(expires_at)) = (
         row.oidc_issuer,
         row.oidc_subject,
         row.oidc_groups,
         row.oidc_expires_at,
     ) else {
-        return Ok(None);
+        return None;
     };
     if expires_at <= OffsetDateTime::now_utc() {
-        return Ok(None);
+        return None;
     }
-    let Ok(groups) = serde_json::from_value::<Vec<String>>(groups) else {
-        return Ok(None);
-    };
-
-    Ok(Some(AuthzenSubject {
+    let groups = serde_json::from_value::<Vec<String>>(groups).ok()?;
+    Some(AuthzenSubject {
         issuer,
         sub,
         groups,
-    }))
+    })
 }
 
 /// Returns the verified OIDC projection from the fresh, untargeted web-user

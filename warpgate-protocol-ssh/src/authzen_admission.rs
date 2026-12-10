@@ -1,12 +1,10 @@
 use std::collections::HashSet;
-use std::time::Duration;
 
-use url::Url;
 use uuid::Uuid;
 use warpgate_common::auth::AuthStateUserInfo;
 use warpgate_common::authzen::{
-    AuthzenClient, AuthzenDecisionRequest, AuthzenResourceSearchRequest,
-    AuthzenTargetVocabulary, AuthzenTimeouts, validate_resource_search_endpoint,
+    AuthzenDecisionRequest, AuthzenEnvConfig, AuthzenEnvConfigError, AuthzenEnvKeys,
+    AuthzenResourceSearchRequest,
 };
 use warpgate_common::helpers::logging::format_related_ids;
 use warpgate_common::{Protocol, TargetId, UserId, UserSessionId};
@@ -25,28 +23,26 @@ const SEARCH_ENDPOINT_ENV: &str = "WARPGATE_SSH_AUTHZEN_RESOURCE_SEARCH_ENDPOINT
 const ACTION_ENV: &str = "WARPGATE_SSH_AUTHZEN_ACTION";
 const RESOURCE_TYPE_ENV: &str = "WARPGATE_SSH_AUTHZEN_RESOURCE_TYPE";
 
+const ENV_KEYS: AuthzenEnvKeys = AuthzenEnvKeys {
+    endpoint: ENDPOINT_ENV,
+    bearer: BEARER_ENV,
+    model_header: MODEL_HEADER_ENV,
+    model_id: MODEL_ID_ENV,
+    allow_insecure_http: ALLOW_INSECURE_HTTP_ENV,
+    required: REQUIRED_ENV,
+    search_endpoint: Some(SEARCH_ENDPOINT_ENV),
+    action: ACTION_ENV,
+    resource_type: RESOURCE_TYPE_ENV,
+};
+
 const SEARCH_PAGE_LIMIT: u64 = 100;
 const SEARCH_MAX_PAGES: usize = 10;
 const SEARCH_MAX_RESULTS: usize = 1_000;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ConfigError {
-    #[error("incomplete AuthZEN SSH configuration")]
-    Incomplete,
-    #[error("invalid AuthZEN SSH endpoint")]
-    InvalidEndpoint,
-    #[error("invalid AuthZEN SSH client configuration")]
-    InvalidClient,
-    #[error("invalid AuthZEN SSH insecure-HTTP opt-in")]
-    InvalidInsecureHttpOptIn,
-    #[error("invalid AuthZEN SSH required-mode value")]
-    InvalidRequired,
-    #[error("invalid AuthZEN SSH environment value")]
-    InvalidEnvironment,
-    #[error("invalid AuthZEN SSH Resource Search endpoint")]
-    InvalidSearchEndpoint,
-    #[error("invalid AuthZEN SSH vocabulary")]
-    InvalidVocabulary,
+    #[error(transparent)]
+    Env(#[from] AuthzenEnvConfigError),
     #[error("missing AuthZEN SSH Resource Search endpoint")]
     MissingSearchEndpoint,
     #[error("verified AuthZEN SSH menu identity is unavailable")]
@@ -59,14 +55,6 @@ pub(crate) enum ConfigError {
     InvalidSearchTargetId,
 }
 
-struct Config {
-    endpoint: Url,
-    search_endpoint: Option<Url>,
-    bearer: String,
-    model: Option<(String, String)>,
-    vocabulary: AuthzenTargetVocabulary,
-}
-
 /// Identifies which consumed browser approval an authenticated SSH session may
 /// use. Keeping this on the session prevents a menu approval from silently
 /// becoming target-bound (or vice versa) later in the connection lifecycle.
@@ -76,134 +64,8 @@ pub(crate) enum SessionProofKind {
     UntargetedMenu,
 }
 
-impl Config {
-    fn from_env() -> Result<Option<Self>, ConfigError> {
-        Self::from_os_environment(|name| std::env::var_os(name))
-    }
-
-    fn from_os_environment(
-        mut get: impl FnMut(&str) -> Option<std::ffi::OsString>,
-    ) -> Result<Option<Self>, ConfigError> {
-        let names = [
-            ENDPOINT_ENV,
-            BEARER_ENV,
-            MODEL_HEADER_ENV,
-            MODEL_ID_ENV,
-            ALLOW_INSECURE_HTTP_ENV,
-            REQUIRED_ENV,
-            SEARCH_ENDPOINT_ENV,
-            ACTION_ENV,
-            RESOURCE_TYPE_ENV,
-        ];
-        let mut values = std::collections::HashMap::new();
-        for name in names {
-            if let Some(value) = get(name) {
-                values.insert(
-                    name,
-                    value
-                        .into_string()
-                        .map_err(|_| ConfigError::InvalidEnvironment)?,
-                );
-            }
-        }
-        Self::parse(|name| values.get(name).cloned())
-    }
-
-    /// Parse the same values used by production. Keeping the lookup injectable
-    /// lets tests exercise this parser without mutating the process environment.
-    fn parse(mut get: impl FnMut(&str) -> Option<String>) -> Result<Option<Self>, ConfigError> {
-        let endpoint = get(ENDPOINT_ENV);
-        let bearer = get(BEARER_ENV);
-        let model_header = get(MODEL_HEADER_ENV);
-        let model_id = get(MODEL_ID_ENV);
-        let search_endpoint = get(SEARCH_ENDPOINT_ENV);
-        let action = get(ACTION_ENV);
-        let resource_type = get(RESOURCE_TYPE_ENV);
-        let required = match get(REQUIRED_ENV).as_deref() {
-            None | Some("false") => false,
-            Some("true") => true,
-            Some(_) => return Err(ConfigError::InvalidRequired),
-        };
-        let allow_insecure_http = match get(ALLOW_INSECURE_HTTP_ENV).as_deref() {
-            None => false,
-            Some("true") => true,
-            Some(_) => return Err(ConfigError::InvalidInsecureHttpOptIn),
-        };
-
-        if endpoint.is_none()
-            && bearer.is_none()
-            && model_header.is_none()
-            && model_id.is_none()
-            && search_endpoint.is_none()
-            && action.is_none()
-            && resource_type.is_none()
-            && !allow_insecure_http
-        {
-            return if required { Err(ConfigError::Incomplete) } else { Ok(None) };
-        }
-        let (Some(endpoint), Some(bearer)) = (endpoint, bearer) else {
-            return Err(ConfigError::Incomplete);
-        };
-        let model = match (model_header, model_id) {
-            (None, None) => None,
-            (Some(header), Some(id)) => Some((header, id)),
-            _ => return Err(ConfigError::Incomplete),
-        };
-        let endpoint = endpoint
-            .parse::<Url>()
-            .map_err(|_| ConfigError::InvalidEndpoint)?;
-        let permitted_scheme = endpoint.scheme() == "https"
-            || (allow_insecure_http && endpoint.scheme() == "http");
-        if !permitted_scheme
-            || endpoint.host_str().is_none()
-            || !endpoint.username().is_empty()
-            || endpoint.password().is_some()
-            || endpoint.fragment().is_some()
-        {
-            return Err(ConfigError::InvalidEndpoint);
-        }
-        let search_endpoint = search_endpoint
-            .map(|value| {
-                value
-                    .parse::<Url>()
-                    .map_err(|_| ConfigError::InvalidSearchEndpoint)
-            })
-            .transpose()?;
-        if let Some(search_endpoint) = &search_endpoint {
-            validate_resource_search_endpoint(&endpoint, search_endpoint)
-                .map_err(|_| ConfigError::InvalidSearchEndpoint)?;
-        }
-        let vocabulary = AuthzenTargetVocabulary::new(
-            action.unwrap_or_else(|| "connect".to_owned()),
-            resource_type.unwrap_or_else(|| "ssh_target".to_owned()),
-        )
-        .map_err(|_| ConfigError::InvalidVocabulary)?;
-        Ok(Some(Self {
-            endpoint,
-            search_endpoint,
-            bearer,
-            model,
-            vocabulary,
-        }))
-    }
-
-    fn client(&self) -> Result<AuthzenClient, ConfigError> {
-        let client = AuthzenClient::new(
-            self.endpoint.clone(),
-            &self.bearer,
-            AuthzenTimeouts {
-                request: Duration::from_secs(5),
-                connect: Duration::from_secs(2),
-            },
-        )
-        .map_err(|_| ConfigError::InvalidClient)?;
-        match &self.model {
-            Some((header, id)) => client
-                .with_model_id_header(header, id)
-                .map_err(|_| ConfigError::InvalidClient),
-            None => Ok(client),
-        }
-    }
+fn load_config() -> Result<Option<AuthzenEnvConfig>, ConfigError> {
+    AuthzenEnvConfig::from_env(&ENV_KEYS, false).map_err(ConfigError::from)
 }
 
 /// Search the SSH resources visible to the exact fresh untargeted approval
@@ -215,7 +77,7 @@ pub(crate) async fn authorized_menu_target_ids(
     session_id: UserSessionId,
     expected_user_id: UserId,
 ) -> Result<Option<HashSet<TargetId>>, ConfigError> {
-    let Some(config) = Config::from_env()? else {
+    let Some(config) = load_config()? else {
         return Ok(None);
     };
     search_menu_target_ids(db, session_id, expected_user_id, &config)
@@ -227,7 +89,7 @@ async fn search_menu_target_ids(
     db: &sea_orm::DatabaseConnection,
     session_id: UserSessionId,
     expected_user_id: UserId,
-    config: &Config,
+    config: &AuthzenEnvConfig,
 ) -> Result<HashSet<TargetId>, ConfigError> {
     let endpoint = config
         .search_endpoint
@@ -276,7 +138,7 @@ pub async fn allows(
     target_name: &str,
     user: &AuthStateUserInfo,
 ) -> bool {
-    let outcome = match Config::from_env() {
+    let outcome = match load_config() {
         Ok(None) => return true,
         Ok(Some(config)) => config,
         Err(error) => {
@@ -318,7 +180,7 @@ pub(crate) async fn allows_menu_selection(
     target_name: &str,
     user: &AuthStateUserInfo,
 ) -> bool {
-    let config = match Config::from_env() {
+    let config = match load_config() {
         Ok(None) => return true,
         Ok(Some(config)) => config,
         Err(error) => {
@@ -343,7 +205,7 @@ pub(crate) async fn allows_menu_selection(
 /// Malformed and required-but-unconfigured settings count as active so callers
 /// fail closed; only a wholly disabled configuration preserves legacy flow.
 pub(crate) fn menu_admission_checks_required() -> bool {
-    !matches!(Config::from_env(), Ok(None))
+    !matches!(load_config(), Ok(None))
 }
 
 async fn evaluate_menu_with_config(
@@ -351,7 +213,7 @@ async fn evaluate_menu_with_config(
     session_id: UserSessionId,
     target_id: Uuid,
     expected_user_id: UserId,
-    config: &Config,
+    config: &AuthzenEnvConfig,
 ) -> Result<bool, &'static str> {
     let subject = fresh_untargeted_ssh_session_subject(db, session_id, expected_user_id)
         .await
@@ -380,7 +242,7 @@ async fn evaluate_menu_with_config(
 /// Untargeted authentication is supported only with a complete menu-search
 /// configuration. The actual proof and search are checked after authentication.
 pub fn allows_untargeted_login() -> bool {
-    match Config::from_env() {
+    match load_config() {
         Ok(None) => true,
         Ok(Some(config)) => config.search_endpoint.is_some(),
         Err(_) => false,
@@ -391,7 +253,7 @@ pub fn allows_untargeted_login() -> bool {
 /// required by this POC. This check is intentionally usable before ticket
 /// authorization, because that operation consumes one of the ticket's uses.
 pub fn allows_ticket_login() -> bool {
-    unsupported_path_allowed(Config::from_env())
+    unsupported_path_allowed(load_config())
 }
 
 /// Browser SSH uses a separate authentication/session lifecycle and cannot
@@ -399,17 +261,17 @@ pub fn allows_ticket_login() -> bool {
 /// this unsupported path available only when SSH AuthZEN is wholly disabled;
 /// partial and malformed configuration must fail closed too.
 pub fn allows_browser_clients() -> bool {
-    unsupported_path_allowed(Config::from_env())
+    unsupported_path_allowed(load_config())
 }
 
 /// Remembered approvals cannot provide the fresh, per-session OIDC projection
 /// required for SSH AuthZEN evaluation. Malformed configuration is treated as
 /// enabled here so it fails closed instead of falling back to the cache.
 pub fn allows_remembered_web_approval() -> bool {
-    matches!(Config::from_env(), Ok(None))
+    matches!(load_config(), Ok(None))
 }
 
-fn unsupported_path_allowed(config: Result<Option<Config>, ConfigError>) -> bool {
+fn unsupported_path_allowed(config: Result<Option<AuthzenEnvConfig>, ConfigError>) -> bool {
     matches!(config, Ok(None))
 }
 
@@ -419,7 +281,7 @@ async fn evaluate_with_config(
     target_id: Uuid,
     target_name: &str,
     expected_user_id: warpgate_common::UserId,
-    config: Config,
+    config: AuthzenEnvConfig,
 ) -> Result<bool, &'static str> {
     let client = match config.client() {
         Ok(client) => client,
@@ -494,7 +356,9 @@ mod tests {
     use time::OffsetDateTime;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+    use url::Url;
     use warpgate_common::auth::{ApprovalKind, ApprovalScope};
+    use warpgate_common::authzen::AuthzenTargetVocabulary;
     use warpgate_common::{NodeId, Protocol, UserId};
     use warpgate_db_entities::Parameters::{ConfigMigrationValues, set_config_migration_values};
     use warpgate_db_entities::SessionApprovalRequest::{self, ApprovalRequestStatus};
@@ -512,12 +376,12 @@ mod tests {
             if let Some(value) = opt_in {
                 values.insert(ALLOW_INSECURE_HTTP_ENV, value.to_owned());
             }
-            Config::parse(|name| values.get(name).cloned())
+            AuthzenEnvConfig::parse(&ENV_KEYS, false, |name| values.get(name).cloned())
         };
 
         assert!(matches!(
             parse("http://pdp.example/evaluation", None),
-            Err(ConfigError::InvalidEndpoint)
+            Err(AuthzenEnvConfigError::InvalidEndpoint)
         ));
         assert!(parse("http://pdp.example/evaluation", Some("true"))
             .unwrap()
@@ -525,43 +389,43 @@ mod tests {
         for value in ["", "1", "TRUE", "false", " true"] {
             assert!(matches!(
                 parse("http://pdp.example/evaluation", Some(value)),
-                Err(ConfigError::InvalidInsecureHttpOptIn)
+                Err(AuthzenEnvConfigError::InvalidInsecureHttpOptIn)
             ));
         }
         for endpoint in [
             "https://user:secret@pdp.example/evaluation",
             "https://pdp.example/evaluation#fragment",
         ] {
-            assert!(matches!(parse(endpoint, None), Err(ConfigError::InvalidEndpoint)));
+            assert!(matches!(parse(endpoint, None), Err(AuthzenEnvConfigError::InvalidEndpoint)));
         }
     }
 
     #[test]
     fn required_mode_fails_closed_without_configuration_and_unset_is_compatible() {
-        assert!(Config::parse(|_| None).unwrap().is_none());
+        assert!(AuthzenEnvConfig::parse(&ENV_KEYS, false, |_| None).unwrap().is_none());
 
         let required = HashMap::from([(REQUIRED_ENV, "true".to_owned())]);
         assert!(matches!(
-            Config::parse(|name| required.get(name).cloned()),
-            Err(ConfigError::Incomplete)
+            AuthzenEnvConfig::parse(&ENV_KEYS, false, |name| required.get(name).cloned()),
+            Err(AuthzenEnvConfigError::Incomplete)
         ));
 
         let disabled = HashMap::from([(REQUIRED_ENV, "false".to_owned())]);
-        assert!(Config::parse(|name| disabled.get(name).cloned())
+        assert!(AuthzenEnvConfig::parse(&ENV_KEYS, false, |name| disabled.get(name).cloned())
             .unwrap()
             .is_none());
 
         let empty = HashMap::from([(REQUIRED_ENV, String::new())]);
         assert!(matches!(
-            Config::parse(|name| empty.get(name).cloned()),
-            Err(ConfigError::InvalidRequired)
+            AuthzenEnvConfig::parse(&ENV_KEYS, false, |name| empty.get(name).cloned()),
+            Err(AuthzenEnvConfigError::InvalidRequired)
         ));
 
         for invalid in ["1", "TRUE", " true"] {
             let values = HashMap::from([(REQUIRED_ENV, invalid.to_owned())]);
             assert!(matches!(
-                Config::parse(|name| values.get(name).cloned()),
-                Err(ConfigError::InvalidRequired)
+                AuthzenEnvConfig::parse(&ENV_KEYS, false, |name| values.get(name).cloned()),
+                Err(AuthzenEnvConfigError::InvalidRequired)
             ));
         }
     }
@@ -572,12 +436,12 @@ mod tests {
             (ENDPOINT_ENV, "https://pdp.example/access/v1/evaluation".to_owned()),
             (BEARER_ENV, "secret".to_owned()),
         ]);
-        let configured = Config::parse(|name| base.get(name).cloned())
+        let configured = AuthzenEnvConfig::parse(&ENV_KEYS, false, |name| base.get(name).cloned())
             .unwrap()
             .unwrap();
         assert!(configured.search_endpoint.is_none());
         assert_eq!(configured.vocabulary.action().as_str(), "connect");
-        assert_eq!(configured.vocabulary.resource_type().as_str(), "ssh_target");
+        assert_eq!(configured.vocabulary.resource_type().as_str(), "target");
 
         let mut values = base.clone();
         values.insert(
@@ -585,8 +449,8 @@ mod tests {
             "https://other.example/access/v1/search/resource".to_owned(),
         );
         assert!(matches!(
-            Config::parse(|name| values.get(name).cloned()),
-            Err(ConfigError::InvalidSearchEndpoint)
+            AuthzenEnvConfig::parse(&ENV_KEYS, false, |name| values.get(name).cloned()),
+            Err(AuthzenEnvConfigError::InvalidSearchEndpoint)
         ));
 
         values.insert(
@@ -595,7 +459,7 @@ mod tests {
         );
         values.insert(ACTION_ENV, "dial".to_owned());
         values.insert(RESOURCE_TYPE_ENV, "host".to_owned());
-        let configured = Config::parse(|name| values.get(name).cloned())
+        let configured = AuthzenEnvConfig::parse(&ENV_KEYS, false, |name| values.get(name).cloned())
             .unwrap()
             .unwrap();
         assert_eq!(configured.vocabulary.action().as_str(), "dial");
@@ -603,44 +467,45 @@ mod tests {
 
         values.insert(ACTION_ENV, " dial".to_owned());
         assert!(matches!(
-            Config::parse(|name| values.get(name).cloned()),
-            Err(ConfigError::InvalidVocabulary)
+            AuthzenEnvConfig::parse(&ENV_KEYS, false, |name| values.get(name).cloned()),
+            Err(AuthzenEnvConfigError::InvalidVocabulary)
         ));
     }
 
     #[test]
     fn unsupported_paths_are_denied_for_enabled_required_or_malformed_config() {
-        assert!(unsupported_path_allowed(Config::parse(|_| None)));
+        let wrap = |r: Result<Option<AuthzenEnvConfig>, AuthzenEnvConfigError>| r.map_err(ConfigError::from);
+        assert!(unsupported_path_allowed(wrap(AuthzenEnvConfig::parse(&ENV_KEYS, false, |_| None))));
 
         let explicitly_disabled = HashMap::from([(REQUIRED_ENV, "false".to_owned())]);
-        assert!(unsupported_path_allowed(Config::parse(|name| {
+        assert!(unsupported_path_allowed(wrap(AuthzenEnvConfig::parse(&ENV_KEYS, false, |name| {
             explicitly_disabled.get(name).cloned()
-        })));
+        }))));
 
         let configured = HashMap::from([
             (ENDPOINT_ENV, "https://pdp.example/evaluation".to_owned()),
             (BEARER_ENV, "secret".to_owned()),
         ]);
-        assert!(!unsupported_path_allowed(Config::parse(|name| {
+        assert!(!unsupported_path_allowed(wrap(AuthzenEnvConfig::parse(&ENV_KEYS, false, |name| {
             configured.get(name).cloned()
-        })));
+        }))));
 
         for values in [
             HashMap::from([(REQUIRED_ENV, "true".to_owned())]),
             HashMap::from([(ENDPOINT_ENV, "https://pdp.example/evaluation".to_owned())]),
             HashMap::from([(REQUIRED_ENV, "TRUE".to_owned())]),
         ] {
-            assert!(!unsupported_path_allowed(Config::parse(|name| {
+            assert!(!unsupported_path_allowed(wrap(AuthzenEnvConfig::parse(&ENV_KEYS, false, |name| {
                 values.get(name).cloned()
-            })));
+            }))));
         }
 
         // Untargeted login, tickets, and browser SSH deliberately share this
         // same fail-closed configuration gate.
         let required = HashMap::from([(REQUIRED_ENV, "true".to_owned())]);
-        assert!(!unsupported_path_allowed(Config::parse(|name| {
+        assert!(!unsupported_path_allowed(wrap(AuthzenEnvConfig::parse(&ENV_KEYS, false, |name| {
             required.get(name).cloned()
-        })));
+        }))));
     }
 
     #[cfg(unix)]
@@ -649,10 +514,10 @@ mod tests {
         use std::os::unix::ffi::OsStringExt;
 
         assert!(matches!(
-            Config::from_os_environment(|name| {
+            AuthzenEnvConfig::from_os_environment(&ENV_KEYS, false, |name| {
                 (name == REQUIRED_ENV).then(|| std::ffi::OsString::from_vec(vec![0xff]))
             }),
-            Err(ConfigError::InvalidEnvironment)
+            Err(AuthzenEnvConfigError::InvalidEnvironment)
         ));
     }
 
@@ -764,12 +629,12 @@ mod tests {
             reply_rx.await.unwrap();
             stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 17\r\nConnection: close\r\n\r\n{\"decision\":true}").await.unwrap();
         });
-        let config = Config {
+        let config = AuthzenEnvConfig {
             endpoint: Url::parse(&format!("http://{address}/evaluation")).unwrap(),
             search_endpoint: None,
             bearer: "test".into(),
             model: None,
-            vocabulary: AuthzenTargetVocabulary::new("connect", "ssh_target").unwrap(),
+            vocabulary: AuthzenTargetVocabulary::new("connect", "target").unwrap(),
         };
         let db_for_request = db.clone();
         let request = tokio::spawn(async move {
@@ -800,7 +665,7 @@ mod tests {
             (BEARER_ENV, "secret".to_owned()),
             (ALLOW_INSECURE_HTTP_ENV, "true".to_owned()),
         ]);
-        let config = Config::parse(|name| values.get(name).cloned())
+        let config = AuthzenEnvConfig::parse(&ENV_KEYS, false, |name| values.get(name).cloned())
             .unwrap()
             .unwrap();
         assert!(
@@ -821,12 +686,12 @@ mod tests {
 
         // A remembered/cached approval has no exact consumed row for the new
         // session, and an untargeted approval cannot be reused for `prod`.
-        let unreachable = Config {
+        let unreachable = AuthzenEnvConfig {
             endpoint: Url::parse("http://127.0.0.1:1/evaluation").unwrap(),
             search_endpoint: None,
             bearer: "secret".into(),
             model: None,
-            vocabulary: AuthzenTargetVocabulary::new("connect", "ssh_target").unwrap(),
+            vocabulary: AuthzenTargetVocabulary::new("connect", "target").unwrap(),
         };
         assert!(
             !evaluate_with_config(
@@ -840,12 +705,12 @@ mod tests {
             .await
             .unwrap()
         );
-        let unreachable = Config {
+        let unreachable = AuthzenEnvConfig {
             endpoint: Url::parse("http://127.0.0.1:1/evaluation").unwrap(),
             search_endpoint: None,
             bearer: "secret".into(),
             model: None,
-            vocabulary: AuthzenTargetVocabulary::new("connect", "ssh_target").unwrap(),
+            vocabulary: AuthzenTargetVocabulary::new("connect", "target").unwrap(),
         };
         assert!(
             !evaluate_with_config(
@@ -859,12 +724,12 @@ mod tests {
             .await
             .unwrap()
         );
-        let unreachable = Config {
+        let unreachable = AuthzenEnvConfig {
             endpoint: Url::parse("http://127.0.0.1:1/evaluation").unwrap(),
             search_endpoint: None,
             bearer: "secret".into(),
             model: None,
-            vocabulary: AuthzenTargetVocabulary::new("connect", "ssh_target").unwrap(),
+            vocabulary: AuthzenTargetVocabulary::new("connect", "target").unwrap(),
         };
         assert!(
             !evaluate_with_config(&db, session_id, target_id, "", user_id, unreachable)
@@ -894,13 +759,13 @@ mod tests {
         (db, session_id, user_id)
     }
 
-    fn menu_config(endpoint: Url) -> Config {
-        Config {
+    fn menu_config(endpoint: Url) -> AuthzenEnvConfig {
+        AuthzenEnvConfig {
             endpoint: endpoint.clone(),
             search_endpoint: Some(endpoint),
             bearer: "menu-secret".into(),
             model: None,
-            vocabulary: AuthzenTargetVocabulary::new("connect", "ssh_target").unwrap(),
+            vocabulary: AuthzenTargetVocabulary::new("connect", "target").unwrap(),
         }
     }
 
@@ -960,10 +825,10 @@ mod tests {
         let second = Uuid::new_v4();
         let (endpoint, requests) = search_pdp(vec![
             json_response(&format!(
-                r#"{{"results":[{{"type":"ssh_target","id":"{first}"}}],"page":{{"next_token":"next"}}}}"#
+                r#"{{"results":[{{"type":"target","id":"{first}"}}],"page":{{"next_token":"next"}}}}"#
             )),
             json_response(&format!(
-                r#"{{"results":[{{"type":"ssh_target","id":"{second}"}}],"page":{{"next_token":""}}}}"#
+                r#"{{"results":[{{"type":"target","id":"{second}"}}],"page":{{"next_token":""}}}}"#
             )),
         ])
         .await;
@@ -1003,12 +868,12 @@ mod tests {
         use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
         let (db, session_id, user_id) = menu_fixture().await;
-        let config_without_search = Config {
+        let config_without_search = AuthzenEnvConfig {
             endpoint: Url::parse("http://127.0.0.1:1/evaluation").unwrap(),
             search_endpoint: None,
             bearer: "menu-secret".into(),
             model: None,
-            vocabulary: AuthzenTargetVocabulary::new("connect", "ssh_target").unwrap(),
+            vocabulary: AuthzenTargetVocabulary::new("connect", "target").unwrap(),
         };
         assert!(matches!(
             search_menu_target_ids(&db, session_id, user_id, &config_without_search).await,
@@ -1032,7 +897,7 @@ mod tests {
 
         let (db, session_id, user_id) = menu_fixture().await;
         let (endpoint, server) = search_pdp(vec![json_response(
-            r#"{"results":[{"type":"ssh_target","id":"not-a-uuid"}]}"#,
+            r#"{"results":[{"type":"target","id":"not-a-uuid"}]}"#,
         )])
         .await;
         assert!(matches!(
@@ -1070,7 +935,7 @@ mod tests {
             seen_tx.send(()).unwrap();
             reply_rx.await.unwrap();
             let body = format!(
-                r#"{{"results":[{{"type":"ssh_target","id":"{target_id}"}}]}}"#
+                r#"{{"results":[{{"type":"target","id":"{target_id}"}}]}}"#
             );
             stream.write_all(json_response(&body).as_bytes()).await.unwrap();
         });

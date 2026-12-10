@@ -6,7 +6,6 @@ use poem_openapi::payload::Json;
 use poem_openapi::{ApiResponse, Object, OpenApi};
 use sea_orm::EntityTrait;
 use serde::Serialize;
-use uuid::Uuid;
 use warpgate_common::{Target as TargetConfig, TargetOptions, WarpgateError};
 use warpgate_common_http::{RequestAuthorization, SessionAuthorization};
 use warpgate_core::ConfigProvider;
@@ -87,20 +86,18 @@ impl Api {
             }
         }
 
-        // Only HTTP list visibility participates in this experimental slice.
         // Do not require browser identity or contact the PDP when local
-        // authorization left no HTTP targets (notably admin-token and SSH-only
-        // lists). Once any HTTP target is eligible, however, search failure
-        // fails the complete mixed-protocol request before anything is exposed.
-        if has_http_target(&targets) {
-            let authzen_http_ids =
-                crate::authzen_admission::authorized_http_target_ids(session, &ctx)
+        // authorization left no governed targets (e.g. admin-token or empty
+        // lists). Once any governed target is eligible, search failure fails
+        // the complete request before anything is exposed.
+        if has_governed_target(&targets) {
+            let authzen_ids =
+                crate::authzen_admission::authorized_target_ids(session, &ctx)
                     .await
                     .map_err(|error| WarpgateError::Other(Box::new(error)))?;
-            if let Some(authzen_http_ids) = authzen_http_ids {
+            if let Some(authzen_ids) = authzen_ids {
                 targets.retain(|target| {
-                    !matches!(&target.options, TargetOptions::Http(_))
-                        || authzen_http_ids.contains(&target.id)
+                    !is_governed_target(target) || authzen_ids.contains(&target.id)
                 });
             }
         }
@@ -147,10 +144,21 @@ impl Api {
     }
 }
 
-fn has_http_target(targets: &[&TargetConfig]) -> bool {
-    targets
-        .iter()
-        .any(|target| matches!(&target.options, TargetOptions::Http(_)))
+fn is_governed_target(target: &TargetConfig) -> bool {
+    matches!(
+        &target.options,
+        TargetOptions::Http(_)
+            | TargetOptions::Ssh(_)
+            | TargetOptions::MySql(_)
+            | TargetOptions::Postgres(_)
+            | TargetOptions::Kubernetes(_)
+            | TargetOptions::Vnc(_)
+            | TargetOptions::Rdp(_)
+    )
+}
+
+fn has_governed_target(targets: &[&TargetConfig]) -> bool {
+    targets.iter().any(|target| is_governed_target(target))
 }
 
 fn default_http_path(url: &str) -> Option<String> {
@@ -169,7 +177,7 @@ mod tests {
         Target as TargetConfig, TargetHTTPOptions, TargetOptions, TargetSSHOptions,
     };
 
-    use super::{default_http_path, has_http_target};
+    use super::{default_http_path, has_governed_target};
 
     fn target(options: TargetOptions) -> TargetConfig {
         TargetConfig {
@@ -190,7 +198,7 @@ mod tests {
     }
 
     #[test]
-    fn authzen_search_requires_a_locally_eligible_http_target() {
+    fn authzen_search_applies_to_all_governed_protocols() {
         let ssh = target(TargetOptions::Ssh(
             serde_json::from_str::<TargetSSHOptions>(r#"{"host":"ssh.example"}"#).unwrap(),
         ));
@@ -199,9 +207,9 @@ mod tests {
                 .unwrap(),
         ));
 
-        assert!(!has_http_target(&[]));
-        assert!(!has_http_target(&[&ssh]));
-        assert!(has_http_target(&[&ssh, &http]));
+        assert!(!has_governed_target(&[]));
+        assert!(has_governed_target(&[&ssh]));
+        assert!(has_governed_target(&[&ssh, &http]));
     }
 
     #[test]

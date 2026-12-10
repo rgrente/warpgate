@@ -28,7 +28,7 @@ AUTHORIZATION_MODEL = {
     "type_definitions": [
         {"type": "user"},
         {
-            "type": "http_target",
+            "type": "target",
             "relations": {"connect": {"this": {}}},
             "metadata": {
                 "relations": {
@@ -181,7 +181,7 @@ def main() -> int:
                         {
                             "user": "user:*",
                             "relation": "connect",
-                            "object": f"http_target:{target_id}",
+                            "object": f"target:{target_id}",
                             "condition": {
                                 "name": "in_group",
                                 "context": {"group": "ops"},

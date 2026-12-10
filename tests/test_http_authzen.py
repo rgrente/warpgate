@@ -76,7 +76,7 @@ def _mock_pdp():
                 if state.search_pages is None:
                     response = {
                         "results": [
-                            {"id": target_id, "type": "http_target"}
+                            {"id": target_id, "type": "target"}
                             for target_id in state.search_ids
                         ]
                     }
@@ -307,7 +307,7 @@ def test_search_then_evaluation_allow_reaches_backend_with_exact_contract(
                 {
                     "subject": _subject(pdp),
                     "action": {"name": "connect"},
-                    "resource": {"type": "http_target"},
+                    "resource": {"type": "target"},
                     "page": {"limit": 100},
                 },
             ),
@@ -317,8 +317,9 @@ def test_search_then_evaluation_allow_reaches_backend_with_exact_contract(
                     "subject": _subject(pdp),
                     "action": {"name": "connect"},
                     "resource": {
-                        "type": "http_target",
+                        "type": "target",
                         "id": str(allowed.id),
+                        "properties": {"protocol": "http"},
                     },
                 },
             ),
@@ -344,7 +345,7 @@ def test_password_login_replaces_oidc_identity_and_drops_authzen_claims(
                 {
                     "subject": _subject(pdp),
                     "action": {"name": "connect"},
-                    "resource": {"type": "http_target"},
+                    "resource": {"type": "target"},
                     "page": {"limit": 100},
                 },
             )
@@ -504,7 +505,7 @@ def test_same_browser_oidc_user_switch_rebinds_authzen_subject_and_groups(
         }
         expected_search = {
             "action": {"name": "connect"},
-            "resource": {"type": "http_target"},
+            "resource": {"type": "target"},
             "page": {"limit": 100},
         }
         assert _recorded_requests(pdp) == [
@@ -673,7 +674,7 @@ def test_target_list_is_local_and_resource_search_intersection(
         assert search_request["subject"]["id"] == "authzen-sub"
         assert search_request["subject"]["properties"]["groups"] == ["ops"]
         assert search_request["action"] == {"name": "connect"}
-        assert search_request["resource"] == {"type": "http_target"}
+        assert search_request["resource"] == {"type": "target"}
 
         # Local fuzzy search is also conjunctive with the PDP result.
         response = session.get(f"{url}/@warpgate/api/targets", params={"search": second.name})
@@ -691,11 +692,11 @@ def test_target_list_follows_resource_search_pagination(
         _, pdp, url, session, allowed, second, *_ = fixture
         pdp.search_pages = [
             {
-                "results": [{"id": str(allowed.id), "type": "http_target"}],
+                "results": [{"id": str(allowed.id), "type": "target"}],
                 "page": {"next_token": "page-2"},
             },
             {
-                "results": [{"id": str(second.id), "type": "http_target"}],
+                "results": [{"id": str(second.id), "type": "target"}],
                 "page": {"next_token": ""},
             },
         ]
@@ -710,7 +711,7 @@ def test_target_list_follows_resource_search_pagination(
         common_request = {
             "subject": _subject(pdp),
             "action": {"name": "connect"},
-            "resource": {"type": "http_target"},
+            "resource": {"type": "target"},
         }
         assert _recorded_requests(pdp) == [
             (
@@ -745,7 +746,7 @@ def test_target_list_discards_earlier_pages_when_later_page_fails(
         _, pdp, url, session, allowed, *_ = fixture
         pdp.search_pages = [
             {
-                "results": [{"id": str(allowed.id), "type": "http_target"}],
+                "results": [{"id": str(allowed.id), "type": "target"}],
                 "page": {"next_token": "page-2"},
             },
             later_page,
@@ -915,7 +916,8 @@ def test_proxy_evaluation_remains_authoritative_after_search_allow(
         ]
         assert evaluation["resource"] == {
             "id": str(allowed.id),
-            "type": "http_target",
+            "type": "target",
+            "properties": {"protocol": "http"},
         }
         assert evaluation["subject"]["id"] == "authzen-sub"
     finally:
@@ -971,8 +973,9 @@ def test_websocket_evaluation_allow_reaches_real_echo_backend(
                     "subject": _subject(pdp),
                     "action": {"name": "connect"},
                     "resource": {
-                        "type": "http_target",
+                        "type": "target",
                         "id": str(allowed.id),
+                        "properties": {"protocol": "http"},
                     },
                 },
             )

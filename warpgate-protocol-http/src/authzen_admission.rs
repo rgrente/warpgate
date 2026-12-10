@@ -1,14 +1,11 @@
 use std::collections::HashSet;
-use std::time::Duration;
 
 use poem::session::Session;
 use time::OffsetDateTime;
 use tracing::info;
-use url::Url;
 use warpgate_common::authzen::{
-    AuthorizationDecisionService, AuthzenClient, AuthzenDecisionRequest, AuthzenSubject,
-    AuthzenResourceSearchRequest, AuthzenTargetVocabulary, AuthzenTimeouts,
-    validate_resource_search_endpoint,
+    AuthorizationDecisionService, AuthzenDecisionRequest, AuthzenEnvConfig, AuthzenEnvConfigError,
+    AuthzenEnvKeys, AuthzenResourceSearchRequest, AuthzenSubject, AuthzenTargetVocabulary,
 };
 use warpgate_common::helpers::logging::format_related_ids;
 use warpgate_common::{Protocol, Target, TargetId, UserId, UserSessionId};
@@ -27,28 +24,26 @@ const SEARCH_ENDPOINT_ENV: &str = "WARPGATE_HTTP_AUTHZEN_RESOURCE_SEARCH_ENDPOIN
 const ACTION_ENV: &str = "WARPGATE_HTTP_AUTHZEN_ACTION";
 const RESOURCE_TYPE_ENV: &str = "WARPGATE_HTTP_AUTHZEN_RESOURCE_TYPE";
 
+const ENV_KEYS: AuthzenEnvKeys = AuthzenEnvKeys {
+    endpoint: ENDPOINT_ENV,
+    bearer: BEARER_ENV,
+    model_header: MODEL_HEADER_ENV,
+    model_id: MODEL_ID_ENV,
+    allow_insecure_http: ALLOW_INSECURE_HTTP_ENV,
+    required: REQUIRED_ENV,
+    search_endpoint: Some(SEARCH_ENDPOINT_ENV),
+    action: ACTION_ENV,
+    resource_type: RESOURCE_TYPE_ENV,
+};
+
 const SEARCH_PAGE_LIMIT: u64 = 100;
 const SEARCH_MAX_PAGES: usize = 10;
 const SEARCH_MAX_RESULTS: usize = 1_000;
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ConfigError {
-    #[error("incomplete AuthZEN HTTP configuration")]
-    Incomplete,
-    #[error("invalid AuthZEN HTTP endpoint")]
-    InvalidEndpoint,
-    #[error("invalid AuthZEN HTTP client configuration")]
-    InvalidClient,
-    #[error("invalid AuthZEN HTTP insecure-HTTP opt-in")]
-    InvalidInsecureHttpOptIn,
-    #[error("invalid AuthZEN HTTP required-mode value")]
-    InvalidRequired,
-    #[error("invalid AuthZEN HTTP environment value")]
-    InvalidEnvironment,
-    #[error("invalid AuthZEN HTTP Resource Search endpoint")]
-    InvalidSearchEndpoint,
-    #[error("invalid AuthZEN HTTP vocabulary")]
-    InvalidVocabulary,
+    #[error(transparent)]
+    Env(#[from] AuthzenEnvConfigError),
     #[error("missing AuthZEN HTTP Resource Search endpoint")]
     MissingSearchEndpoint,
     #[error("AuthZEN HTTP Resource Search failed")]
@@ -61,133 +56,8 @@ pub(crate) enum ConfigError {
     ChangedIdentity,
 }
 
-struct Config {
-    endpoint: Url,
-    search_endpoint: Option<Url>,
-    bearer: String,
-    model: Option<(String, String)>,
-    vocabulary: AuthzenTargetVocabulary,
-}
-
-impl Config {
-    fn from_env() -> Result<Option<Self>, ConfigError> {
-        Self::from_os_environment(|name| std::env::var_os(name))
-    }
-
-    fn from_os_environment(
-        mut get: impl FnMut(&str) -> Option<std::ffi::OsString>,
-    ) -> Result<Option<Self>, ConfigError> {
-        let names = [
-            ENDPOINT_ENV,
-            BEARER_ENV,
-            MODEL_HEADER_ENV,
-            MODEL_ID_ENV,
-            ALLOW_INSECURE_HTTP_ENV,
-            REQUIRED_ENV,
-            SEARCH_ENDPOINT_ENV,
-            ACTION_ENV,
-            RESOURCE_TYPE_ENV,
-        ];
-        let mut values = std::collections::HashMap::new();
-        for name in names {
-            if let Some(value) = get(name) {
-                values.insert(
-                    name,
-                    value
-                        .into_string()
-                        .map_err(|_| ConfigError::InvalidEnvironment)?,
-                );
-            }
-        }
-        Self::parse(|name| values.get(name).cloned())
-    }
-
-    fn parse(mut get: impl FnMut(&str) -> Option<String>) -> Result<Option<Self>, ConfigError> {
-        let endpoint = get(ENDPOINT_ENV);
-        let bearer = get(BEARER_ENV);
-        let model_header = get(MODEL_HEADER_ENV);
-        let model_id = get(MODEL_ID_ENV);
-        let search_endpoint = get(SEARCH_ENDPOINT_ENV);
-        let action = get(ACTION_ENV);
-        let resource_type = get(RESOURCE_TYPE_ENV);
-        let required = match get(REQUIRED_ENV).as_deref() {
-            None | Some("false") => false,
-            Some("true") => true,
-            Some(_) => return Err(ConfigError::InvalidRequired),
-        };
-        let allow_insecure_http = match get(ALLOW_INSECURE_HTTP_ENV).as_deref() {
-            None => false,
-            Some("true") => true,
-            Some(_) => return Err(ConfigError::InvalidInsecureHttpOptIn),
-        };
-
-        if endpoint.is_none()
-            && bearer.is_none()
-            && model_header.is_none()
-            && model_id.is_none()
-            && search_endpoint.is_none()
-            && action.is_none()
-            && resource_type.is_none()
-            && !allow_insecure_http
-        {
-            return if required { Err(ConfigError::Incomplete) } else { Ok(None) };
-        }
-        let (Some(endpoint), Some(bearer)) = (endpoint, bearer) else {
-            return Err(ConfigError::Incomplete);
-        };
-        let model = match (model_header, model_id) {
-            (None, None) => None,
-            (Some(header), Some(id)) => Some((header, id)),
-            _ => return Err(ConfigError::Incomplete),
-        };
-        let endpoint = endpoint
-            .parse::<Url>()
-            .map_err(|_| ConfigError::InvalidEndpoint)?;
-        let permitted_scheme = endpoint.scheme() == "https"
-            || (allow_insecure_http && endpoint.scheme() == "http");
-        if !permitted_scheme
-            || endpoint.host_str().is_none()
-            || !endpoint.username().is_empty()
-            || endpoint.password().is_some()
-            || endpoint.fragment().is_some()
-        {
-            return Err(ConfigError::InvalidEndpoint);
-        }
-        let search_endpoint = search_endpoint
-            .map(|value| value.parse::<Url>().map_err(|_| ConfigError::InvalidSearchEndpoint))
-            .transpose()?;
-        if required && search_endpoint.is_none() {
-            return Err(ConfigError::MissingSearchEndpoint);
-        }
-        if let Some(search_endpoint) = &search_endpoint {
-            validate_resource_search_endpoint(&endpoint, search_endpoint)
-                .map_err(|_| ConfigError::InvalidSearchEndpoint)?;
-        }
-        let vocabulary = AuthzenTargetVocabulary::new(
-            action.unwrap_or_else(|| "connect".to_owned()),
-            resource_type.unwrap_or_else(|| "http_target".to_owned()),
-        )
-        .map_err(|_| ConfigError::InvalidVocabulary)?;
-        Ok(Some(Self { endpoint, search_endpoint, bearer, model, vocabulary }))
-    }
-
-    fn client(&self) -> Result<AuthzenClient, ConfigError> {
-        let client = AuthzenClient::new(
-            self.endpoint.clone(),
-            &self.bearer,
-            AuthzenTimeouts {
-                request: Duration::from_secs(5),
-                connect: Duration::from_secs(2),
-            },
-        )
-        .map_err(|_| ConfigError::InvalidClient)?;
-        match &self.model {
-            Some((header, id)) => client
-                .with_model_id_header(header, id)
-                .map_err(|_| ConfigError::InvalidClient),
-            None => Ok(client),
-        }
-    }
+fn load_config() -> Result<Option<AuthzenEnvConfig>, ConfigError> {
+    AuthzenEnvConfig::from_env(&ENV_KEYS, true).map_err(ConfigError::from)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -225,7 +95,7 @@ async fn allows_for_protocol(
     target: &Target,
     protocol: Protocol,
 ) -> WebClientAuthzenOutcome {
-    let config = match Config::from_env() {
+    let config = match load_config() {
         Ok(None) => return WebClientAuthzenOutcome::Disabled,
         Ok(Some(config)) => config,
         Err(error) => {
@@ -245,7 +115,7 @@ async fn allows_for_protocol(
         ctx,
         target,
         protocol,
-        &client,
+        client.as_ref(),
         config.vocabulary.clone(),
     )
     .await;
@@ -295,13 +165,13 @@ async fn evaluate<S: AuthorizationDecisionService>(
         .is_some_and(|fresh| fresh == (user_id, session_id, subject)))
 }
 
-/// Return the externally authorized HTTP target IDs for the exact browser
-/// identity used by HTTP admission. `None` means HTTP AuthZEN is disabled.
-pub(crate) async fn authorized_http_target_ids(
+/// Return the externally authorized target IDs for the exact browser identity
+/// used by HTTP admission. `None` means HTTP AuthZEN is disabled.
+pub(crate) async fn authorized_target_ids(
     session: &Session,
     ctx: &AuthenticatedRequestContext,
 ) -> Result<Option<HashSet<TargetId>>, ConfigError> {
-    let config = match Config::from_env() {
+    let config = match load_config() {
         Ok(None) => return Ok(None),
         Ok(Some(config)) => config,
         Err(error) => {
@@ -309,17 +179,17 @@ pub(crate) async fn authorized_http_target_ids(
             return Err(error);
         }
     };
-    let result = search_http_target_ids(session, ctx, &config).await;
+    let result = search_target_ids(session, ctx, &config).await;
     if let Err(error) = &result {
         audit_list_operational(ctx, session, &error.to_string());
     }
     result.map(Some)
 }
 
-async fn search_http_target_ids(
+async fn search_target_ids(
     session: &Session,
     ctx: &AuthenticatedRequestContext,
-    config: &Config,
+    config: &AuthzenEnvConfig,
 ) -> Result<HashSet<TargetId>, ConfigError> {
     let endpoint = config
         .search_endpoint
@@ -467,26 +337,27 @@ mod tests {
 
     #[test]
     fn config_is_separate_opt_in_and_malformed_configuration_fails_closed() {
-        assert!(Config::parse(|_| None).unwrap().is_none());
+        assert!(AuthzenEnvConfig::parse(&ENV_KEYS, true, |_| None).unwrap().is_none());
 
         let required = HashMap::from([(REQUIRED_ENV, "true".to_owned())]);
         assert!(matches!(
-            Config::parse(|name| required.get(name).cloned()),
-            Err(ConfigError::Incomplete)
+            AuthzenEnvConfig::parse(&ENV_KEYS, true, |name| required.get(name).cloned()),
+            Err(AuthzenEnvConfigError::Incomplete)
         ));
 
         let configured = HashMap::from([
             (ENDPOINT_ENV, "https://pdp.example/evaluation".to_owned()),
             (BEARER_ENV, "secret".to_owned()),
         ]);
-        assert!(Config::parse(|name| configured.get(name).cloned())
+        let parsed = AuthzenEnvConfig::parse(&ENV_KEYS, true, |name| configured.get(name).cloned())
             .unwrap()
-            .is_some());
+            .unwrap();
+        assert_eq!(parsed.vocabulary.resource_type().as_str(), "target");
 
         let empty_required = HashMap::from([(REQUIRED_ENV, String::new())]);
         assert!(matches!(
-            Config::parse(|name| empty_required.get(name).cloned()),
-            Err(ConfigError::InvalidRequired)
+            AuthzenEnvConfig::parse(&ENV_KEYS, true, |name| empty_required.get(name).cloned()),
+            Err(AuthzenEnvConfigError::InvalidRequired)
         ));
 
         let required_without_search = HashMap::from([
@@ -495,15 +366,15 @@ mod tests {
             (REQUIRED_ENV, "true".to_owned()),
         ]);
         assert!(matches!(
-            Config::parse(|name| required_without_search.get(name).cloned()),
-            Err(ConfigError::MissingSearchEndpoint)
+            AuthzenEnvConfig::parse(&ENV_KEYS, true, |name| required_without_search.get(name).cloned()),
+            Err(AuthzenEnvConfigError::MissingSearchEndpoint)
         ));
 
         for invalid in ["1", "TRUE", " true"] {
             let values = HashMap::from([(REQUIRED_ENV, invalid.to_owned())]);
             assert!(matches!(
-                Config::parse(|name| values.get(name).cloned()),
-                Err(ConfigError::InvalidRequired)
+                AuthzenEnvConfig::parse(&ENV_KEYS, true, |name| values.get(name).cloned()),
+                Err(AuthzenEnvConfigError::InvalidRequired)
             ));
         }
     }
@@ -520,7 +391,7 @@ mod tests {
             (ACTION_ENV, "enter".to_owned()),
             (RESOURCE_TYPE_ENV, "gateway_http_target".to_owned()),
         ]);
-        let config = Config::parse(|name| values.get(name).cloned())
+        let config = AuthzenEnvConfig::parse(&ENV_KEYS, true, |name| values.get(name).cloned())
             .unwrap()
             .unwrap();
         assert_eq!(config.vocabulary.action().as_str(), "enter");
@@ -529,7 +400,7 @@ mod tests {
             "gateway_http_target"
         );
         assert_eq!(
-            config.search_endpoint.as_ref().map(Url::as_str),
+            config.search_endpoint.as_ref().map(url::Url::as_str),
             Some("https://pdp.example/access/v1/search/resource")
         );
     }
@@ -547,8 +418,8 @@ mod tests {
                 (SEARCH_ENDPOINT_ENV, search.to_owned()),
             ]);
             assert!(matches!(
-                Config::parse(|name| values.get(name).cloned()),
-                Err(ConfigError::InvalidSearchEndpoint)
+                AuthzenEnvConfig::parse(&ENV_KEYS, true, |name| values.get(name).cloned()),
+                Err(AuthzenEnvConfigError::InvalidSearchEndpoint)
             ));
         }
     }
@@ -563,14 +434,14 @@ mod tests {
             if let Some(value) = opt_in {
                 values.insert(ALLOW_INSECURE_HTTP_ENV, value.to_owned());
             }
-            assert!(Config::parse(|name| values.get(name).cloned()).is_err());
+            assert!(AuthzenEnvConfig::parse(&ENV_KEYS, true, |name| values.get(name).cloned()).is_err());
         }
         let values = HashMap::from([
             (ENDPOINT_ENV, "http://127.0.0.1/evaluation".to_owned()),
             (BEARER_ENV, "secret".to_owned()),
             (ALLOW_INSECURE_HTTP_ENV, "true".to_owned()),
         ]);
-        assert!(Config::parse(|name| values.get(name).cloned()).unwrap().is_some());
+        assert!(AuthzenEnvConfig::parse(&ENV_KEYS, true, |name| values.get(name).cloned()).unwrap().is_some());
     }
 
     #[cfg(unix)]
@@ -579,10 +450,10 @@ mod tests {
         use std::os::unix::ffi::OsStringExt;
 
         assert!(matches!(
-            Config::from_os_environment(|name| {
+            AuthzenEnvConfig::from_os_environment(&ENV_KEYS, true, |name| {
                 (name == REQUIRED_ENV).then(|| std::ffi::OsString::from_vec(vec![0xff]))
             }),
-            Err(ConfigError::InvalidEnvironment)
+            Err(AuthzenEnvConfigError::InvalidEnvironment)
         ));
     }
 }

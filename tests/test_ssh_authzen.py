@@ -58,7 +58,7 @@ def _mock_pdp():
             if self.path == "/access/v1/search/resource":
                 response = {
                     "results": [
-                        {"type": "ssh_target", "id": target_id}
+                        {"type": "target", "id": target_id}
                         for target_id in search_ids
                     ]
                 }
@@ -620,13 +620,17 @@ def test_untargeted_menu_search_and_selection_evaluation(
             assert search == {
                 "subject": subject,
                 "action": {"name": "connect"},
-                "resource": {"type": "ssh_target"},
+                "resource": {"type": "target"},
                 "page": {"limit": 100},
             }
             expected_evaluation = {
                 "subject": subject,
                 "action": {"name": "connect"},
-                "resource": {"type": "ssh_target", "id": str(allowed.id)},
+                "resource": {
+                    "type": "target",
+                    "id": str(allowed.id),
+                    "properties": {"protocol": "ssh"},
+                },
             }
             assert all(evaluation == expected_evaluation for evaluation in evaluations)
 
@@ -1206,7 +1210,11 @@ def test_ssh_authzen_rechecks_fresh_approval_and_rejects_cached_approval(
                     },
                 },
                 "action": {"name": "connect"},
-                "resource": {"type": "ssh_target", "id": str(target.id)},
+                "resource": {
+                    "type": "target",
+                    "id": str(target.id),
+                    "properties": {"protocol": "ssh"},
+                },
             },
             "Bearer test-token",
         )
