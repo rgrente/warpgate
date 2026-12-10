@@ -427,14 +427,23 @@ async fn resolve_own_approval(
     else {
         return Ok(ApprovalActionResponse::NotFound);
     };
-    // This POC deliberately propagates claims only into SSH browser approval
-    // rows. Other protocols retain their existing approval behavior.
-    let is_ssh_approval = row.protocol == Protocol::Ssh.to_string();
+    // Propagate verified OIDC claims into native protocol browser approval
+    // rows so SSH, DB, Kubernetes, and desktop AuthZEN admissions can bind to them.
+    let propagate_oidc_claims = [
+        Protocol::Ssh,
+        Protocol::MySql,
+        Protocol::Postgres,
+        Protocol::Kubernetes,
+        Protocol::Vnc,
+        Protocol::Rdp,
+    ]
+    .iter()
+    .any(|p| row.protocol == p.to_string());
     let Some(pending) = PendingApproval::parse(ctx, row).await? else {
         return Ok(ApprovalActionResponse::NotFound);
     };
 
-    let verified_claims = is_ssh_approval
+    let verified_claims = propagate_oidc_claims
         .then(|| {
             let session = browser_session?;
             let auth_session_id = session.get_session_id()?;
