@@ -1156,3 +1156,160 @@ def test_live_openfga_search_and_evaluation_gate_actual_http_route(
 
         control_plane = session.get(f"{url}/@warpgate/api/info")
         assert control_plane.status_code == 200
+
+
+def _create_web_ssh_and_rdp_targets(url):
+    with admin_client(url) as api:
+        users = [user for user in api.get_users() if user.username == "authzen-user"]
+        assert len(users) == 1
+        roles = api.get_user_roles(users[0].id)
+        assert roles
+        role_id = roles[0].id
+
+        ssh_target = api.create_target(
+            sdk.TargetDataRequest(
+                name=f"web-ssh-{uuid4()}",
+                require_approval=False,
+                ticket_requests_disabled=False,
+                ticket_require_approval=False,
+                options=sdk.TargetOptions(
+                    sdk.TargetOptionsTargetSSHOptions(
+                        kind="Ssh",
+                        allow_insecure_algos=False,
+                        host="127.0.0.1",
+                        port=2222,
+                        username="root",
+                        auth=sdk.SSHTargetAuth(
+                            sdk.SSHTargetAuthSshTargetPublicKeyAuth(kind="PublicKey")
+                        ),
+                    )
+                ),
+            )
+        )
+        rdp_target = api.create_target(
+            sdk.TargetDataRequest(
+                name=f"web-rdp-{uuid4()}",
+                require_approval=False,
+                ticket_requests_disabled=False,
+                ticket_require_approval=False,
+                options=sdk.TargetOptions(
+                    sdk.TargetOptionsTargetRdpOptions(
+                        kind="Rdp",
+                        compression=sdk.RdpTargetCompression.REMOTEFX,
+                        tls_security=sdk.RdpTlsSecurity.TLS12,
+                        host="127.0.0.1",
+                        port=3389,
+                        username="user",
+                        auth=sdk.RdpTargetAuth(
+                            sdk.RdpTargetAuthRdpTargetPasswordAuth(
+                                kind="Password", password="123"
+                            )
+                        ),
+                        verify_tls=False,
+                        interactive_logon=False,
+                    )
+                ),
+            )
+        )
+        api.add_target_role(ssh_target.id, role_id)
+        api.add_target_role(rdp_target.id, role_id)
+    return ssh_target, rdp_target
+
+
+def test_web_ssh_and_desktop_authzen_allow_deny_and_fail_closed(
+    processes: ProcessManager, echo_server_port
+):
+    fixture = _start_fixture(
+        processes,
+        echo_server_port,
+        authzen_env={"WARPGATE_AUTHZEN_DENY_UNCOVERED_PROTOCOLS": "true"},
+    )
+    try:
+        _ctx, pdp, url, session, _allowed, _second, _local_denied = fixture
+        ssh_target, rdp_target = _create_web_ssh_and_rdp_targets(url)
+
+        # Allow via HTTP AuthZEN PDP
+        pdp.evaluation_decision = True
+        pdp.evaluation_status = 200
+        ssh_ok = session.post(
+            f"{url}/@warpgate/api/web-ssh/sessions",
+            json={"target_id": str(ssh_target.id)},
+        )
+        assert ssh_ok.status_code == 201, ssh_ok.text
+        rdp_ok = session.post(
+            f"{url}/@warpgate/api/web-desktop/sessions",
+            json={"target_id": str(rdp_target.id)},
+        )
+        assert rdp_ok.status_code == 201, rdp_ok.text
+
+        # Deny via PDP
+        pdp.evaluation_decision = False
+        assert (
+            session.post(
+                f"{url}/@warpgate/api/web-ssh/sessions",
+                json={"target_id": str(ssh_target.id)},
+            ).status_code
+            == 403
+        )
+        assert (
+            session.post(
+                f"{url}/@warpgate/api/web-desktop/sessions",
+                json={"target_id": str(rdp_target.id)},
+            ).status_code
+            == 403
+        )
+
+        # PDP error -> fail closed (403)
+        pdp.evaluation_status = 500
+        assert (
+            session.post(
+                f"{url}/@warpgate/api/web-ssh/sessions",
+                json={"target_id": str(ssh_target.id)},
+            ).status_code
+            == 403
+        )
+        assert (
+            session.post(
+                f"{url}/@warpgate/api/web-desktop/sessions",
+                json={"target_id": str(rdp_target.id)},
+            ).status_code
+            == 403
+        )
+
+        eval_reqs = [
+            body for path, body in _recorded_requests(pdp) if path == "/access/v1/evaluation"
+        ]
+        assert len(eval_reqs) == 6
+    finally:
+        _stop_fixture(fixture)
+
+
+def test_uncovered_protocols_guard_blocks_web_clients_when_http_authzen_disabled(
+    processes: ProcessManager, echo_server_port
+):
+    fixture = _start_fixture(
+        processes,
+        echo_server_port,
+        enabled=False,
+        authzen_env={"WARPGATE_AUTHZEN_DENY_UNCOVERED_PROTOCOLS": "true"},
+    )
+    try:
+        _ctx, _pdp, url, session, _allowed, _second, _local_denied = fixture
+        ssh_target, rdp_target = _create_web_ssh_and_rdp_targets(url)
+
+        assert (
+            session.post(
+                f"{url}/@warpgate/api/web-ssh/sessions",
+                json={"target_id": str(ssh_target.id)},
+            ).status_code
+            == 403
+        )
+        assert (
+            session.post(
+                f"{url}/@warpgate/api/web-desktop/sessions",
+                json={"target_id": str(rdp_target.id)},
+            ).status_code
+            == 403
+        )
+    finally:
+        _stop_fixture(fixture)
