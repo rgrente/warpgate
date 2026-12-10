@@ -112,13 +112,9 @@ pub async fn authorize_web_client_target(
         return Ok(WebClientTargetAccess::NotFound);
     };
 
-    if warpgate_common::authzen::deny_uncovered_protocols() {
-        return Ok(WebClientTargetAccess::Forbidden);
-    }
-
     // Browser SSH does not traverse native SSH's target dial gate and cannot
-    // carry its exact consumed approval proof. This SSH-specific POC must not
-    // alter the independent RDP/VNC browser clients.
+    // carry its exact consumed approval proof. When SSH AuthZEN is active, keep
+    // refusing browser SSH; otherwise evaluate through HTTP AuthZEN if configured.
     if ssh_authzen_guards_browser_protocol(protocol)
         && !warpgate_web_ssh::ssh_authzen_allows_browser_clients()
     {
@@ -126,13 +122,33 @@ pub async fn authorize_web_client_target(
     }
 
     let identity = full.identity(protocol);
+    let Some(authorization) = authorize_for_target(config_provider, &identity, target).await?
+    else {
+        return Ok(WebClientTargetAccess::Forbidden);
+    };
 
-    Ok(authorize_for_target(config_provider, &identity, target)
-        .await?
-        .map_or(
-            WebClientTargetAccess::Forbidden,
-            WebClientTargetAccess::Authorized,
-        ))
+    match crate::authzen_admission::allows_web_client(
+        session,
+        ctx,
+        authorization.target(),
+        protocol,
+    )
+    .await
+    {
+        crate::authzen_admission::WebClientAuthzenOutcome::Allowed => {
+            Ok(WebClientTargetAccess::Authorized(authorization))
+        }
+        crate::authzen_admission::WebClientAuthzenOutcome::Denied => {
+            Ok(WebClientTargetAccess::Forbidden)
+        }
+        crate::authzen_admission::WebClientAuthzenOutcome::Disabled => {
+            if warpgate_common::authzen::deny_uncovered_protocols() {
+                Ok(WebClientTargetAccess::Forbidden)
+            } else {
+                Ok(WebClientTargetAccess::Authorized(authorization))
+            }
+        }
+    }
 }
 
 const fn ssh_authzen_guards_browser_protocol(protocol: Protocol) -> bool {

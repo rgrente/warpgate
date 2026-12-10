@@ -190,6 +190,13 @@ impl Config {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WebClientAuthzenOutcome {
+    Disabled,
+    Allowed,
+    Denied,
+}
+
 /// Unconfigured HTTP retains its historical behavior. Every configured error,
 /// missing verified identity, denial, timeout, and transport error fails closed.
 pub async fn allows(
@@ -197,30 +204,63 @@ pub async fn allows(
     ctx: &AuthenticatedRequestContext,
     target: &Target,
 ) -> bool {
+    allows_for_protocol(session, ctx, target, Protocol::Http).await
+        != WebClientAuthzenOutcome::Denied
+}
+
+/// Evaluates an in-browser client target (`ssh`, `rdp`, `vnc`) against the
+/// HTTP AuthZEN PDP when configured.
+pub async fn allows_web_client(
+    session: &Session,
+    ctx: &AuthenticatedRequestContext,
+    target: &Target,
+    protocol: Protocol,
+) -> WebClientAuthzenOutcome {
+    allows_for_protocol(session, ctx, target, protocol).await
+}
+
+async fn allows_for_protocol(
+    session: &Session,
+    ctx: &AuthenticatedRequestContext,
+    target: &Target,
+    protocol: Protocol,
+) -> WebClientAuthzenOutcome {
     let config = match Config::from_env() {
-        Ok(None) => return true,
+        Ok(None) => return WebClientAuthzenOutcome::Disabled,
         Ok(Some(config)) => config,
         Err(error) => {
             audit_operational(ctx, session, target, &error.to_string());
-            return false;
+            return WebClientAuthzenOutcome::Denied;
         }
     };
     let client = match config.client() {
         Ok(client) => client,
         Err(error) => {
             audit_operational(ctx, session, target, &error.to_string());
-            return false;
+            return WebClientAuthzenOutcome::Denied;
         }
     };
-    let result = evaluate(session, ctx, target, &client, config.vocabulary.clone()).await;
+    let result = evaluate(
+        session,
+        ctx,
+        target,
+        protocol,
+        &client,
+        config.vocabulary.clone(),
+    )
+    .await;
     match result {
         Ok(allowed) => {
             audit_decision(ctx, session, target, allowed);
-            allowed
+            if allowed {
+                WebClientAuthzenOutcome::Allowed
+            } else {
+                WebClientAuthzenOutcome::Denied
+            }
         }
         Err(reason) => {
             audit_operational(ctx, session, target, reason);
-            false
+            WebClientAuthzenOutcome::Denied
         }
     }
 }
@@ -229,6 +269,7 @@ async fn evaluate<S: AuthorizationDecisionService>(
     session: &Session,
     ctx: &AuthenticatedRequestContext,
     target: &Target,
+    protocol: Protocol,
     service: &S,
     vocabulary: AuthzenTargetVocabulary,
 ) -> Result<bool, &'static str> {
@@ -237,7 +278,10 @@ async fn evaluate<S: AuthorizationDecisionService>(
     };
     let allowed = service
         .evaluate(&AuthzenDecisionRequest::target_with_vocabulary(
-            subject.clone(), target.id.0, Protocol::Http, vocabulary,
+            subject.clone(),
+            target.id.0,
+            protocol,
+            vocabulary,
         ))
         .await
         .map_err(|_| "policy evaluation failed")?;
