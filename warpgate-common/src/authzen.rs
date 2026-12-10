@@ -22,9 +22,18 @@ use crate::Protocol;
 pub const AUTHZEN_DENY_UNCOVERED_PROTOCOLS_ENV: &str = "WARPGATE_AUTHZEN_DENY_UNCOVERED_PROTOCOLS";
 
 /// Returns `true` when uncovered protocols must fail closed rather than falling
-/// back to local-only RBAC. Unset or `"false"` returns `false`; `"true"`,
-/// malformed, or non-Unicode values fail closed (`true`).
+/// back to local-only RBAC. Checks runtime `warpgate.yaml` `authorization`
+/// config first when present, then `WARPGATE_AUTHZEN_DENY_UNCOVERED_PROTOCOLS`.
 pub fn deny_uncovered_protocols() -> bool {
+    if let Some(authz) = runtime_authorization_config() {
+        return match authz.mode {
+            crate::config::AuthorizationMode::Local => false,
+            crate::config::AuthorizationMode::Hybrid => authz
+                .authzen
+                .as_ref()
+                .is_none_or(|c| c.deny_uncovered_protocols),
+        };
+    }
     deny_uncovered_protocols_from(|name| std::env::var_os(name))
 }
 
@@ -616,8 +625,45 @@ struct ClientPoolKey {
 }
 
 static CLIENT_POOL: OnceLock<Mutex<HashMap<ClientPoolKey, Arc<AuthzenClient>>>> = OnceLock::new();
+static RUNTIME_AUTHZ_CONFIG: OnceLock<Mutex<Option<crate::config::AuthorizationConfig>>> =
+    OnceLock::new();
+
+pub fn set_runtime_authorization_config(config: Option<crate::config::AuthorizationConfig>) {
+    let slot = RUNTIME_AUTHZ_CONFIG.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = slot.lock() {
+        *guard = config;
+    }
+}
+
+pub fn runtime_authorization_config() -> Option<crate::config::AuthorizationConfig> {
+    RUNTIME_AUTHZ_CONFIG
+        .get()
+        .and_then(|slot| slot.lock().ok())
+        .and_then(|guard| guard.clone())
+}
+
+pub fn runtime_native_approval_ttl() -> Option<Duration> {
+    let authz = runtime_authorization_config()?;
+    if authz.mode != crate::config::AuthorizationMode::Hybrid {
+        return None;
+    }
+    let secs = authz.authzen?.native_approval_ttl_seconds;
+    (60..=3600)
+        .contains(&secs)
+        .then(|| Duration::from_secs(secs))
+}
 
 impl AuthzenEnvConfig {
+    pub fn from_runtime_or_env(
+        keys: &AuthzenEnvKeys,
+        require_search_when_required: bool,
+    ) -> Result<Option<Self>, AuthzenEnvConfigError> {
+        if let Some(authz) = runtime_authorization_config() {
+            return Self::from_authorization_config(&authz, |name| std::env::var_os(name));
+        }
+        Self::from_env(keys, require_search_when_required)
+    }
+
     pub fn from_env(
         keys: &AuthzenEnvKeys,
         require_search_when_required: bool,
@@ -779,6 +825,78 @@ impl AuthzenEnvConfig {
             guard.insert(key, Arc::clone(&client));
         }
         Ok(client)
+    }
+
+    pub fn from_authorization_config(
+        authz: &crate::config::AuthorizationConfig,
+        mut get_env: impl FnMut(&str) -> Option<std::ffi::OsString>,
+    ) -> Result<Option<Self>, AuthzenEnvConfigError> {
+        use crate::config::AuthorizationMode;
+
+        match authz.mode {
+            AuthorizationMode::Local => return Ok(None),
+            AuthorizationMode::Hybrid => {}
+        }
+        let Some(cfg) = authz.authzen.as_ref() else {
+            return Err(AuthzenEnvConfigError::Incomplete);
+        };
+        let bearer = match (&cfg.bearer_token, &cfg.bearer_token_env) {
+            (Some(_), Some(_)) | (None, None) => return Err(AuthzenEnvConfigError::Incomplete),
+            (Some(secret), None) => secret.expose_secret().clone(),
+            (None, Some(var_name)) => {
+                let raw = get_env(var_name).ok_or(AuthzenEnvConfigError::Incomplete)?;
+                raw.into_string()
+                    .map_err(|_| AuthzenEnvConfigError::InvalidEnvironment)?
+            }
+        };
+        if bearer.is_empty() {
+            return Err(AuthzenEnvConfigError::Incomplete);
+        }
+        let model = match (&cfg.model_id_header, &cfg.model_id) {
+            (None, None) => None,
+            (Some(h), Some(id)) => Some((h.clone(), id.clone())),
+            _ => return Err(AuthzenEnvConfigError::Incomplete),
+        };
+        let endpoint = cfg
+            .evaluation_endpoint
+            .parse::<Url>()
+            .map_err(|_| AuthzenEnvConfigError::InvalidEndpoint)?;
+        let permitted_scheme =
+            endpoint.scheme() == "https" || (cfg.allow_insecure_http && endpoint.scheme() == "http");
+        if !permitted_scheme
+            || endpoint.host_str().is_none()
+            || !endpoint.username().is_empty()
+            || endpoint.password().is_some()
+            || endpoint.fragment().is_some()
+        {
+            return Err(AuthzenEnvConfigError::InvalidEndpoint);
+        }
+        let search_endpoint = cfg
+            .resource_search_endpoint
+            .as_deref()
+            .map(|value| {
+                value
+                    .parse::<Url>()
+                    .map_err(|_| AuthzenEnvConfigError::InvalidSearchEndpoint)
+            })
+            .transpose()?;
+        if let Some(search_endpoint) = &search_endpoint {
+            validate_resource_search_endpoint(&endpoint, search_endpoint)
+                .map_err(|_| AuthzenEnvConfigError::InvalidSearchEndpoint)?;
+        }
+        if !(60..=3600).contains(&cfg.native_approval_ttl_seconds) {
+            return Err(AuthzenEnvConfigError::InvalidEnvironment);
+        }
+        let vocabulary = AuthzenTargetVocabulary::new(cfg.action.clone(), cfg.resource_type.clone())
+            .map_err(|_| AuthzenEnvConfigError::InvalidVocabulary)?;
+
+        Ok(Some(Self {
+            endpoint,
+            search_endpoint,
+            bearer,
+            model,
+            vocabulary,
+        }))
     }
 }
 
@@ -1828,5 +1946,56 @@ mod tests {
             use std::os::unix::ffi::OsStringExt;
             assert!(deny_uncovered_protocols_from(|_| Some(OsString::from_vec(vec![0xff]))));
         }
+    }
+
+    #[test]
+    fn authorization_yaml_config_validates_modes_and_secrets() {
+        use std::ffi::OsString;
+        use crate::config::{AuthorizationConfig, AuthorizationMode, AuthzenYamlConfig};
+
+        let local = AuthorizationConfig::default();
+        assert!(AuthzenEnvConfig::from_authorization_config(&local, |_| None)
+            .unwrap()
+            .is_none());
+
+        let hybrid_missing_block = AuthorizationConfig {
+            mode: AuthorizationMode::Hybrid,
+            authzen: None,
+        };
+        assert!(matches!(
+            AuthzenEnvConfig::from_authorization_config(&hybrid_missing_block, |_| None),
+            Err(AuthzenEnvConfigError::Incomplete)
+        ));
+
+        let valid_yaml: AuthorizationConfig = serde_json::from_value(json!({
+            "mode": "hybrid",
+            "authzen": {
+                "evaluation_endpoint": "https://pdp.example/access/v1/evaluation",
+                "resource_search_endpoint": "https://pdp.example/access/v1/search/resource",
+                "bearer_token_env": "MY_PDP_TOKEN"
+            }
+        }))
+        .unwrap();
+        let parsed = AuthzenEnvConfig::from_authorization_config(&valid_yaml, |name| {
+            (name == "MY_PDP_TOKEN").then(|| OsString::from("secret-token"))
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(parsed.vocabulary.action().as_str(), "connect");
+        assert_eq!(parsed.vocabulary.resource_type().as_str(), "target");
+        assert_eq!(parsed.bearer, "secret-token");
+
+        let mut bad_http: AuthzenYamlConfig = valid_yaml.authzen.clone().unwrap();
+        bad_http.evaluation_endpoint = "http://pdp.example/access/v1/evaluation".to_owned();
+        assert!(matches!(
+            AuthzenEnvConfig::from_authorization_config(
+                &AuthorizationConfig {
+                    mode: AuthorizationMode::Hybrid,
+                    authzen: Some(bad_http),
+                },
+                |_| Some(OsString::from("secret-token")),
+            ),
+            Err(AuthzenEnvConfigError::InvalidEndpoint)
+        ));
     }
 }

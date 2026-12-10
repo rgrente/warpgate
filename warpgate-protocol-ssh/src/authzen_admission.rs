@@ -65,7 +65,7 @@ pub(crate) enum SessionProofKind {
 }
 
 fn load_config() -> Result<Option<AuthzenEnvConfig>, ConfigError> {
-    AuthzenEnvConfig::from_env(&ENV_KEYS, false).map_err(ConfigError::from)
+    AuthzenEnvConfig::from_runtime_or_env(&ENV_KEYS, false).map_err(ConfigError::from)
 }
 
 /// Search the SSH resources visible to the exact fresh untargeted approval

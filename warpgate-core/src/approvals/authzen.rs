@@ -4,7 +4,7 @@ use sea_orm::DatabaseConnection;
 use tracing::warn;
 use warpgate_common::authzen::{
     AuthorizationDecisionService, AuthzenDecisionRequest, AuthzenEnvConfig, AuthzenEnvConfigError,
-    AuthzenEnvKeys, AuthzenTargetVocabulary,
+    AuthzenEnvKeys, AuthzenTargetVocabulary, runtime_native_approval_ttl,
 };
 use warpgate_common::{Protocol, TargetId, UserId, UserSessionId};
 
@@ -70,7 +70,7 @@ fn parse_approval_ttl(
 }
 
 fn load_config() -> Result<Option<AuthzenEnvConfig>, AuthzenEnvConfigError> {
-    AuthzenEnvConfig::from_env(&ENV_KEYS, false)
+    AuthzenEnvConfig::from_runtime_or_env(&ENV_KEYS, false)
 }
 
 /// Returns `true` when shared protocol AuthZEN (`WARPGATE_AUTHZEN_*`) is
@@ -99,12 +99,15 @@ pub async fn evaluate_protocol_authzen(
             return ProtocolAuthzenOutcome::Denied;
         }
     };
-    let approval_ttl = match parse_approval_ttl(|name| std::env::var_os(name)) {
-        Ok(ttl) => ttl,
-        Err(error) => {
-            warn!(%error, %protocol, target = %target_name, "AuthZEN approval TTL error; failing closed");
-            return ProtocolAuthzenOutcome::Denied;
-        }
+    let approval_ttl = match runtime_native_approval_ttl() {
+        Some(ttl) => ttl,
+        None => match parse_approval_ttl(|name| std::env::var_os(name)) {
+            Ok(ttl) => ttl,
+            Err(error) => {
+                warn!(%error, %protocol, target = %target_name, "AuthZEN approval TTL error; failing closed");
+                return ProtocolAuthzenOutcome::Denied;
+            }
+        },
     };
     let client = match config.client() {
         Ok(client) => client,

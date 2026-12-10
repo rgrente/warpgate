@@ -57,7 +57,7 @@ pub(crate) enum ConfigError {
 }
 
 fn load_config() -> Result<Option<AuthzenEnvConfig>, ConfigError> {
-    AuthzenEnvConfig::from_env(&ENV_KEYS, true).map_err(ConfigError::from)
+    AuthzenEnvConfig::from_runtime_or_env(&ENV_KEYS, true).map_err(ConfigError::from)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

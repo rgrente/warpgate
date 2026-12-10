@@ -192,6 +192,9 @@ impl Services {
         admin_token: Option<String>,
         params: GlobalParams,
     ) -> Result<Self> {
+        warpgate_common::authzen::set_runtime_authorization_config(
+            config.store.authorization.clone(),
+        );
         let db = connect_to_db_and_migrate(&config, &params).await?;
         let cluster = Arc::new(Cluster::new(db.clone(), config.store.http.listen.port()).await?);
         let recordings = Arc::new(SessionRecordings::new(db.clone(), &params, cluster.node_id));
