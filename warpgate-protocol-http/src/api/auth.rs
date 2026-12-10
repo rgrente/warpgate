@@ -20,10 +20,12 @@ use warpgate_admin::api::cluster_proxy::{
     Owner, ReparseForwardedResponse, forwarded_error, parse_forwarded_body,
     proxy_or_serve_pending_login,
 };
-use warpgate_admin::approvals::{Approver, PendingApproval, resolve_pending_approval};
+use warpgate_admin::approvals::{
+    Approver, PendingApproval, resolve_pending_approval, resolve_pending_approval_with_oidc_claims,
+};
 use warpgate_common::auth::{ApprovalKind, AuthCredential, AuthResult, AuthState, CredentialKind};
 use warpgate_common::helpers::username::username_eq_ci;
-use warpgate_common::{Secret, UserSessionId, WarpgateError};
+use warpgate_common::{Protocol, Secret, UserSessionId, WarpgateError};
 use warpgate_common_http::auth::{AuthenticatedRequestContext, UnauthenticatedRequestContext};
 use warpgate_common_http::logging::get_client_ip_addr;
 use warpgate_common_http::{RequestAuthorization, SessionAuthorization};
@@ -282,6 +284,7 @@ impl Api {
             // Rejected first, so anything waiting on the state sees the outcome
             // before it is dropped.
             state_arc.lock().await.reject();
+            session.clear_sso_login_state();
             if let Some(session_id) = session.get_session_id() {
                 services
                     .auth_state_store
@@ -346,7 +349,14 @@ impl Api {
             return Ok(AuthStateResponse::NotFound);
         };
 
-        match SAR::find_user_approval(&ctx.services().db, user.username(), id).await? {
+        match SAR::find_user_approval(
+            &ctx.services().db,
+            user.username(),
+            user.user_id(),
+            id,
+        )
+        .await?
+        {
             Some(row) => request_to_auth_state(ctx.services(), row)
                 .await
                 .map(Json)
@@ -363,11 +373,13 @@ impl Api {
     async fn api_approve_auth(
         &self,
         ctx: AuthedSession,
+        session: &Session,
         id: Path<Uuid>,
         body: Json<ApproveAuthRequest>,
     ) -> poem::Result<ApprovalActionResponse> {
         resolve_own_approval(
             &ctx,
+            Some(session),
             UserSessionId(*id),
             ApprovalDecision::Approved(body.scope),
         )
@@ -384,7 +396,7 @@ impl Api {
         ctx: AuthedSession,
         id: Path<Uuid>,
     ) -> poem::Result<ApprovalActionResponse> {
-        resolve_own_approval(&ctx, UserSessionId(*id), ApprovalDecision::Rejected).await
+        resolve_own_approval(&ctx, None, UserSessionId(*id), ApprovalDecision::Rejected).await
     }
 }
 
@@ -396,6 +408,7 @@ impl Api {
 /// tick.
 async fn resolve_own_approval(
     ctx: &AuthenticatedRequestContext,
+    browser_session: Option<&Session>,
     session_id: UserSessionId,
     decision: ApprovalDecision,
 ) -> poem::Result<ApprovalActionResponse> {
@@ -404,15 +417,46 @@ async fn resolve_own_approval(
     };
 
     let Some(row) =
-        SAR::find_user_approval(&ctx.services().db, user.username(), session_id).await?
+        SAR::find_user_approval(
+            &ctx.services().db,
+            user.username(),
+            user.user_id(),
+            session_id,
+        )
+        .await?
     else {
         return Ok(ApprovalActionResponse::NotFound);
     };
+    // This POC deliberately propagates claims only into SSH browser approval
+    // rows. Other protocols retain their existing approval behavior.
+    let is_ssh_approval = row.protocol == Protocol::Ssh.to_string();
     let Some(pending) = PendingApproval::parse(ctx, row).await? else {
         return Ok(ApprovalActionResponse::NotFound);
     };
 
-    if !resolve_pending_approval(ctx, Approver::TheUserThemselves, pending, decision).await? {
+    let verified_claims = is_ssh_approval
+        .then(|| {
+            let session = browser_session?;
+            let auth_session_id = session.get_session_id()?;
+            session
+                .get_sso_login_state()?
+                .claims_for(user.user_id(), auth_session_id)
+                .cloned()
+        })
+        .flatten();
+    let resolved = if let Some(claims) = verified_claims.as_ref() {
+        resolve_pending_approval_with_oidc_claims(
+            ctx,
+            Approver::TheUserThemselves,
+            pending,
+            decision,
+            claims,
+        )
+        .await?
+    } else {
+        resolve_pending_approval(ctx, Approver::TheUserThemselves, pending, decision).await?
+    };
+    if !resolved {
         return Ok(ApprovalActionResponse::NotFound);
     }
 
@@ -579,6 +623,10 @@ async fn submit_and_finalize(
             Ok(LoginResponse::Success)
         }
         Err(rejection) => {
+            if rejection.credential_rejected || matches!(rejection.state, AuthResult::Rejected) {
+                let session = <&Session>::from_request_without_body(req).await?;
+                session.clear_sso_login_state();
+            }
             if rejection.credential_rejected {
                 record_failed_login_attempt(
                     services,

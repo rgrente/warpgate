@@ -121,6 +121,7 @@ pub async fn authenticate<O: TargetOptionsVariant>(
                     ],
                     Some(remote_address.ip()),
                     Some("password"),
+                    true,
                 )
                 .await?;
 

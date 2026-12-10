@@ -342,6 +342,7 @@ impl Services {
         supported_credential_types: &[CredentialKind],
         remote_ip: Option<IpAddr>,
         rate_limit_credential_type: Option<&str>,
+        allow_web_approval_bypass: bool,
     ) -> Result<Arc<Mutex<AuthState>>, WarpgateError> {
         let (user, policy) = AuthStateStore::resolve_user_and_policy(
             &self.config_provider,
@@ -371,6 +372,7 @@ impl Services {
             target_name,
             policy,
             remote_ip,
+            allow_web_approval_bypass,
         ))
     }
 

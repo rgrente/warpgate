@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use poem::session::Session;
 use poem_openapi::param::Query;
 use poem_openapi::payload::Json;
 use poem_openapi::{ApiResponse, Object, OpenApi};
@@ -48,6 +49,7 @@ impl Api {
     #[oai(path = "/targets", method = "get", operation_id = "get_targets")]
     async fn api_get_all_targets(
         &self,
+        session: &Session,
         ctx: AuthedSession,
         search: Query<Option<String>>,
     ) -> Result<GetTargetsResponse, WarpgateError> {
@@ -63,8 +65,11 @@ impl Api {
 
         let all_targets: Vec<TargetConfig> = services.config_provider.list_targets().await?;
 
-        let mut targets =
-            fuzzy_filter_targets(&all_targets, &groups, search.as_deref().unwrap_or_default());
+        // Establish the complete locally authorized set before applying the
+        // attacker-controlled fuzzy query. Otherwise a query that hides every
+        // HTTP target could suppress a required PDP search and reveal whether
+        // a matching non-HTTP target exists.
+        let mut targets: Vec<&TargetConfig> = all_targets.iter().collect();
 
         match &ctx.auth {
             RequestAuthorization::Session(SessionAuthorization::Ticket { target_id, .. }) => {
@@ -81,6 +86,32 @@ impl Api {
                 targets.retain(|t| authorized_ids.contains(&t.id));
             }
         }
+
+        // Only HTTP list visibility participates in this experimental slice.
+        // Do not require browser identity or contact the PDP when local
+        // authorization left no HTTP targets (notably admin-token and SSH-only
+        // lists). Once any HTTP target is eligible, however, search failure
+        // fails the complete mixed-protocol request before anything is exposed.
+        if has_http_target(&targets) {
+            let authzen_http_ids =
+                crate::authzen_admission::authorized_http_target_ids(session, &ctx)
+                    .await
+                    .map_err(|error| WarpgateError::Other(Box::new(error)))?;
+            if let Some(authzen_http_ids) = authzen_http_ids {
+                targets.retain(|target| {
+                    !matches!(&target.options, TargetOptions::Http(_))
+                        || authzen_http_ids.contains(&target.id)
+                });
+            }
+        }
+
+        let visible_ids = targets
+            .iter()
+            .map(|target| target.id)
+            .collect::<std::collections::HashSet<_>>();
+        let mut targets =
+            fuzzy_filter_targets(&all_targets, &groups, search.as_deref().unwrap_or_default());
+        targets.retain(|target| visible_ids.contains(&target.id));
 
         let result: Vec<TargetSnapshot> = targets
             .into_iter()
@@ -116,6 +147,12 @@ impl Api {
     }
 }
 
+fn has_http_target(targets: &[&TargetConfig]) -> bool {
+    targets
+        .iter()
+        .any(|target| matches!(&target.options, TargetOptions::Http(_)))
+}
+
 fn default_http_path(url: &str) -> Option<String> {
     let url = url::Url::parse(url).ok()?;
     let path = &url[url::Position::BeforePath..url::Position::AfterFragment];
@@ -128,7 +165,44 @@ fn default_http_path(url: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::default_http_path;
+    use warpgate_common::{
+        Target as TargetConfig, TargetHTTPOptions, TargetOptions, TargetSSHOptions,
+    };
+
+    use super::{default_http_path, has_http_target};
+
+    fn target(options: TargetOptions) -> TargetConfig {
+        TargetConfig {
+            id: Default::default(),
+            name: "target".into(),
+            description: String::new(),
+            allow_roles: vec![],
+            options,
+            rate_limit_bytes_per_second: None,
+            group_id: None,
+            ticket_max_duration_seconds: None,
+            ticket_requests_disabled: false,
+            ticket_require_approval: false,
+            require_approval: false,
+            ticket_max_uses: None,
+            provider: None,
+        }
+    }
+
+    #[test]
+    fn authzen_search_requires_a_locally_eligible_http_target() {
+        let ssh = target(TargetOptions::Ssh(
+            serde_json::from_str::<TargetSSHOptions>(r#"{"host":"ssh.example"}"#).unwrap(),
+        ));
+        let http = target(TargetOptions::Http(
+            serde_json::from_str::<TargetHTTPOptions>(r#"{"url":"https://http.example"}"#)
+                .unwrap(),
+        ));
+
+        assert!(!has_http_target(&[]));
+        assert!(!has_http_target(&[&ssh]));
+        assert!(has_http_target(&[&ssh, &http]));
+    }
 
     #[test]
     fn extracts_default_http_path() {

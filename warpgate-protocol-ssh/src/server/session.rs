@@ -155,6 +155,8 @@ pub struct ServerSession {
     /// sessions: a ticket binds one target and grants no account-wide
     /// authorization, so a ticket session reaching the menu fails closed.
     authorized_identity: Option<AuthorizedIdentity>,
+    /// The exact class of consumed web approval available to AuthZEN.
+    authzen_proof_kind: Option<crate::authzen_admission::SessionProofKind>,
     session_handle: Option<russh::server::Handle>,
     channels: ChannelRegistry,
     /// Client-side events for channel ids no registered channel carries yet.
@@ -324,6 +326,7 @@ impl ServerSession {
             id,
             user_info: None,
             authorized_identity: None,
+            authzen_proof_kind: None,
             session_handle: None,
             channels: ChannelRegistry::new(),
             deferred_server_events: vec![],
@@ -507,6 +510,7 @@ impl ServerSession {
                 &self.supported_credential_kinds(),
                 Some(self.remote_address.ip()),
                 rate_limit_credential_type,
+                crate::authzen_admission::allows_remembered_web_approval(),
             )
             .await?;
         self.auth_state = Some((state.clone(), target_name.to_string()));
@@ -832,6 +836,58 @@ impl ServerSession {
 
     /// The dial consumes the capability minted when the target session started.
     async fn connect_remote(&mut self, admitted: AdmittedTarget<TargetSSHOptions>) -> Result<()> {
+        let target = admitted.target();
+        let authzen_allowed = match self.authzen_proof_kind {
+            Some(crate::authzen_admission::SessionProofKind::UntargetedMenu) => {
+                if crate::authzen_admission::menu_admission_checks_required() {
+                    // A menu selection can sit in the administrator-approval
+                    // gate indefinitely. These checks validate an admission
+                    // snapshot immediately before and after the network PDP
+                    // call. A local change can still race the residual gap
+                    // between the second check and the dial; this is not a
+                    // linearizable authorization transaction.
+                    self.menu_capability_is_current(&admitted).await
+                        && crate::authzen_admission::allows_menu_selection(
+                            &self.services.db,
+                            self.id,
+                            target.id.0,
+                            &target.name,
+                            admitted.user_info(),
+                        )
+                        .await
+                        && self.menu_capability_is_current(&admitted).await
+                } else {
+                    // Preserve the pre-AuthZEN menu behavior: administrator
+                    // approval consumes the capability admitted at selection.
+                    true
+                }
+            }
+            Some(crate::authzen_admission::SessionProofKind::NamedTarget) => {
+                crate::authzen_admission::allows(
+                    &self.services.db,
+                    self.id,
+                    target.id.0,
+                    &target.name,
+                    admitted.user_info(),
+                )
+                .await
+            }
+            None => crate::authzen_admission::allows(
+                &self.services.db,
+                self.id,
+                target.id.0,
+                &target.name,
+                admitted.user_info(),
+            )
+            .await,
+        };
+        if !authzen_allowed {
+            warn!(target_id = %target.id, "SSH connection denied by AuthZEN admission");
+            self.emit_service_message("Access denied")?;
+            self.request_disconnect();
+            self.disconnect_server().await;
+            anyhow::bail!("SSH connection denied by AuthZEN admission");
+        }
         let ssh_chain = resolve_approved_ssh_chain(&self.services, admitted).await?;
 
         let visual_chain = self.make_visual_connection_chain(&ssh_chain[..]).await?;
@@ -843,6 +899,33 @@ impl ServerSession {
         self.emit_pty_output(b"\r\n")?;
         self.service_output.start_progress(visual_chain).await;
         Ok(())
+    }
+
+    async fn menu_capability_is_current(
+        &self,
+        admitted: &AdmittedTarget<TargetSSHOptions>,
+    ) -> bool {
+        let Some(identity) = self.authorized_identity.as_ref() else {
+            return false;
+        };
+        if identity.id != admitted.user_info().id {
+            return false;
+        }
+
+        let config_provider = self.services.config_provider.as_ref();
+        let current = match config_provider.get_target_by_id(admitted.target().id).await {
+            Ok(Some(target)) => target,
+            Ok(None) | Err(_) => return false,
+        };
+        let current = match authorize_for_target(config_provider, identity, current).await {
+            Ok(Some(authorization)) => authorization,
+            Ok(None) | Err(_) => return false,
+        };
+
+        // Full equality is intentionally conservative: options, name,
+        // approval/rate-limit policy and all other capability-bearing target
+        // attributes must still describe exactly what the administrator saw.
+        current.target() == admitted.target()
     }
 
     async fn make_visual_connection_chain(
@@ -911,6 +994,26 @@ impl ServerSession {
                     self.disconnect_server().await;
                     return Ok(());
                 };
+                let user_info = self.user_info.as_ref().ok_or(
+                    WarpgateError::InconsistentState("No authenticated user".into()),
+                )?;
+                if matches!(
+                    self.authzen_proof_kind,
+                    Some(crate::authzen_admission::SessionProofKind::UntargetedMenu)
+                ) && !crate::authzen_admission::allows_menu_selection(
+                    &self.services.db,
+                    self.id,
+                    target_id.0,
+                    &authorization.target().name,
+                    user_info,
+                )
+                .await
+                {
+                    self.emit_service_message("Access denied")?;
+                    self.request_disconnect();
+                    self.disconnect_server().await;
+                    return Ok(());
+                }
                 let started = self
                     .server_handle
                     .lock()
@@ -1132,11 +1235,22 @@ impl ServerSession {
             .ok_or(WarpgateError::InconsistentState("No username".into()))?;
         let username = user_info.username.as_str();
 
-        let authorized_ids = self
+        let mut authorized_ids = self
             .services
             .config_provider
             .authorized_target_ids(user_info.id)
             .await?;
+
+        if let Some(search_ids) = crate::authzen_admission::authorized_menu_target_ids(
+            &self.services.db,
+            self.id,
+            user_info.id,
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!(error))?
+        {
+            authorized_ids.retain(|id| search_ids.contains(id));
+        }
 
         let mut authorized_targets = self
             .services
@@ -2562,7 +2676,9 @@ impl ServerSession {
                     // An explicit decision recorded for this session wins over
                     // a remembered grant, so it is pulled first.
                     self.services.apply_recorded_user_decision(&self.id).await?;
-                    self.services.try_web_approval_bypass(&state_arc).await?;
+                    if crate::authzen_admission::allows_remembered_web_approval() {
+                        self.services.try_web_approval_bypass(&state_arc).await?;
+                    }
                     state = state_arc.lock().await;
                 }
 
@@ -2570,6 +2686,15 @@ impl ServerSession {
 
                 match user_auth_result {
                     AuthResult::Accepted { user_info } => {
+                        if target_name.is_empty()
+                            && !crate::authzen_admission::allows_untargeted_login()
+                        {
+                            warn!(
+                                username = %username,
+                                "Untargeted SSH login denied while AuthZEN admission is enabled"
+                            );
+                            return Ok(AuthResult::Rejected);
+                        }
                         // Successful auth clears the failed-attempt counters.
                         let _ = self
                             .services
@@ -2599,6 +2724,11 @@ impl ServerSession {
                             Some(authorization)
                         };
                         self.authorized_identity = Some(identity);
+                        self.authzen_proof_kind = Some(if target_name.is_empty() {
+                            crate::authzen_admission::SessionProofKind::UntargetedMenu
+                        } else {
+                            crate::authzen_admission::SessionProofKind::NamedTarget
+                        });
                         self._auth_accept(user_info.clone(), authorization).await?;
                         Ok(AuthResult::Accepted { user_info })
                     }
@@ -2606,6 +2736,13 @@ impl ServerSession {
                 }
             }
             AuthSelector::Ticket { secret } => {
+                // AuthZEN requires a fresh target-bound browser approval, which
+                // a ticket cannot provide. Reject before the consuming helper:
+                // a denied attempt must not spend one of the ticket's uses.
+                if !crate::authzen_admission::allows_ticket_login() {
+                    warn!("SSH ticket login denied while AuthZEN admission is enabled");
+                    return Ok(AuthResult::Rejected);
+                }
                 match authorize_and_spend_ticket(
                     &self.services.db,
                     &self.services.login_protection,

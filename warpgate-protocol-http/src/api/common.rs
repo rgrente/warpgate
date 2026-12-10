@@ -112,6 +112,15 @@ pub async fn authorize_web_client_target(
         return Ok(WebClientTargetAccess::NotFound);
     };
 
+    // Browser SSH does not traverse native SSH's target dial gate and cannot
+    // carry its exact consumed approval proof. This SSH-specific POC must not
+    // alter the independent RDP/VNC browser clients.
+    if ssh_authzen_guards_browser_protocol(protocol)
+        && !warpgate_web_ssh::ssh_authzen_allows_browser_clients()
+    {
+        return Ok(WebClientTargetAccess::Forbidden);
+    }
+
     let identity = full.identity(protocol);
 
     Ok(authorize_for_target(config_provider, &identity, target)
@@ -122,6 +131,10 @@ pub async fn authorize_web_client_target(
         ))
 }
 
+const fn ssh_authzen_guards_browser_protocol(protocol: Protocol) -> bool {
+    matches!(protocol, Protocol::Ssh)
+}
+
 /// only the protocols that can be proxied through a web client (SSH, RDP, VNC)
 const fn web_client_protocol(options: &TargetOptions) -> Option<Protocol> {
     match options {
@@ -129,6 +142,50 @@ const fn web_client_protocol(options: &TargetOptions) -> Option<Protocol> {
         TargetOptions::Vnc(_) => Some(Protocol::Vnc),
         TargetOptions::Rdp(_) => Some(Protocol::Rdp),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options(value: serde_json::Value) -> TargetOptions {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn web_client_protocol_selects_only_ssh_and_desktop_targets() {
+        assert_eq!(
+            web_client_protocol(&options(
+                serde_json::json!({"ssh": {"host": "ssh.example"}}),
+            )),
+            Some(Protocol::Ssh)
+        );
+        assert_eq!(
+            web_client_protocol(&options(
+                serde_json::json!({"rdp": {"host": "rdp.example"}}),
+            )),
+            Some(Protocol::Rdp)
+        );
+        assert_eq!(
+            web_client_protocol(&options(
+                serde_json::json!({"vnc": {"host": "vnc.example"}}),
+            )),
+            Some(Protocol::Vnc)
+        );
+        assert_eq!(
+            web_client_protocol(&options(
+                serde_json::json!({"http": {"url": "https://app.example"}}),
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn ssh_authzen_browser_guard_does_not_cover_desktop_protocols() {
+        assert!(ssh_authzen_guards_browser_protocol(Protocol::Ssh));
+        assert!(!ssh_authzen_guards_browser_protocol(Protocol::Rdp));
+        assert!(!ssh_authzen_guards_browser_protocol(Protocol::Vnc));
     }
 }
 

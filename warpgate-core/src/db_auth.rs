@@ -226,6 +226,7 @@ async fn authorize_user<T: DbAuthTransport>(
             supported_credential_kinds(T::SUPPORTS_WEB_APPROVAL),
             Some(remote_ip),
             Some("password"),
+            true,
         )
         .await?;
 

@@ -299,6 +299,7 @@ async fn authorize_kubernetes_identity(
             &[CredentialKind::WebUserApproval],
             client_ip,
             None,
+            true,
         )
         .await?;
 

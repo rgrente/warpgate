@@ -10566,6 +10566,7 @@ dependencies = [
  "warpgate-db-migrations",
  "warpgate-ldap",
  "warpgate-protocol-ssh",
+ "warpgate-sso",
  "warpgate-tls",
 ]
 
@@ -11119,6 +11120,7 @@ dependencies = [
  "russh",
  "sea-orm",
  "serde",
+ "serde_json",
  "termcolor",
  "termwiz",
  "thiserror 2.0.21",

@@ -6,7 +6,7 @@ use tracing::{debug, error, warn};
 
 use crate::{
     GroupClaim, SsoClient, SsoError, SsoInternalProviderConfig, SsoLoginResponse, SsoResult,
-    flatten_group_claim,
+    VerifiedOidcClaims, flatten_group_claim,
 };
 
 #[derive(Serialize, Deserialize, Debug)]
@@ -51,7 +51,7 @@ impl SsoLoginRequest {
 
 /// Map verified OIDC claims (+ optional userinfo claims) into a SsoLoginResponse.
 /// Shared by the interactive code flow and the bearer-token (kubectl) flow.
-pub async fn map_sso_result(
+pub(crate) async fn map_sso_result(
     config: &SsoInternalProviderConfig,
     result: SsoResult,
 ) -> SsoLoginResponse {
@@ -96,6 +96,17 @@ pub async fn map_sso_result(
         .map(ToString::to_string);
     let email_verified = get_claim!(email_verified);
 
+    // This is the deliberately narrow security boundary for claims intended
+    // for future authorization use. `result.claims` exists only after the OIDC
+    // verifier has checked the ID token; do not fall back to SsoLoginResponse
+    // fields, UserInfo, or caller-provided JSON here.
+    let verified_oidc_claims = VerifiedOidcClaims::new(
+        result.claims.issuer().as_str().to_owned(),
+        result.claims.subject().as_str().to_owned(),
+        extract_id_token_groups(&result, config.roles_claim()),
+        result.claims.expiration().timestamp(),
+    );
+
     let (access_groups, admin_groups) =
         match crate::google_groups::fetch_groups_if_configured(config, email.as_deref()).await {
             Ok(Some(google_groups)) => (Some(google_groups.clone()), Some(google_groups)),
@@ -134,7 +145,21 @@ pub async fn map_sso_result(
             .get("sid")
             .and_then(|sid| sid.as_str())
             .map(ToString::to_string),
+        verified_oidc_claims,
     }
+}
+
+/// Read groups only from claims covered by the verified ID token signature.
+/// Missing or malformed claims remain distinguishable from a verified empty
+/// claim so authorization consumers can fail closed.
+fn extract_id_token_groups(result: &SsoResult, claim: &str) -> Option<Vec<String>> {
+    result
+        .claims
+        .additional_claims()
+        .0
+        .get(claim)
+        .and_then(|raw| serde_json::from_value::<GroupClaim>(raw.clone()).ok())
+        .map(flatten_group_claim)
 }
 
 /// `None` leaves the user's roles as they are.
@@ -228,6 +253,69 @@ mod tests {
         assert_eq!(
             response.preferred_username.as_deref(),
             Some("alice@example.com")
+        );
+        assert_eq!(
+            response.verified_oidc_claims.issuer(),
+            "https://idp.example.com"
+        );
+        assert_eq!(response.verified_oidc_claims.subject(), "alice");
+        assert!(response.verified_oidc_claims.groups().is_none());
+        assert_eq!(response.verified_oidc_claims.expires_at(), 2);
+    }
+
+    #[tokio::test]
+    async fn verified_projection_uses_only_id_token_claims() {
+        let claims = json!({
+            "iss": "https://idp.example.com", "sub": "id-token-subject",
+            "aud": "warpgate", "iat": 1, "exp": 2,
+            "groups": ["ssh-users", "ops", "ops"],
+        });
+        let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let key =
+            jsonwebtoken::EncodingKey::from_ec_pem(key_pair.serialize_pem().as_bytes()).unwrap();
+        let token = jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256),
+            &claims,
+            &key,
+        )
+        .unwrap()
+        .parse()
+        .unwrap();
+        let result = crate::SsoResult {
+            token,
+            claims: serde_json::from_value(claims).unwrap(),
+            userinfo_claims: Some(
+                openidconnect::UserInfoClaims::from_json::<std::io::Error>(
+                    &serde_json::to_vec(&json!({
+                        "sub": "different-subject",
+                        "groups": ["userinfo-admins"],
+                    }))
+                    .unwrap(),
+                    None,
+                )
+                .unwrap(),
+            ),
+        };
+        let config = serde_json::from_value(json!({
+            "type": "custom", "client_id": "warpgate", "client_secret": "secret",
+            "issuer_url": "https://idp.example.com", "scopes": [],
+            "roles_claim": "groups",
+        }))
+        .unwrap();
+
+        let response = super::map_sso_result(&config, result).await;
+
+        assert_eq!(
+            response.verified_oidc_claims.issuer(),
+            "https://idp.example.com"
+        );
+        assert_eq!(
+            response.verified_oidc_claims.subject(),
+            "id-token-subject"
+        );
+        assert_eq!(
+            response.verified_oidc_claims.groups(),
+            Some(["ops".to_string(), "ssh-users".to_string()].as_slice())
         );
     }
 }
