@@ -115,6 +115,15 @@ pub async fn run_db_authorization<T: DbAuthTransport>(
     selector: AuthSelector,
     remote_ip: IpAddr,
 ) -> Result<Option<ApprovedTarget>, T::Error> {
+    if warpgate_common::authzen::deny_uncovered_protocols() {
+        warn!(
+            protocol = %T::PROTOCOL,
+            "Database target denied: AuthZEN uncovered-protocol guard is active"
+        );
+        transport.send_denied().await?;
+        return Ok(None);
+    }
+
     // A lookup error must fail closed: propagate it rather than letting a
     // possibly-blocked IP through.
     if let Some(block_info) = services

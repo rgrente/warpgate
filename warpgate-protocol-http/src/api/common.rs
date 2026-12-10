@@ -112,6 +112,10 @@ pub async fn authorize_web_client_target(
         return Ok(WebClientTargetAccess::NotFound);
     };
 
+    if warpgate_common::authzen::deny_uncovered_protocols() {
+        return Ok(WebClientTargetAccess::Forbidden);
+    }
+
     // Browser SSH does not traverse native SSH's target dial gate and cannot
     // carry its exact consumed approval proof. This SSH-specific POC must not
     // alter the independent RDP/VNC browser clients.

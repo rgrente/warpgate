@@ -76,6 +76,14 @@ pub async fn authenticate<O: TargetOptionsVariant>(
     password: String,
     remote_address: SocketAddr,
 ) -> Result<DesktopAuthOutcome<O>> {
+    if warpgate_common::authzen::deny_uncovered_protocols() {
+        warn!(
+            protocol = %O::PROTOCOL,
+            "Desktop target denied: AuthZEN uncovered-protocol guard is active"
+        );
+        return Ok(DesktopAuthOutcome::Failed);
+    }
+
     let selector: AuthSelector = selector.into();
 
     match selector {
@@ -226,6 +234,13 @@ pub async fn finalize_user_auth<O: TargetOptionsVariant>(
     identity: &AuthorizedIdentity,
     target_name: &str,
 ) -> Result<TargetAuthorization<O>> {
+    if warpgate_common::authzen::deny_uncovered_protocols() {
+        bail!(
+            "Target {target_name} denied: {} is not covered by AuthZEN",
+            O::PROTOCOL
+        );
+    }
+
     let Some(authorization) =
         authorize_for_target_by_name(services.config_provider.as_ref(), &identity, target_name)
             .await?

@@ -15,6 +15,30 @@ use uuid::Uuid;
 
 use crate::Protocol;
 
+/// Environment variable enabling the fail-closed guard for protocols not yet
+/// covered by an AuthZEN admission gate (browser desktop, native desktop,
+/// MySQL/PostgreSQL, Kubernetes, and browser SSH).
+pub const AUTHZEN_DENY_UNCOVERED_PROTOCOLS_ENV: &str = "WARPGATE_AUTHZEN_DENY_UNCOVERED_PROTOCOLS";
+
+/// Returns `true` when uncovered protocols must fail closed rather than falling
+/// back to local-only RBAC. Unset or `"false"` returns `false`; `"true"`,
+/// malformed, or non-Unicode values fail closed (`true`).
+pub fn deny_uncovered_protocols() -> bool {
+    deny_uncovered_protocols_from(|name| std::env::var_os(name))
+}
+
+pub fn deny_uncovered_protocols_from(
+    get: impl FnOnce(&str) -> Option<std::ffi::OsString>,
+) -> bool {
+    match get(AUTHZEN_DENY_UNCOVERED_PROTOCOLS_ENV) {
+        None => false,
+        Some(value) => match value.to_str() {
+            Some("false") => false,
+            Some("true") | Some(_) | None => true,
+        },
+    }
+}
+
 /// Network deadlines applied by [`AuthzenClient`].
 #[derive(Clone, Copy, Debug)]
 pub struct AuthzenTimeouts {
@@ -1552,5 +1576,20 @@ mod tests {
         let debug = format!("{:?}", AuthzenClient::new(endpoint, TOKEN, timeouts()).unwrap());
         assert!(debug.contains("[REDACTED]"));
         assert!(!debug.contains(TOKEN));
+    }
+
+    #[test]
+    fn uncovered_protocols_guard_fails_closed_on_true_or_malformed() {
+        use std::ffi::OsString;
+        assert!(!deny_uncovered_protocols_from(|_| None));
+        assert!(!deny_uncovered_protocols_from(|_| Some(OsString::from("false"))));
+        assert!(deny_uncovered_protocols_from(|_| Some(OsString::from("true"))));
+        assert!(deny_uncovered_protocols_from(|_| Some(OsString::from(""))));
+        assert!(deny_uncovered_protocols_from(|_| Some(OsString::from("yes"))));
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            assert!(deny_uncovered_protocols_from(|_| Some(OsString::from_vec(vec![0xff]))));
+        }
     }
 }

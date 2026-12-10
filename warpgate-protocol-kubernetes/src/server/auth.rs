@@ -206,6 +206,10 @@ pub async fn authorize_kubernetes_target(
     session_id: UserSessionId,
     services: &Services,
 ) -> poem::Result<TargetAuthorization<TargetKubernetesOptions>> {
+    if warpgate_common::authzen::deny_uncovered_protocols() {
+        return Err(poem::Error::from_status(poem::http::StatusCode::FORBIDDEN));
+    }
+
     let client_ip = get_client_ip_addr(req, services).await;
 
     // When the user has a Kubernetes credential policy, enforce its web-approval
@@ -222,6 +226,10 @@ pub async fn authorize_kubernetes_join(
     target: Target,
     services: &Services,
 ) -> poem::Result<TargetAuthorization<TargetKubernetesOptions>> {
+    if warpgate_common::authzen::deny_uncovered_protocols() {
+        return Err(poem::Error::from_status(poem::http::StatusCode::FORBIDDEN));
+    }
+
     let identity = AuthorizedIdentity::for_authenticated_session(user.into(), crate::PROTOCOL_NAME);
     authorize_k8s_target(services.config_provider.as_ref(), target, &identity).await
 }
