@@ -22,7 +22,7 @@ use futures::future::BoxFuture;
 use http::HeaderValue;
 use poem::endpoint::{EmbeddedFileEndpoint, EmbeddedFilesEndpoint};
 use poem::middleware::SetHeader;
-use poem::session::{ServerSession, Session};
+use poem::session::Session;
 use poem::web::Data;
 use poem::{Endpoint, EndpointExt, FromRequest, IntoEndpoint, IntoResponse, Route, Server};
 use poem_openapi::OpenApiService;
@@ -58,7 +58,7 @@ use crate::middleware::{
     CookieHostMiddleware, SecurityHeadersMiddleware, TicketMiddleware, limit_request_body,
 };
 use crate::session::SessionStore;
-use crate::session_storage::SharedSessionStorage;
+use crate::session_storage::{SharedServerSession, SharedSessionStorage};
 
 /// Where the admin API sits under `/@warpgate`
 const ADMIN_API_MOUNT: &str = "/admin/api";
@@ -328,9 +328,10 @@ impl ProtocolServer for HTTPProtocolServer {
                     .overriding(http::header::STRICT_TRANSPORT_SECURITY, "max-age=31536000"),
             )
             .with(TicketMiddleware::new())
-            .with(ServerSession::new(
+            .with(SharedServerSession::new(
                 crate::common::session_cookie_config().max_age(cookie_max_age),
                 session_storage.clone(),
+                Some(cookie_max_age),
             ))
             .with(CookieHostMiddleware::new(base_cookie_domain))
             .with(cluster_peer_extension())

@@ -35,7 +35,6 @@ use warpgate_sso::WarpgateIdToken;
 use crate::middleware::{assert_mfa_setup_gate, is_session_bootstrap_path, warpgate_surface_path};
 use crate::path_matcher::endpoint_pattern_matches;
 use crate::session::SessionStore;
-use crate::session_storage::SharedSessionStorage;
 
 pub const PROTOCOL_NAME: Protocol = Protocol::Http;
 static TARGET_SESSION_KEY: &str = "target_name";
@@ -59,11 +58,10 @@ pub fn storage_session_id(jar: &CookieJar) -> Option<String> {
     session_cookie_config().get_cookie_value(jar)
 }
 
-/// Deferred rekey after authorization
-pub struct SessionRotation {
-    storage: SharedSessionStorage,
-    stored_id: Option<String>,
-}
+/// Deferred rekey after authorization — marks the session `Renewed` so
+/// [`crate::session_storage::SharedServerSession`] rotates the backing row
+/// atomically at the end of the request.
+pub struct SessionRotation;
 
 impl SessionRotation {
     /// None if rotation not needed
@@ -72,22 +70,12 @@ impl SessionRotation {
         if is_cluster_peer_request(req) {
             return Ok(None);
         }
-        let jar = <&CookieJar>::from_request_without_body(req)
-            .await
-            .context("CookieJar not in request")?;
-        let storage = Data::<&SharedSessionStorage>::from_request_without_body(req)
-            .await
-            .context("SharedSessionStorage not in request")?;
-        Ok(Some(Self {
-            storage: (*storage).clone(),
-            stored_id: storage_session_id(jar),
-        }))
+        Ok(Some(Self))
     }
 
     pub async fn apply(self, session: &Session) -> Result<(), WarpgateError> {
-        self.storage
-            .rotate_session_id(self.stored_id, session)
-            .await
+        session.renew();
+        Ok(())
     }
 }
 

@@ -3,8 +3,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use data_encoding::BASE64URL_NOPAD;
 use poem::error::InternalServerError;
-use poem::session::{Session, SessionStorage};
+use poem::middleware::{CookieJarManager, CookieJarManagerEndpoint};
+use poem::session::{CookieConfig, Session, SessionStatus, SessionStorage};
+use poem::{Endpoint, Middleware, Request};
 use sea_orm::ActiveValue::Set;
 use sea_orm::sea_query::{Expr, OnConflict};
 use sea_orm::{
@@ -13,11 +16,11 @@ use sea_orm::{
 use serde_json::Value;
 use time::OffsetDateTime;
 use tracing::error;
+use uuid::Uuid;
 use warpgate_common::{UserSessionId, WarpgateError};
 use warpgate_db_entities::{HttpSession, UserSession, begin_write};
 
 use crate::SsoLoginState;
-use crate::common::SessionExt;
 use crate::session::SESSION_ID_SESSION_KEY;
 
 /// The database-backed [`SessionStorage`] behind poem's session middleware:
@@ -246,31 +249,232 @@ impl SharedSessionStorage {
             .and_then(|value| serde_json::from_value::<UserSessionId>(value.clone()).ok())
     }
 
-    /// rotate the session's storage id, keeping its contents
-    ///
-    /// The stored row is deleted here rather than left to the renewal itself:
-    /// [`SessionStorage::remove_session`] ends the user session a row backs,
-    /// which is right when a browser session is being destroyed and wrong when
-    /// it is being re-keyed. With the row already gone, the renewal's removal
-    /// finds nothing to end and only writes the new one.
-    pub async fn rotate_session_id(
-        &self,
-        stored_id: Option<String>,
-        session: &Session,
-    ) -> Result<(), WarpgateError> {
-        if let Some(id) = stored_id {
-            let user_session_id = session.get_session_id();
-            let transaction = begin_write(&self.db).await?;
-            if let Some(user_session_id) = user_session_id {
-                UserSession::lock_for_update(&transaction, user_session_id).await?;
-            }
-            HttpSession::Entity::delete_by_id(&id)
-                .exec(&transaction)
-                .await?;
-            transaction.commit().await?;
+    fn extract_sso_columns(entries: &BTreeMap<String, Value>) -> (Option<String>, Option<String>, Option<String>) {
+        // enforce column length for SSO state values
+        let sso = SsoLoginState::from_session_entries(entries)
+            .and_then(|state| Some((state.provider, state.subject?, state.sid)));
+        let fits = |value: &String| value.len() <= HttpSession::SSO_COLUMN_MAX_LENGTH;
+        match sso {
+            Some((provider, sub, sid)) => (
+                Some(provider).filter(fits),
+                Some(sub).filter(fits),
+                sid.filter(fits),
+            ),
+            None => (None, None, None),
         }
-        session.renew();
-        Ok(())
+    }
+
+    /// Atomically consumes `old_id` and persists `new_id` with `entries` in a
+    /// single transaction. Returns `Ok(true)` only for the single winner that
+    /// deleted `old_id`; concurrent rotations or calls after removal return
+    /// `Ok(false)` without creating a replacement row.
+    pub async fn rotate_session(
+        &self,
+        old_id: &str,
+        new_id: &str,
+        entries: &BTreeMap<String, Value>,
+        expires: Option<Duration>,
+    ) -> Result<bool, WarpgateError> {
+        let now = OffsetDateTime::now_utc();
+        let data = serde_json::to_string(entries)?;
+        let new_user_session_id = Self::user_session_id_of(entries);
+        let (sso_provider, sso_subject, sso_sid) = Self::extract_sso_columns(entries);
+
+        let transaction = begin_write(&self.db).await?;
+        let Some(old_row) = HttpSession::Entity::find_by_id(old_id.to_owned())
+            .one(&transaction)
+            .await?
+        else {
+            transaction.commit().await?;
+            return Ok(false);
+        };
+
+        let old_user_session_id = old_row.user_session_id;
+        let mut lock_ids = Vec::with_capacity(2);
+        if let Some(id) = old_user_session_id {
+            lock_ids.push(id);
+        }
+        if let Some(id) = new_user_session_id
+            && Some(id) != old_user_session_id
+        {
+            lock_ids.push(id);
+        }
+        lock_ids.sort_by_key(|id| id.0);
+        for id in lock_ids {
+            let parent = UserSession::lock_for_update(&transaction, id).await?;
+            if Some(id) == new_user_session_id
+                && parent.is_none_or(|parent| parent.ended.is_some())
+            {
+                transaction.commit().await?;
+                return Ok(false);
+            }
+        }
+
+        let deleted = HttpSession::Entity::delete_by_id(old_id.to_owned())
+            .exec(&transaction)
+            .await?;
+        if deleted.rows_affected == 0 {
+            transaction.commit().await?;
+            return Ok(false);
+        }
+
+        let ended = if let Some(id) = old_user_session_id
+            && Some(id) != new_user_session_id
+        {
+            let remaining = HttpSession::Entity::find()
+                .filter(HttpSession::Column::UserSessionId.eq(id))
+                .count(&transaction)
+                .await?;
+            if remaining == 0 {
+                Some(UserSession::mark_ended_in_transaction(&transaction, id).await?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let model = HttpSession::ActiveModel {
+            id: Set(new_id.to_owned()),
+            expires: Set(expires.map(|d| now + d)),
+            data: Set(data),
+            updated: Set(now),
+            user_session_id: Set(new_user_session_id),
+            sso_provider: Set(sso_provider),
+            sso_subject: Set(sso_subject),
+            sso_sid: Set(sso_sid),
+        };
+        HttpSession::Entity::insert(model)
+            .exec_without_returning(&transaction)
+            .await?;
+
+        transaction.commit().await?;
+        if let Some(ended) = ended {
+            warpgate_core::user_sessions::settle(ended, &self.db).await;
+        }
+        Ok(true)
+    }
+}
+
+fn generate_session_id() -> String {
+    let mut bytes = [0u8; 32];
+    bytes[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+    bytes[16..].copy_from_slice(Uuid::new_v4().as_bytes());
+    BASE64URL_NOPAD.encode(&bytes)
+}
+
+/// Warpgate-owned replacement for poem's `ServerSession` that performs
+/// single-winner atomic rotation through [`SharedSessionStorage::rotate_session`].
+pub struct SharedServerSession {
+    config: Arc<CookieConfig>,
+    storage: Arc<SharedSessionStorage>,
+    ttl: Option<Duration>,
+}
+
+impl SharedServerSession {
+    pub fn new(config: CookieConfig, storage: SharedSessionStorage, ttl: Option<Duration>) -> Self {
+        Self {
+            config: Arc::new(config),
+            storage: Arc::new(storage),
+            ttl,
+        }
+    }
+}
+
+impl<E: Endpoint> Middleware<E> for SharedServerSession {
+    type Output = CookieJarManagerEndpoint<SharedServerSessionEndpoint<E>>;
+
+    fn transform(&self, ep: E) -> Self::Output {
+        CookieJarManager::new().transform(SharedServerSessionEndpoint {
+            inner: ep,
+            config: self.config.clone(),
+            storage: self.storage.clone(),
+            ttl: self.ttl,
+        })
+    }
+}
+
+pub struct SharedServerSessionEndpoint<E> {
+    inner: E,
+    config: Arc<CookieConfig>,
+    storage: Arc<SharedSessionStorage>,
+    ttl: Option<Duration>,
+}
+
+impl<E: Endpoint> Endpoint for SharedServerSessionEndpoint<E> {
+    type Output = E::Output;
+
+    async fn call(&self, mut req: Request) -> poem::Result<Self::Output> {
+        let cookie_jar = req.cookie().clone();
+        let mut session_id = self.config.get_cookie_value(&cookie_jar);
+        let (session, loaded_entries) = match &session_id {
+            Some(id) => match self.storage.load_session(id).await? {
+                Some(entries) => {
+                    let session = Session::default();
+                    for (key, value) in &entries {
+                        session.set(key, value);
+                    }
+                    (session, Some(entries))
+                }
+                None => {
+                    session_id = None;
+                    (Session::default(), None)
+                }
+            },
+            None => (Session::default(), None),
+        };
+
+        req.extensions_mut().insert(session.clone());
+        let resp = self.inner.call(req).await?;
+
+        match session.status() {
+            SessionStatus::Changed => match session_id {
+                Some(session_id) => {
+                    let current = session.entries();
+                    if loaded_entries.as_ref() != Some(&current) {
+                        self.storage
+                            .update_session(&session_id, &current, self.ttl)
+                            .await?;
+                    }
+                }
+                None => {
+                    let session_id = generate_session_id();
+                    self.config.set_cookie_value(&cookie_jar, &session_id);
+                    self.storage
+                        .update_session(&session_id, &session.entries(), self.ttl)
+                        .await?;
+                }
+            },
+            SessionStatus::Renewed => match session_id {
+                Some(old_id) => {
+                    let new_id = generate_session_id();
+                    if self
+                        .storage
+                        .rotate_session(&old_id, &new_id, &session.entries(), self.ttl)
+                        .await
+                        .map_err(InternalServerError)?
+                    {
+                        self.config.set_cookie_value(&cookie_jar, &new_id);
+                    }
+                }
+                None => {
+                    let new_id = generate_session_id();
+                    self.config.set_cookie_value(&cookie_jar, &new_id);
+                    self.storage
+                        .update_session(&new_id, &session.entries(), self.ttl)
+                        .await?;
+                }
+            },
+            SessionStatus::Purged => {
+                if let Some(session_id) = session_id {
+                    self.storage.remove_session(&session_id).await?;
+                    self.config.remove_cookie(&cookie_jar);
+                }
+            }
+            SessionStatus::Unchanged => {}
+        }
+
+        Ok(resp)
     }
 }
 
@@ -396,7 +600,11 @@ impl SessionStorage for SharedSessionStorage {
 
 #[cfg(test)]
 mod tests {
+    use poem::endpoint::make;
+    use poem::http::header;
+    use poem::{Endpoint, EndpointExt, Request};
     use sea_orm::Database;
+    use tokio::sync::Barrier;
     use uuid::Uuid;
     use warpgate_common::UserId;
 
@@ -584,14 +792,11 @@ mod tests {
             .unwrap();
         let stale = s.load_session("id1").await.unwrap().unwrap();
 
-        let rotating = Session::default();
-        rotating.set(SESSION_ID_SESSION_KEY, id);
-        s.rotate_session_id(Some("id1".into()), &rotating)
-            .await
-            .unwrap();
-        s.update_session("id2", &data, Some(Duration::from_secs(3600)))
-            .await
-            .unwrap();
+        assert!(
+            s.rotate_session("id1", "id2", &data, Some(Duration::from_secs(3600)))
+                .await
+                .unwrap()
+        );
 
         s.update_session("id1", &stale, Some(Duration::from_secs(3600)))
             .await
@@ -608,6 +813,231 @@ mod tests {
                 .ended
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_rotation_has_exactly_one_winner_across_storage_instances() {
+        let s = storage().await;
+        let id = insert_user_session(&s).await;
+        let data = entries_for_user_session(id);
+        s.update_session("shared", &data, Some(Duration::from_secs(3600)))
+            .await
+            .unwrap();
+
+        // Both requests have already loaded the same cookie, and use distinct
+        // storage instances as separate Warpgate nodes would.
+        let first = s.load_session("shared").await.unwrap().unwrap();
+        let second = s.load_session("shared").await.unwrap().unwrap();
+        let peer = SharedSessionStorage::new(s.db.clone());
+        let expires = Some(Duration::from_secs(3600));
+        let (first_won, second_won) = tokio::join!(
+            s.rotate_session("shared", "replacement-1", &first, expires),
+            peer.rotate_session("shared", "replacement-2", &second, expires),
+        );
+        let first_won = first_won.unwrap();
+        let second_won = second_won.unwrap();
+
+        assert!(s.load_session("shared").await.unwrap().is_none());
+        assert_ne!(first_won, second_won);
+        assert_eq!(
+            s.load_session("replacement-1").await.unwrap().is_some(),
+            first_won
+        );
+        assert_eq!(
+            s.load_session("replacement-2").await.unwrap().is_some(),
+            second_won
+        );
+    }
+
+    #[tokio::test]
+    async fn server_session_concurrent_rotation_emits_one_accepted_replacement_cookie() {
+        let s = storage().await;
+        s.update_session(
+            "shared",
+            &entries("authenticated"),
+            Some(Duration::from_secs(3600)),
+        )
+        .await
+        .unwrap();
+
+        let barrier = Arc::new(Barrier::new(2));
+        let endpoint_barrier = barrier.clone();
+        let app = make(move |req: Request| {
+            let barrier = endpoint_barrier.clone();
+            async move {
+                let session = req.extensions().get::<Session>().unwrap().clone();
+                if req.uri().path() == "/rotate" {
+                    // Reaching this barrier proves the middleware loaded the same
+                    // backing row for both requests before either can renew it.
+                    barrier.wait().await;
+                    session.renew();
+                    "rotated".to_string()
+                } else {
+                    session.get::<String>("auth").unwrap_or_default()
+                }
+            }
+        })
+        .with(SharedServerSession::new(
+            crate::common::session_cookie_config().max_age(Duration::from_secs(3600)),
+            s.clone(),
+            Some(Duration::from_secs(3600)),
+        ));
+
+        let rotating_request = || {
+            Request::builder()
+                .uri("/rotate".parse().unwrap())
+                .header(
+                    header::COOKIE,
+                    format!("{}=shared", crate::common::SESSION_COOKIE_NAME),
+                )
+                .finish()
+        };
+        let (first, second) = tokio::join!(
+            app.call(rotating_request()),
+            app.call(rotating_request()),
+        );
+        let first = first.unwrap();
+        let second = second.unwrap();
+
+        let replacement_cookie = |response: &poem::Response| {
+            response
+                .headers()
+                .get(header::SET_COOKIE)
+                .map(|value| {
+                    value
+                        .to_str()
+                        .unwrap()
+                        .split(';')
+                        .next()
+                        .unwrap()
+                        .to_string()
+                })
+        };
+        let first_cookie = replacement_cookie(&first);
+        let second_cookie = replacement_cookie(&second);
+        assert_ne!(first_cookie.is_some(), second_cookie.is_some());
+        let winner_cookie = first_cookie.or(second_cookie).unwrap();
+
+        let response = app
+            .call(
+                Request::builder()
+                    .uri("/accepted".parse().unwrap())
+                    .header(header::COOKIE, winner_cookie)
+                    .finish(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.into_body().into_string().await.unwrap(),
+            "authenticated"
+        );
+
+        let response = app
+            .call(
+                Request::builder()
+                    .uri("/accepted".parse().unwrap())
+                    .header(
+                        header::COOKIE,
+                        format!("{}=shared", crate::common::SESSION_COOKIE_NAME),
+                    )
+                    .finish(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.into_body().into_string().await.unwrap(), "");
+    }
+
+    #[tokio::test]
+    async fn server_session_unknown_cookie_renew_and_purge_behave_cleanly() {
+        let s = storage().await;
+        let app = make(|req: Request| async move {
+            let session = req.extensions().get::<Session>().unwrap().clone();
+            match req.uri().path() {
+                "/login" => {
+                    session.set("auth", "fresh");
+                    session.renew();
+                    "logged_in".to_string()
+                }
+                "/logout" => {
+                    session.purge();
+                    "logged_out".to_string()
+                }
+                _ => session.get::<String>("auth").unwrap_or_default(),
+            }
+        })
+        .with(SharedServerSession::new(
+            crate::common::session_cookie_config().max_age(Duration::from_secs(3600)),
+            s.clone(),
+            Some(Duration::from_secs(3600)),
+        ));
+
+        // Unknown cookie + renew creates a fresh backing row and emits a new cookie.
+        let login_resp = app
+            .call(
+                Request::builder()
+                    .uri("/login".parse().unwrap())
+                    .header(
+                        header::COOKIE,
+                        format!("{}=unknown-id", crate::common::SESSION_COOKIE_NAME),
+                    )
+                    .finish(),
+            )
+            .await
+            .unwrap();
+        let new_cookie = login_resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(!new_cookie.ends_with("=unknown-id"));
+        assert!(!new_cookie.ends_with('='));
+
+        // New cookie is accepted.
+        let check = app
+            .call(
+                Request::builder()
+                    .uri("/check".parse().unwrap())
+                    .header(header::COOKIE, &new_cookie)
+                    .finish(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(check.into_body().into_string().await.unwrap(), "fresh");
+
+        // Logout (purge) removes the backing row and clears the cookie.
+        let logout = app
+            .call(
+                Request::builder()
+                    .uri("/logout".parse().unwrap())
+                    .header(header::COOKIE, &new_cookie)
+                    .finish(),
+            )
+            .await
+            .unwrap();
+        let clear_cookie = logout
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(clear_cookie.starts_with(&format!("{}=;", crate::common::SESSION_COOKIE_NAME)));
+
+        // Old cookie is no longer accepted.
+        let after_logout = app
+            .call(
+                Request::builder()
+                    .uri("/check".parse().unwrap())
+                    .header(header::COOKIE, &new_cookie)
+                    .finish(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_logout.into_body().into_string().await.unwrap(), "");
     }
 
     #[tokio::test]
