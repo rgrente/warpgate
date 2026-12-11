@@ -302,15 +302,19 @@ pub async fn authorize_for_target<C: ConfigProvider + ?Sized>(
     identity: &AuthorizedIdentity,
     target: Target,
 ) -> Result<Option<TargetAuthorization>, WarpgateError> {
-    Ok(config_provider
-        .authorize_target_by_id(identity.user_info.id, target.id)
-        .await?
-        .then(|| TargetAuthorization {
-            user_info: identity.user_info.clone(),
-            target: SpecificTarget::any(target),
-            protocol: identity.protocol,
-            ticket_id: None,
-        }))
+    let locally_allowed = if warpgate_common::authzen::is_external_only_mode() {
+        true
+    } else {
+        config_provider
+            .authorize_target_by_id(identity.user_info.id, target.id)
+            .await?
+    };
+    Ok(locally_allowed.then(|| TargetAuthorization {
+        user_info: identity.user_info.clone(),
+        target: SpecificTarget::any(target),
+        protocol: identity.protocol,
+        ticket_id: None,
+    }))
 }
 
 /// Resolves the target by name and checks authorization. A target that
