@@ -16,9 +16,9 @@ use std::time::Duration;
 use sea_orm::sea_query::{Condition, ExprTrait};
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
 use time::OffsetDateTime;
-use warpgate_common::WarpgateError;
 pub use warpgate_common::auth::ApprovalScope;
 use warpgate_common::auth::{WebApprovalMatchKey, WebApprovalScopeKey};
+use warpgate_common::{Protocol, UserId, UserSessionId, WarpgateError};
 use warpgate_db_entities::{Parameters, SessionApprovalRequest};
 
 use crate::auth_state_store::TIMEOUT;
@@ -33,6 +33,14 @@ pub use gate::*;
 pub(crate) use self_approval::*;
 use subject::*;
 pub use wait::*;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OidcSubjectSnapshot {
+    pub issuer: String,
+    pub sub: String,
+    pub groups: Vec<String>,
+    pub extra_claims: std::collections::BTreeMap<String, serde_json::Value>,
+}
 
 #[cfg(all(test, feature = "sqlite"))]
 pub(crate) mod tests;
@@ -80,6 +88,161 @@ pub(crate) async fn approval_is_remembered(
     Ok(rows
         .into_iter()
         .any(|row| row.match_digest.as_deref() == Some(digest.as_str())))
+}
+
+/// Returns the verified OIDC projection from the exact web approval consumed by
+/// this SSH session for this target.  Remembered approvals, tickets, admin
+/// approvals, other protocols and stale ID-token projections deliberately do
+/// not satisfy this lookup.
+pub async fn fresh_ssh_authzen_subject(
+    db: &DatabaseConnection,
+    session_id: UserSessionId,
+    target: &str,
+    expected_user_id: UserId,
+) -> Result<Option<OidcSubjectSnapshot>, WarpgateError> {
+    fresh_protocol_authzen_subject(db, session_id, target, Protocol::Ssh, expected_user_id).await
+}
+
+/// Returns the verified OIDC projection from the exact web approval consumed by
+/// this session for this target and protocol. Remembered approvals, tickets,
+/// admin approvals, other protocols and stale ID-token projections deliberately
+/// do not satisfy this lookup.
+pub async fn fresh_protocol_authzen_subject(
+    db: &DatabaseConnection,
+    session_id: UserSessionId,
+    target: &str,
+    protocol: Protocol,
+    expected_user_id: UserId,
+) -> Result<Option<OidcSubjectSnapshot>, WarpgateError> {
+    fresh_protocol_authzen_subject_with_ttl(
+        db,
+        session_id,
+        target,
+        protocol,
+        expected_user_id,
+        None,
+    )
+    .await
+}
+
+/// Like [`fresh_protocol_authzen_subject`], optionally allows reusing a
+/// recently consumed user approval for the exact `(user_id, target, protocol)`
+/// within `approval_ttl` as long as its verified OIDC claims have not expired.
+pub async fn fresh_protocol_authzen_subject_with_ttl(
+    db: &DatabaseConnection,
+    session_id: UserSessionId,
+    target: &str,
+    protocol: Protocol,
+    expected_user_id: UserId,
+    approval_ttl: Option<Duration>,
+) -> Result<Option<OidcSubjectSnapshot>, WarpgateError> {
+    use SessionApprovalRequest::{ApprovalRequestStatus, Column};
+
+    if let Some(row) = SessionApprovalRequest::Entity::find()
+        .filter(Column::SessionId.eq(session_id))
+        .filter(Column::UserId.eq(expected_user_id))
+        .filter(Column::Kind.eq(warpgate_common::auth::ApprovalKind::User))
+        .filter(Column::Target.eq(target))
+        .filter(Column::Protocol.eq(protocol.to_string()))
+        .filter(Column::TicketId.is_null())
+        .filter(Column::Status.eq(ApprovalRequestStatus::Approved))
+        .filter(Column::ConsumedAt.is_not_null())
+        .one(db)
+        .await?
+    {
+        return Ok(extract_unexpired_subject(row));
+    }
+
+    let Some(ttl) = approval_ttl else {
+        return Ok(None);
+    };
+
+    let now = OffsetDateTime::now_utc();
+    #[allow(clippy::cast_possible_wrap)]
+    let cutoff = now - time::Duration::seconds(ttl.as_secs() as i64);
+
+    let scope_matches = Condition::any()
+        .add(Column::Target.eq(target))
+        .add(Column::Scope.eq(ApprovalScope::AllTargets));
+
+    let mut rows = SessionApprovalRequest::Entity::find()
+        .filter(Column::UserId.eq(expected_user_id))
+        .filter(Column::Kind.eq(warpgate_common::auth::ApprovalKind::User))
+        .filter(scope_matches)
+        .filter(Column::Protocol.eq(protocol.to_string()))
+        .filter(Column::TicketId.is_null())
+        .filter(Column::Status.eq(ApprovalRequestStatus::Approved))
+        .filter(Column::ConsumedAt.is_not_null())
+        .filter(Column::ResolvedAt.gte(cutoff))
+        .all(db)
+        .await?;
+
+    rows.sort_by_key(|a| std::cmp::Reverse(a.resolved_at.or(a.consumed_at)));
+    for row in rows {
+        if let Some(subject) = extract_unexpired_subject(row) {
+            return Ok(Some(subject));
+        }
+    }
+    Ok(None)
+}
+
+fn extract_unexpired_subject(row: SessionApprovalRequest::Model) -> Option<OidcSubjectSnapshot> {
+    let (Some(issuer), Some(sub), Some(groups), Some(expires_at)) = (
+        row.oidc_issuer,
+        row.oidc_subject,
+        row.oidc_groups,
+        row.oidc_expires_at,
+    ) else {
+        return None;
+    };
+    if expires_at <= OffsetDateTime::now_utc() {
+        return None;
+    }
+    let groups = serde_json::from_value::<Vec<String>>(groups).ok()?;
+    let extra_claims = match row.oidc_extra_claims {
+        Some(value) => {
+            serde_json::from_value::<std::collections::BTreeMap<String, serde_json::Value>>(value)
+                .ok()?
+        }
+        None => std::collections::BTreeMap::new(),
+    };
+    Some(OidcSubjectSnapshot {
+        issuer,
+        sub,
+        groups,
+        extra_claims,
+    })
+}
+
+/// Returns the verified OIDC projection from the fresh, untargeted web-user
+/// approval consumed by this SSH session. This is intentionally separate from
+/// [`fresh_ssh_authzen_subject`]: an empty target is part of this lookup's
+/// identity and must not broaden the target-bound lookup above.
+pub async fn fresh_untargeted_ssh_session_subject(
+    db: &DatabaseConnection,
+    session_id: UserSessionId,
+    expected_user_id: UserId,
+) -> Result<Option<OidcSubjectSnapshot>, WarpgateError> {
+    fresh_untargeted_ssh_session_subject_with_ttl(db, session_id, expected_user_id, None).await
+}
+
+/// Like [`fresh_untargeted_ssh_session_subject`], optionally reusing a recently
+/// consumed untargeted SSH user approval within `approval_ttl`.
+pub async fn fresh_untargeted_ssh_session_subject_with_ttl(
+    db: &DatabaseConnection,
+    session_id: UserSessionId,
+    expected_user_id: UserId,
+    approval_ttl: Option<Duration>,
+) -> Result<Option<OidcSubjectSnapshot>, WarpgateError> {
+    fresh_protocol_authzen_subject_with_ttl(
+        db,
+        session_id,
+        "",
+        Protocol::Ssh,
+        expected_user_id,
+        approval_ttl,
+    )
+    .await
 }
 
 pub(crate) async fn web_approval_grace_period(
