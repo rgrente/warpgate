@@ -2256,8 +2256,9 @@ mod delivery {
         remember_approval_for(&db, &earlier).await;
 
         let mut recording_store = AuthStateStore::new(ApprovalRequestSink {
-            db: db.clone(),
+            db: services.db.clone(),
             cluster: services.cluster.clone(),
+            authzen: services.authzen.clone(),
         });
         let session_id = UserSessionId(Uuid::new_v4());
         let state_arc = recording_store.create(

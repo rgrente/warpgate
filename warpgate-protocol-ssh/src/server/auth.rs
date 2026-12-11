@@ -27,7 +27,7 @@ use warpgate_common_http::ext::construct_external_url;
 use warpgate_core::auth::{rate_limited_credential_type, submit_credential, unless_refused};
 use warpgate_core::{
     AuthorizedIdentity, ConfigProvider, Services, TIMEOUT, TargetAuthorization,
-    authorize_and_spend_ticket, authorize_for_target_by_name,
+    authorize_and_spend_ticket,
 };
 
 use super::get_allowed_auth_methods;
@@ -443,6 +443,16 @@ impl Authenticator {
 
         match state.verify() {
             AuthResult::Accepted { user_info } => {
+                if target_name.is_empty()
+                    && self.services.authzen.is_active()
+                    && !self.services.authzen.has_target_filtering()
+                {
+                    warn!(
+                        username = %username,
+                        "Untargeted SSH login denied: AuthZEN is active without target filtering configured"
+                    );
+                    return Ok(Evaluation::Rejected);
+                }
                 // Successful auth clears the failed-attempt counters.
                 let _ = self
                     .services
@@ -456,13 +466,24 @@ impl Authenticator {
                 let destination = if target_name.is_empty() {
                     LoginDestination::Menu(identity)
                 } else {
-                    let Some(authorization) = authorize_for_target_by_name(
-                        self.services.config_provider.as_ref(),
-                        &identity,
-                        target_name,
-                    )
-                    .await?
-                    else {
+                    let authorization = match self
+                        .services
+                        .config_provider
+                        .get_target_by_name(target_name)
+                        .await?
+                    {
+                        Some(target) => {
+                            warpgate_core::authorize_for_target_with_authzen(
+                                self.services.config_provider.as_ref(),
+                                &self.services.authzen,
+                                &identity,
+                                target,
+                            )
+                            .await?
+                        }
+                        None => None,
+                    };
+                    let Some(authorization) = authorization else {
                         warn!(
                             "Target {} not authorized for user {}",
                             target_name, username
@@ -487,6 +508,13 @@ impl Authenticator {
     }
 
     async fn spend_ticket(&self, secret: &Secret<String>) -> Result<Evaluation> {
+        // AuthZEN requires a fresh target-bound browser approval, which
+        // a ticket cannot provide. Reject before the consuming helper:
+        // a denied attempt must not spend one of the ticket's uses.
+        if self.services.authzen.is_active() {
+            warn!("SSH ticket login denied while AuthZEN admission is enabled");
+            return Ok(Evaluation::Rejected);
+        }
         let Some(authorization) = authorize_and_spend_ticket(
             &self.services.db,
             &self.services.login_protection,

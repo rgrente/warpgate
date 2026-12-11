@@ -59,11 +59,41 @@ impl ServerSession {
             .ok_or(WarpgateError::InconsistentState("No username".into()))?;
         let username = user_info.username.as_str();
 
-        let authorized_ids = self
-            .services
-            .config_provider
-            .authorized_target_ids(user_info.id)
-            .await?;
+        let mut authorized_ids = if self.services.authzen.is_external() {
+            self.services
+                .config_provider
+                .list_targets()
+                .await?
+                .into_iter()
+                .map(|t| t.id)
+                .collect()
+        } else {
+            self.services
+                .config_provider
+                .authorized_target_ids(user_info.id)
+                .await?
+        };
+
+        let candidates: Vec<_> = authorized_ids
+            .iter()
+            .copied()
+            .map(|id| warpgate_common::authzen::AuthzenTargetResource {
+                target_id: id.0,
+                protocol: warpgate_common::Protocol::Ssh,
+            })
+            .collect();
+        if let Some(search_ids) = warpgate_core::approvals::filter_untargeted_ssh_targets(
+            &self.services.db,
+            &self.services.authzen,
+            self.id,
+            user_info.id,
+            &candidates,
+        )
+        .await
+        .map_err(|error| anyhow::anyhow!(error))?
+        {
+            authorized_ids.retain(|id| search_ids.contains(id));
+        }
 
         let mut authorized_targets = self
             .services

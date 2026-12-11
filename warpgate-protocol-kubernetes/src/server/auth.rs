@@ -21,7 +21,7 @@ use warpgate_common_http::logging::get_client_ip_addr;
 use warpgate_core::logging::AuditEvent;
 use warpgate_core::{
     AuthorizedIdentity, ConfigProvider, Services, TargetAuthorization, ValidatedTicket,
-    authorize_for_target, validate_ticket, vet_credential_bearer, wait_for_auth_completion,
+    validate_ticket, vet_credential_bearer, wait_for_auth_completion,
 };
 use warpgate_db_entities::{CertificateCredential, CertificateRevocation, Parameters};
 use warpgate_tls::{TlsCryptoLevel, configure_http_tls_connector, set_client_certificate};
@@ -140,6 +140,12 @@ pub async fn authenticate_kubernetes_user(
 
     let ticket_secret = authorization_token(req, "Bearer").and_then(|v| v.strip_prefix("ticket-"));
     let identity = if let Some(secret) = ticket_secret {
+        // Tickets cannot carry a fresh, verified OIDC identity projection.
+        // Fail closed before spending the ticket whenever AuthZEN is active.
+        if services.authzen.is_active() {
+            warn!("Kubernetes ticket authentication refused while AuthZEN is active");
+            return Err(unauthorized());
+        }
         validate_ticket(
             &services.db,
             &services.login_protection,
@@ -209,18 +215,69 @@ pub async fn authorize_kubernetes_target(
     // factor on top of the transport identity; otherwise use the identity directly.
     let identity =
         authorize_kubernetes_identity(services, user, client_ip, &target.name, session_id).await?;
-    authorize_k8s_target(services.config_provider.as_ref(), target, &identity).await
+    let authorization = authorize_k8s_target(
+        services.config_provider.as_ref(),
+        &services.authzen,
+        target,
+        &identity,
+    )
+    .await?;
+
+    match warpgate_core::approvals::evaluate_protocol_authzen(
+        &services.db,
+        &services.authzen,
+        session_id,
+        &authorization.target().name,
+        authorization.target().id,
+        warpgate_common::Protocol::Kubernetes,
+        user.id,
+    )
+    .await
+    {
+        warpgate_core::approvals::ProtocolAuthzenOutcome::Disabled
+        | warpgate_core::approvals::ProtocolAuthzenOutcome::Allowed => Ok(authorization),
+        warpgate_core::approvals::ProtocolAuthzenOutcome::Denied => {
+            Err(poem::Error::from_status(poem::http::StatusCode::FORBIDDEN))
+        }
+    }
 }
 
-/// For joining a session another node admitted. Re-checks roles but skips the
-/// credential policy, which the opener already satisfied.
+/// For joining a session another node admitted. Re-checks local roles (unless
+/// `mode: external`) and re-evaluates AuthZEN against the shared DB approval
+/// snapshot so multi-node Kubernetes clusters remain both functional and
+/// fail-closed.
 pub async fn authorize_kubernetes_join(
     user: &User,
     target: Target,
+    session_id: UserSessionId,
     services: &Services,
 ) -> poem::Result<TargetAuthorization<TargetKubernetesOptions>> {
     let identity = AuthorizedIdentity::for_authenticated_session(user.into(), crate::PROTOCOL_NAME);
-    authorize_k8s_target(services.config_provider.as_ref(), target, &identity).await
+    let authorization = authorize_k8s_target(
+        services.config_provider.as_ref(),
+        &services.authzen,
+        target,
+        &identity,
+    )
+    .await?;
+
+    match warpgate_core::approvals::evaluate_protocol_authzen(
+        &services.db,
+        &services.authzen,
+        session_id,
+        &authorization.target().name,
+        authorization.target().id,
+        warpgate_common::Protocol::Kubernetes,
+        user.id,
+    )
+    .await
+    {
+        warpgate_core::approvals::ProtocolAuthzenOutcome::Disabled
+        | warpgate_core::approvals::ProtocolAuthzenOutcome::Allowed => Ok(authorization),
+        warpgate_core::approvals::ProtocolAuthzenOutcome::Denied => {
+            Err(poem::Error::from_status(poem::http::StatusCode::FORBIDDEN))
+        }
+    }
 }
 
 fn target_not_found(target_name: &str) -> poem::Error {
@@ -458,14 +515,16 @@ async fn authenticate(
     Ok(None)
 }
 
-/// Checks the identity's roles against a resolved Kubernetes target.
+/// Checks the identity's roles against a resolved Kubernetes target (bypassing
+/// local roles in `mode: external`, where the caller immediately enforces AuthZEN).
 async fn authorize_k8s_target<C: ConfigProvider + Send>(
     config_provider: &C,
+    authzen: &warpgate_common::authzen::AuthzenService,
     target: Target,
     identity: &AuthorizedIdentity,
 ) -> poem::Result<TargetAuthorization<TargetKubernetesOptions>> {
     let target_name = target.name.clone();
-    authorize_for_target(config_provider, identity, target)
+    warpgate_core::authorize_for_target_with_authzen(config_provider, authzen, identity, target)
         .await?
         .ok_or_else(|| {
             poem::Error::from_string(

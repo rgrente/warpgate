@@ -24,11 +24,13 @@ use warpgate_db_entities::{Parameters, SessionApprovalRequest};
 use crate::auth_state_store::TIMEOUT;
 use crate::helpers::i64_seconds_to_duration;
 
+mod authzen;
 mod gate;
 mod self_approval;
 mod subject;
 mod wait;
 
+pub use authzen::*;
 pub use gate::*;
 pub(crate) use self_approval::*;
 use subject::*;

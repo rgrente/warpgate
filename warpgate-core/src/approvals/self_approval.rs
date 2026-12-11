@@ -24,10 +24,16 @@ fn needs_web_approval(state: &AuthState) -> bool {
 pub async fn try_web_approval_bypass(
     db: &DatabaseConnection,
     cluster: &Arc<Cluster>,
+    authzen: &warpgate_common::authzen::AuthzenService,
     state_arc: &Arc<Mutex<AuthState>>,
 ) -> Result<bool, WarpgateError> {
     let Some(grace) = web_approval_grace_period(db).await? else {
         return Ok(false);
+    };
+    let grace = if authzen.is_active() {
+        grace.min(authzen.native_approval_ttl())
+    } else {
+        grace
     };
     let Some(key) = state_arc.lock().await.web_approval_match_key() else {
         return Ok(false);

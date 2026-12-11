@@ -228,6 +228,7 @@ impl Services {
         let auth_state_store = Arc::new(Mutex::new(AuthStateStore::new(ApprovalRequestSink {
             db: db.clone(),
             cluster: cluster.clone(),
+            authzen: authzen.clone(),
         })));
 
         tokio::spawn({
@@ -513,6 +514,7 @@ impl Services {
         &self,
         state_arc: &Arc<Mutex<AuthState>>,
     ) -> Result<bool, WarpgateError> {
-        crate::approvals::try_web_approval_bypass(&self.db, &self.cluster, state_arc).await
+        crate::approvals::try_web_approval_bypass(&self.db, &self.cluster, &self.authzen, state_arc)
+            .await
     }
 }

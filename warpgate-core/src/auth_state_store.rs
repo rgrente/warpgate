@@ -161,6 +161,7 @@ async fn wait_for_auth_completion_within(
 pub struct ApprovalRequestSink {
     pub db: DatabaseConnection,
     pub cluster: Arc<Cluster>,
+    pub authzen: Arc<warpgate_common::authzen::AuthzenService>,
 }
 
 pub struct AuthStateStore {
@@ -327,8 +328,13 @@ impl AuthStateStore {
                 };
 
                 // bypass before advertising
-                match crate::approvals::try_web_approval_bypass(&sink.db, &sink.cluster, &watched)
-                    .await
+                match crate::approvals::try_web_approval_bypass(
+                    &sink.db,
+                    &sink.cluster,
+                    &sink.authzen,
+                    &watched,
+                )
+                .await
                 {
                     Ok(true) => continue,
                     Ok(false) => {}

@@ -22,8 +22,8 @@ use warpgate_common_http::ext::construct_external_url;
 use warpgate_core::approvals::{GateOutcome, GatedConnection};
 use warpgate_core::recordings::TrafficConnectionParams;
 use warpgate_core::{
-    AdmittedTarget, ApprovedTarget, ConfigProvider, Services, TargetAuthorization,
-    TargetSessionStart, WarpgateServerHandle, authorize_for_target,
+    AdmittedTarget, ApprovedTarget, AuthorizedIdentity, ConfigProvider, Services,
+    TargetAuthorization, TargetSessionStart, WarpgateServerHandle,
 };
 
 use super::auth::Authenticator;
@@ -86,6 +86,8 @@ pub enum TrafficRecorderKey {
 pub struct ServerSession {
     pub id: UserSessionId,
     user_info: Option<AuthStateUserInfo>,
+    authorized_identity: Option<AuthorizedIdentity>,
+    from_untargeted_menu: bool,
     channels: ChannelRegistry,
     /// Client-side events for channel ids no registered channel carries yet.
     /// They can only refer to a server-initiated open whose
@@ -154,6 +156,8 @@ impl ServerSession {
         let mut this = Self {
             id,
             user_info: None,
+            authorized_identity: None,
+            from_untargeted_menu: false,
             channels: ChannelRegistry::new(),
             deferred_server_events: vec![],
             rc_tx: rc_handles.command_tx.clone(),
@@ -405,7 +409,49 @@ impl ServerSession {
     }
 
     /// The dial consumes the capability minted when the target session started.
-    async fn connect_remote(&self, admitted: AdmittedTarget<TargetSSHOptions>) -> Result<()> {
+    async fn connect_remote(&mut self, admitted: AdmittedTarget<TargetSSHOptions>) -> Result<()> {
+        let target = admitted.target();
+        let authzen_allowed = if self.from_untargeted_menu {
+            if self.services.authzen.is_active() {
+                self.menu_capability_is_current(&admitted).await
+                    && matches!(
+                        warpgate_core::approvals::evaluate_untargeted_ssh_authzen(
+                            &self.services.db,
+                            &self.services.authzen,
+                            self.id,
+                            &target.name,
+                            target.id,
+                            admitted.user_info().id,
+                        )
+                        .await,
+                        warpgate_core::approvals::ProtocolAuthzenOutcome::Allowed
+                            | warpgate_core::approvals::ProtocolAuthzenOutcome::Disabled
+                    )
+                    && self.menu_capability_is_current(&admitted).await
+            } else {
+                true
+            }
+        } else {
+            matches!(
+                warpgate_core::approvals::evaluate_protocol_authzen(
+                    &self.services.db,
+                    &self.services.authzen,
+                    self.id,
+                    &target.name,
+                    target.id,
+                    warpgate_common::Protocol::Ssh,
+                    admitted.user_info().id,
+                )
+                .await,
+                warpgate_core::approvals::ProtocolAuthzenOutcome::Allowed
+                    | warpgate_core::approvals::ProtocolAuthzenOutcome::Disabled
+            )
+        };
+        if !authzen_allowed {
+            warn!(target_id = %target.id, "SSH connection denied by AuthZEN admission");
+            self.close(CloseReason::Notice("Access denied")).await;
+            anyhow::bail!("SSH connection denied by AuthZEN admission");
+        }
         let ssh_chain = resolve_approved_ssh_chain(&self.services, admitted).await?;
 
         let visual_chain = self.make_visual_connection_chain(&ssh_chain[..]).await?;
@@ -416,6 +462,37 @@ impl ServerSession {
         self.emit_pty_output(b"\r\n")?;
         self.service_output.start_progress(visual_chain).await;
         Ok(())
+    }
+
+    async fn menu_capability_is_current(
+        &self,
+        admitted: &AdmittedTarget<TargetSSHOptions>,
+    ) -> bool {
+        let Some(identity) = self.authorized_identity.as_ref() else {
+            return false;
+        };
+        if identity.id != admitted.user_info().id {
+            return false;
+        }
+
+        let config_provider = self.services.config_provider.as_ref();
+        let current = match config_provider.get_target_by_id(admitted.target().id).await {
+            Ok(Some(target)) => target,
+            Ok(None) | Err(_) => return false,
+        };
+        let current = match warpgate_core::authorize_for_target_with_authzen(
+            config_provider,
+            &self.services.authzen,
+            identity,
+            current,
+        )
+        .await
+        {
+            Ok(Some(authorization)) => authorization,
+            Ok(None) | Err(_) => return false,
+        };
+
+        current.target() == admitted.target()
     }
 
     async fn make_visual_connection_chain(
@@ -473,18 +550,48 @@ impl ServerSession {
         // existence may have changed since, so authorize the current row.
         let config_provider = self.services.config_provider.as_ref();
         let authorization = match config_provider.get_target_by_id(target_id).await? {
-            Some(target) => authorize_for_target(config_provider, identity, target)
-                .await?
-                .and_then(|a| a.narrow::<TargetSSHOptions>().ok()),
+            Some(target) => warpgate_core::authorize_for_target_with_authzen(
+                config_provider,
+                &self.services.authzen,
+                identity,
+                target,
+            )
+            .await?
+            .and_then(|a| a.narrow::<TargetSSHOptions>().ok()),
             None => None,
         };
         let Some(authorization) = authorization else {
+            self.close(CloseReason::Notice("Access denied")).await;
             warn!(
-                "Target {} not authorized for user {}",
-                target_id, identity.username
+                target_id = %target_id,
+                "Target no longer authorized on menu selection"
             );
             return Ok(false);
         };
+        let identity_snapshot = identity.clone();
+        let user_info = self
+            .user_info
+            .as_ref()
+            .ok_or(WarpgateError::InconsistentState(
+                "No authenticated user".into(),
+            ))?;
+        if matches!(
+            warpgate_core::approvals::evaluate_untargeted_ssh_authzen(
+                &self.services.db,
+                &self.services.authzen,
+                self.id,
+                &authorization.target().name,
+                target_id,
+                user_info.id,
+            )
+            .await,
+            warpgate_core::approvals::ProtocolAuthzenOutcome::Denied
+        ) {
+            self.close(CloseReason::Notice("Access denied")).await;
+            return Ok(false);
+        }
+        self.authorized_identity = Some(identity_snapshot);
+        self.from_untargeted_menu = true;
         let started = self
             .server_handle
             .lock()

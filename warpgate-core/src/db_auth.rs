@@ -15,12 +15,14 @@ use warpgate_common::auth::{
 };
 use warpgate_common::{Protocol, Secret, UserSessionId, WarpgateError};
 
-use crate::approvals::{GateOutcome, GatedConnection};
+use crate::approvals::{
+    GateOutcome, GatedConnection, ProtocolAuthzenOutcome, evaluate_protocol_authzen,
+};
 use crate::auth::{submit_credential, unless_refused};
 use crate::auth_state_store::TIMEOUT;
 use crate::{
-    ApprovedTarget, AuthorizedIdentity, Services, TargetAuthorization, authorize_and_spend_ticket,
-    authorize_for_target_by_name, wait_for_auth_completion,
+    ApprovedTarget, AuthorizedIdentity, ConfigProvider, Services, TargetAuthorization,
+    authorize_and_spend_ticket, wait_for_auth_completion,
 };
 
 /// Credential kinds the database protocols can collect. In-browser approval
@@ -132,6 +134,14 @@ pub async fn run_db_authorization<T: DbAuthTransport>(
             .await
         }
         AuthSelector::Ticket { secret } => {
+            if services.authzen.is_active() {
+                warn!(
+                    protocol = %T::PROTOCOL,
+                    "Database ticket denied before spending: AuthZEN requires browser OIDC claims"
+                );
+                transport.send_denied().await?;
+                return Ok(None);
+            }
             let Some(authorization) = authorize_and_spend_ticket(
                 &services.db,
                 &services.login_protection,
@@ -225,13 +235,23 @@ async fn authorize_user<T: DbAuthTransport>(
                     return Ok(None);
                 };
 
-                let Some(authorization) = authorize_for_target_by_name(
-                    services.config_provider.as_ref(),
-                    &identity,
-                    target_name,
-                )
-                .await?
-                else {
+                let authorization = match services
+                    .config_provider
+                    .get_target_by_name(target_name)
+                    .await?
+                {
+                    Some(target) => {
+                        crate::authorize_for_target_with_authzen(
+                            services.config_provider.as_ref(),
+                            &services.authzen,
+                            &identity,
+                            target,
+                        )
+                        .await?
+                    }
+                    None => None,
+                };
+                let Some(authorization) = authorization else {
                     warn!("Target {target_name} not authorized for user {username}");
                     services
                         .login_protection
@@ -259,6 +279,30 @@ async fn authorize_user<T: DbAuthTransport>(
                     transport.send_denied().await?;
                     return Ok(None);
                 };
+
+                let target_id = approved.target().id;
+                match evaluate_protocol_authzen(
+                    &services.db,
+                    &services.authzen,
+                    session_id,
+                    target_name,
+                    target_id,
+                    T::PROTOCOL,
+                    user_info.id,
+                )
+                .await
+                {
+                    ProtocolAuthzenOutcome::Disabled | ProtocolAuthzenOutcome::Allowed => {}
+                    ProtocolAuthzenOutcome::Denied => {
+                        warn!(
+                            target = %target_name,
+                            protocol = %T::PROTOCOL,
+                            "Database target denied by AuthZEN"
+                        );
+                        transport.send_denied().await?;
+                        return Ok(None);
+                    }
+                }
 
                 if let Some(permit) = auth_ok.take() {
                     transport.send_auth_ok(permit).await?;
