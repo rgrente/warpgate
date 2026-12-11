@@ -349,13 +349,8 @@ impl Api {
             return Ok(AuthStateResponse::NotFound);
         };
 
-        match SAR::find_user_approval(
-            &ctx.services().db,
-            user.username(),
-            user.user_id(),
-            id,
-        )
-        .await?
+        match SAR::find_user_approval(&ctx.services().db, user.username(), user.user_id(), id)
+            .await?
         {
             Some(row) => request_to_auth_state(ctx.services(), row)
                 .await
@@ -416,14 +411,13 @@ async fn resolve_own_approval(
         return Ok(ApprovalActionResponse::NotFound);
     };
 
-    let Some(row) =
-        SAR::find_user_approval(
-            &ctx.services().db,
-            user.username(),
-            user.user_id(),
-            session_id,
-        )
-        .await?
+    let Some(row) = SAR::find_user_approval(
+        &ctx.services().db,
+        user.username(),
+        user.user_id(),
+        session_id,
+    )
+    .await?
     else {
         return Ok(ApprovalActionResponse::NotFound);
     };

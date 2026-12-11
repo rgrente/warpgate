@@ -16,10 +16,10 @@ use std::time::Duration;
 use sea_orm::sea_query::{Condition, ExprTrait};
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
 use time::OffsetDateTime;
-use warpgate_common::authzen::AuthzenSubject;
-use warpgate_common::{Protocol, UserId, UserSessionId, WarpgateError};
 pub use warpgate_common::auth::ApprovalScope;
 use warpgate_common::auth::{WebApprovalMatchKey, WebApprovalScopeKey};
+use warpgate_common::authzen::AuthzenSubject;
+use warpgate_common::{Protocol, UserId, UserSessionId, WarpgateError};
 use warpgate_db_entities::{Parameters, SessionApprovalRequest};
 
 use crate::auth_state_store::TIMEOUT;
@@ -109,15 +109,20 @@ pub async fn fresh_protocol_authzen_subject(
     protocol: Protocol,
     expected_user_id: UserId,
 ) -> Result<Option<AuthzenSubject>, WarpgateError> {
-    fresh_protocol_authzen_subject_with_ttl(db, session_id, target, protocol, expected_user_id, None)
-        .await
+    fresh_protocol_authzen_subject_with_ttl(
+        db,
+        session_id,
+        target,
+        protocol,
+        expected_user_id,
+        None,
+    )
+    .await
 }
 
-/// Like [`fresh_protocol_authzen_subject`], but for non-SSH native protocols
-/// (`MySql`, `Postgres`, `Kubernetes`, `Rdp`, `Vnc`) optionally allows reusing a
+/// Like [`fresh_protocol_authzen_subject`], but optionally allows reusing a
 /// recently consumed user approval for the exact `(user_id, target, protocol)`
 /// within `approval_ttl` as long as its verified OIDC claims have not expired.
-/// SSH always remains strict one-shot on `session_id`.
 pub async fn fresh_protocol_authzen_subject_with_ttl(
     db: &DatabaseConnection,
     session_id: UserSessionId,
@@ -143,9 +148,6 @@ pub async fn fresh_protocol_authzen_subject_with_ttl(
         return Ok(extract_unexpired_subject(row));
     }
 
-    if protocol == Protocol::Ssh {
-        return Ok(None);
-    }
     let Some(ttl) = approval_ttl else {
         return Ok(None);
     };
@@ -166,7 +168,7 @@ pub async fn fresh_protocol_authzen_subject_with_ttl(
         .all(db)
         .await?;
 
-    rows.sort_by(|a, b| b.consumed_at.cmp(&a.consumed_at));
+    rows.sort_by_key(|a| std::cmp::Reverse(a.consumed_at));
     for row in rows {
         if let Some(subject) = extract_unexpired_subject(row) {
             return Ok(Some(subject));

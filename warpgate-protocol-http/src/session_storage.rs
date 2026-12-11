@@ -249,7 +249,9 @@ impl SharedSessionStorage {
             .and_then(|value| serde_json::from_value::<UserSessionId>(value.clone()).ok())
     }
 
-    fn extract_sso_columns(entries: &BTreeMap<String, Value>) -> (Option<String>, Option<String>, Option<String>) {
+    fn extract_sso_columns(
+        entries: &BTreeMap<String, Value>,
+    ) -> (Option<String>, Option<String>, Option<String>) {
         // enforce column length for SSO state values
         let sso = SsoLoginState::from_session_entries(entries)
             .and_then(|state| Some((state.provider, state.subject?, state.sid)));
@@ -302,8 +304,7 @@ impl SharedSessionStorage {
         lock_ids.sort_by_key(|id| id.0);
         for id in lock_ids {
             let parent = UserSession::lock_for_update(&transaction, id).await?;
-            if Some(id) == new_user_session_id
-                && parent.is_none_or(|parent| parent.ended.is_some())
+            if Some(id) == new_user_session_id && parent.is_none_or(|parent| parent.ended.is_some())
             {
                 transaction.commit().await?;
                 return Ok(false);
@@ -892,26 +893,21 @@ mod tests {
                 )
                 .finish()
         };
-        let (first, second) = tokio::join!(
-            app.call(rotating_request()),
-            app.call(rotating_request()),
-        );
+        let (first, second) =
+            tokio::join!(app.call(rotating_request()), app.call(rotating_request()),);
         let first = first.unwrap();
         let second = second.unwrap();
 
         let replacement_cookie = |response: &poem::Response| {
-            response
-                .headers()
-                .get(header::SET_COOKIE)
-                .map(|value| {
-                    value
-                        .to_str()
-                        .unwrap()
-                        .split(';')
-                        .next()
-                        .unwrap()
-                        .to_string()
-                })
+            response.headers().get(header::SET_COOKIE).map(|value| {
+                value
+                    .to_str()
+                    .unwrap()
+                    .split(';')
+                    .next()
+                    .unwrap()
+                    .to_string()
+            })
         };
         let first_cookie = replacement_cookie(&first);
         let second_cookie = replacement_cookie(&second);

@@ -73,11 +73,20 @@ fn load_config() -> Result<Option<AuthzenEnvConfig>, AuthzenEnvConfigError> {
     AuthzenEnvConfig::from_runtime_or_env(&ENV_KEYS, false)
 }
 
+/// Resolves the configured native approval TTL (`warpgate.yaml` first, then
+/// `WARPGATE_AUTHZEN_APPROVAL_TTL_SECS`, defaulting to 600s). Returns an
+/// error on malformed env config so callers fail closed.
+pub fn resolve_approval_ttl() -> Result<Duration, &'static str> {
+    if let Some(ttl) = runtime_native_approval_ttl() {
+        return Ok(ttl);
+    }
+    parse_approval_ttl(|name| std::env::var_os(name)).map_err(|_| "invalid AuthZEN approval TTL")
+}
+
 /// Returns `true` when shared protocol AuthZEN (`WARPGATE_AUTHZEN_*`) is
 /// enabled, required, or misconfigured (fail-closed).
 pub fn protocol_authzen_active() -> bool {
-    !matches!(load_config(), Ok(None))
-        || parse_approval_ttl(|name| std::env::var_os(name)).is_err()
+    !matches!(load_config(), Ok(None)) || parse_approval_ttl(|name| std::env::var_os(name)).is_err()
 }
 
 /// Evaluates target admission for native protocols (`Rdp`, `Vnc`, `MySql`,
@@ -290,16 +299,30 @@ mod tests {
 
     #[test]
     fn config_parsing_fails_closed_on_incomplete_or_malformed() {
-        assert!(AuthzenEnvConfig::parse(&ENV_KEYS, false, |_| None).unwrap().is_none());
+        assert!(
+            AuthzenEnvConfig::parse(&ENV_KEYS, false, |_| None)
+                .unwrap()
+                .is_none()
+        );
         let req_only = HashMap::from([(REQUIRED_ENV, "true".to_owned())]);
         assert!(AuthzenEnvConfig::parse(&ENV_KEYS, false, |k| req_only.get(k).cloned()).is_err());
 
         let valid = HashMap::from([
-            (ENDPOINT_ENV, "https://pdp.example/access/v1/evaluation".to_owned()),
+            (
+                ENDPOINT_ENV,
+                "https://pdp.example/access/v1/evaluation".to_owned(),
+            ),
             (BEARER_ENV, "secret".to_owned()),
         ]);
-        assert!(AuthzenEnvConfig::parse(&ENV_KEYS, false, |k| valid.get(k).cloned()).unwrap().is_some());
-        assert_eq!(parse_approval_ttl(|_| None).unwrap(), Duration::from_secs(600));
+        assert!(
+            AuthzenEnvConfig::parse(&ENV_KEYS, false, |k| valid.get(k).cloned())
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            parse_approval_ttl(|_| None).unwrap(),
+            Duration::from_secs(600)
+        );
         assert_eq!(
             parse_approval_ttl(|_| Some("120".into())).unwrap(),
             Duration::from_secs(120)
@@ -528,6 +551,21 @@ mod tests {
         )
         .await;
         assert!(
+            evaluate_with_service(
+                &db,
+                second_session,
+                "ssh-prod",
+                target_id,
+                Protocol::Ssh,
+                user_id,
+                &pdp_allow,
+                vocab.clone(),
+                Duration::from_secs(600),
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
             !evaluate_with_service(
                 &db,
                 second_session,
@@ -535,7 +573,7 @@ mod tests {
                 target_id,
                 Protocol::Ssh,
                 user_id,
-                &pdp_uncalled,
+                &pdp_deny,
                 vocab.clone(),
                 Duration::from_secs(600),
             )

@@ -872,14 +872,16 @@ impl ServerSession {
                 )
                 .await
             }
-            None => crate::authzen_admission::allows(
-                &self.services.db,
-                self.id,
-                target.id.0,
-                &target.name,
-                admitted.user_info(),
-            )
-            .await,
+            None => {
+                crate::authzen_admission::allows(
+                    &self.services.db,
+                    self.id,
+                    target.id.0,
+                    &target.name,
+                    admitted.user_info(),
+                )
+                .await
+            }
         };
         if !authzen_allowed {
             warn!(target_id = %target.id, "SSH connection denied by AuthZEN admission");
@@ -994,9 +996,12 @@ impl ServerSession {
                     self.disconnect_server().await;
                     return Ok(());
                 };
-                let user_info = self.user_info.as_ref().ok_or(
-                    WarpgateError::InconsistentState("No authenticated user".into()),
-                )?;
+                let user_info = self
+                    .user_info
+                    .as_ref()
+                    .ok_or(WarpgateError::InconsistentState(
+                        "No authenticated user".into(),
+                    ))?;
                 if matches!(
                     self.authzen_proof_kind,
                     Some(crate::authzen_admission::SessionProofKind::UntargetedMenu)
