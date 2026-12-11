@@ -1969,6 +1969,7 @@ mod delivery {
             global_params: Arc::new(params),
             listener_status: Default::default(),
             secret_backends,
+            authzen: Arc::new(warpgate_common::authzen::AuthzenService::disabled()),
             post_quantum_policy,
         }
     }

@@ -14,7 +14,7 @@ use warpgate_common_http::{
     AuthenticatedRequestContext, RequestAuthorization, SessionAuthorization, SessionKeepalive,
 };
 use warpgate_core::{
-    ConfigProvider, TargetAuthorization, TargetSessionStart, authorize_for_target,
+    ConfigProvider, TargetAuthorization, TargetSessionStart, authorize_for_target_with_authzen,
 };
 
 use crate::approval_gate::resolve_admin_approval;
@@ -73,13 +73,19 @@ pub async fn catchall_endpoint(
         (handle, close_rx)
     };
 
+    // Evaluate AuthZEN before registering a target session or triggering an
+    // admin-approval wait so PDP-denied requests never create session records.
+    if !crate::authzen_admission::allows(session, &ctx, authorization.target()).await {
+        return Err(poem::Error::from_status(poem::http::StatusCode::FORBIDDEN));
+    }
+
     // start_target_session already sets/checks session user info
     let started = handle
         .lock()
         .await
         .start_target_session(authorization)
         .await;
-    let admitted = match started {
+    let (admitted, waited_for_approval) = match started {
         Err(WarpgateError::UserSessionEnded) => {
             // got revoked in the meantime
             session.purge();
@@ -87,12 +93,12 @@ pub async fn catchall_endpoint(
                 poem::http::StatusCode::UNAUTHORIZED,
             ));
         }
-        Ok(TargetSessionStart::Started(started)) => started,
+        Ok(TargetSessionStart::Started(started)) => (started, false),
         Err(error) => return Err(error.into()),
         Ok(TargetSessionStart::NeedsApproval(authorization)) => {
             // Fail early, before we get to websocket
             match resolve_admin_approval(req, &ctx, &handle, authorization).await? {
-                Ok(started) => started,
+                Ok(started) => (started, true),
                 Err(response) => return Ok(response),
             }
         }
@@ -101,6 +107,14 @@ pub async fn catchall_endpoint(
         .await
         .ok()
         .map(|keepalive| keepalive.guard());
+
+    // If an admin approval wait occurred, re-check AuthZEN immediately before
+    // forwarding to the upstream (including a websocket upgrade).
+    if waited_for_approval
+        && !crate::authzen_admission::allows(session, &ctx, admitted.target()).await
+    {
+        return Err(poem::Error::from_status(poem::http::StatusCode::FORBIDDEN));
+    }
 
     // `session` field is UserSession, not this
     let span = info_span!("", target_session=%admitted.id(), target=%admitted.target().name);
@@ -284,8 +298,13 @@ async fn get_target_for_request(
         });
 
         if let Some(target) = target
-            && let Some(authorization) =
-                authorize_for_target(config_provider, &identity, target).await?
+            && let Some(authorization) = authorize_for_target_with_authzen(
+                config_provider,
+                &ctx.services().authzen,
+                &identity,
+                target,
+            )
+            .await?
             && let Some(authorization) = is_http_authorization(authorization)
         {
             return Ok(Some(RequestTarget {

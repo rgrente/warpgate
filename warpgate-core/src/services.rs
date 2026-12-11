@@ -55,6 +55,7 @@ pub struct Services {
     pub global_params: Arc<GlobalParams>,
     pub listener_status: ListenerStatusRegistry,
     pub secret_backends: Arc<SecretBackendRegistry>,
+    pub authzen: Arc<warpgate_common::authzen::AuthzenService>,
     pub(crate) post_quantum_policy: Arc<CachedParameter<PostQuantumPolicy>>,
 }
 
@@ -150,6 +151,9 @@ impl Services {
     /// the target. Includes sessions admitted by tickets that require role
     /// access; other ticket sessions are left to the ticket sweep.
     pub async fn close_sessions_without_role_access(&self) -> Result<(), WarpgateError> {
+        if self.authzen.is_external() {
+            return Ok(());
+        }
         let open: Vec<(UserSessionId, TargetId, Option<UserId>)> = TargetSession::Entity::find()
             .join(
                 JoinType::InnerJoin,
@@ -199,6 +203,17 @@ impl Services {
         let db = connect_to_db_and_migrate(&config, &params).await?;
         let cluster = Arc::new(Cluster::new(db.clone(), config.store.http.listen.port()).await?);
         let recordings = Arc::new(SessionRecordings::new(db.clone(), &params, cluster.node_id));
+
+        let authzen = Arc::new(
+            warpgate_common::authzen::AuthzenService::from_config(
+                config
+                    .store
+                    .authorization
+                    .as_ref()
+                    .unwrap_or(&warpgate_common::AuthorizationConfig::default()),
+            )
+            .map_err(|err| anyhow::anyhow!("Invalid authorization.authzen configuration: {err}"))?,
+        );
 
         let config = Arc::new(Mutex::new(config));
 
@@ -277,6 +292,7 @@ impl Services {
             global_params: Arc::new(params),
             listener_status: Arc::default(),
             secret_backends,
+            authzen,
             post_quantum_policy,
         };
 

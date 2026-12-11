@@ -12,7 +12,7 @@ use warpgate_common_http::auth::{
     AuthenticatedRequestContext, FullUserAuthorization, web_reauth_required,
 };
 use warpgate_core::logging::{AuditEvent, CredentialChange, CredentialChangedVia};
-use warpgate_core::{ConfigProvider, TargetAuthorization, authorize_for_target};
+use warpgate_core::{ConfigProvider, TargetAuthorization};
 use warpgate_db_entities as entities;
 
 use crate::common::SessionExt;
@@ -113,13 +113,35 @@ pub async fn authorize_web_client_target(
     };
 
     let identity = full.identity(protocol);
+    let Some(authorization) = warpgate_core::authorize_for_target_with_authzen(
+        config_provider,
+        &ctx.services().authzen,
+        &identity,
+        target,
+    )
+    .await?
+    else {
+        return Ok(WebClientTargetAccess::Forbidden);
+    };
 
-    Ok(authorize_for_target(config_provider, &identity, target)
-        .await?
-        .map_or(
-            WebClientTargetAccess::Forbidden,
-            WebClientTargetAccess::Authorized,
-        ))
+    match crate::authzen_admission::allows_web_client(
+        session,
+        ctx,
+        authorization.target(),
+        protocol,
+    )
+    .await
+    {
+        crate::authzen_admission::WebClientAuthzenOutcome::Allowed => {
+            Ok(WebClientTargetAccess::Authorized(authorization))
+        }
+        crate::authzen_admission::WebClientAuthzenOutcome::Denied => {
+            Ok(WebClientTargetAccess::Forbidden)
+        }
+        crate::authzen_admission::WebClientAuthzenOutcome::Disabled => {
+            Ok(WebClientTargetAccess::Authorized(authorization))
+        }
+    }
 }
 
 /// only the protocols that can be proxied through a web client (SSH, RDP, VNC)
@@ -129,6 +151,43 @@ const fn web_client_protocol(options: &TargetOptions) -> Option<Protocol> {
         TargetOptions::Vnc(_) => Some(Protocol::Vnc),
         TargetOptions::Rdp(_) => Some(Protocol::Rdp),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn options(value: serde_json::Value) -> TargetOptions {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn web_client_protocol_selects_only_ssh_and_desktop_targets() {
+        assert_eq!(
+            web_client_protocol(&options(
+                serde_json::json!({"ssh": {"host": "ssh.example"}}),
+            )),
+            Some(Protocol::Ssh)
+        );
+        assert_eq!(
+            web_client_protocol(&options(
+                serde_json::json!({"rdp": {"host": "rdp.example"}}),
+            )),
+            Some(Protocol::Rdp)
+        );
+        assert_eq!(
+            web_client_protocol(&options(
+                serde_json::json!({"vnc": {"host": "vnc.example"}}),
+            )),
+            Some(Protocol::Vnc)
+        );
+        assert_eq!(
+            web_client_protocol(&options(
+                serde_json::json!({"http": {"url": "https://app.example"}}),
+            )),
+            None
+        );
     }
 }
 

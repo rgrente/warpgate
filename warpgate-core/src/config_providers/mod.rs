@@ -301,8 +301,7 @@ impl<O> Deref for ApprovedTarget<O> {
     }
 }
 
-/// Checks whether the user may access the target; `Ok(None)` means not
-/// authorized.
+/// Checks whether the user may access the target using local RBAC (`target_roles`).
 ///
 /// Takes the resolved [`Target`] rather than a name so the authorization and the
 /// subsequent connection are provably about the same row.
@@ -317,6 +316,31 @@ pub async fn authorize_for_target<C: ConfigProvider + ?Sized>(
         .then(|| {
             TargetAuthorization::new(identity.user_info.clone(), target, identity.protocol, None)
         }))
+}
+
+/// Checks whether the user may access the target in an AuthZEN-governed
+/// entrypoint.
+///
+/// In `mode: local` or `mode: hybrid`, local RBAC (`target_roles`) is enforced
+/// here. In `mode: external`, local target roles are intentionally bypassed so
+/// the caller can enforce the AuthZEN PDP decision as the sole target-access
+/// authority. Callers MUST evaluate `authzen` before admitting the session.
+pub async fn authorize_for_target_with_authzen<C: ConfigProvider + ?Sized>(
+    config_provider: &C,
+    authzen: &warpgate_common::authzen::AuthzenService,
+    identity: &AuthorizedIdentity,
+    target: Target,
+) -> Result<Option<TargetAuthorization>, WarpgateError> {
+    let locally_allowed = if authzen.is_external() {
+        true
+    } else {
+        config_provider
+            .authorize_target_by_id(identity.user_info.id, target.id)
+            .await?
+    };
+    Ok(locally_allowed.then(|| {
+        TargetAuthorization::new(identity.user_info.clone(), target, identity.protocol, None)
+    }))
 }
 
 /// Resolves the target by name and checks authorization. A target that

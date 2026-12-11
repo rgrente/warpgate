@@ -115,6 +115,12 @@ impl<E: Endpoint> Endpoint for TicketMiddlewareEndpoint<E> {
             );
 
             if !already_this_ticket {
+                if ctx.services().authzen.is_active() {
+                    tracing::warn!(
+                        "HTTP ticket authentication refused before spending while AuthZEN is active"
+                    );
+                    return Err(poem::Error::from_status(poem::http::StatusCode::FORBIDDEN));
+                }
                 let client_ip: Option<IpAddr> = get_client_ip(&req, ctx.services())
                     .await
                     .and_then(|s| s.parse().ok());
