@@ -1076,6 +1076,74 @@ async fn nul_delimited_cdp_transport_round_trip_and_limits() {
     assert_eq!(rx_side.recv().await.unwrap(), None);
 }
 
+#[tokio::test]
+async fn nul_delimited_cdp_transport_recv_is_cancel_safe_across_select() {
+    use tokio::io::AsyncWriteExt;
+
+    let (mut writer, reader) = tokio::io::duplex(64 * 1024);
+    let rx_side = NulDelimitedCdpTransport::from_stream(reader);
+
+    // Construct a realistic multi-chunk CDP screencast frame (> 8 KiB BufReader capacity).
+    let payload = "A".repeat(16 * 1024);
+    let frame = json!({
+        "method": "Page.screencastFrame",
+        "sessionId": "page-session-1",
+        "params": {
+            "data": payload,
+            "sessionId": 7,
+            "metadata": { "deviceWidth": 1280, "deviceHeight": 720 }
+        }
+    })
+    .to_string();
+    let bytes = frame.as_bytes();
+    let (chunk1, rest) = bytes.split_at(bytes.len() / 3);
+    let (chunk2, chunk3) = rest.split_at(rest.len() / 2);
+
+    // 1. Write the first chunk without a NUL terminator, poll recv() inside tokio::select!
+    //    so it consumes chunk1 into its pending buffer and awaits more data, then cancel it.
+    writer.write_all(chunk1).await.unwrap();
+    writer.flush().await.unwrap();
+
+    tokio::select! {
+        biased;
+        res = rx_side.recv() => {
+            panic!("recv() must not finish before NUL terminator; got {res:?}");
+        }
+        () = tokio::task::yield_now() => {}
+    }
+
+    // 2. Write the second chunk and cancel recv() a second time mid-frame.
+    writer.write_all(chunk2).await.unwrap();
+    writer.flush().await.unwrap();
+
+    tokio::select! {
+        biased;
+        res = rx_side.recv() => {
+            panic!("recv() must not finish before NUL terminator; got {res:?}");
+        }
+        () = tokio::task::yield_now() => {}
+    }
+
+    // 3. Write the final chunk + NUL delimiter, plus a follow-up frame to verify clean framing.
+    let followup = r#"{"id":2,"result":{}}"#;
+    writer.write_all(chunk3).await.unwrap();
+    writer.write_all(&[0u8]).await.unwrap();
+    writer.write_all(followup.as_bytes()).await.unwrap();
+    writer.write_all(&[0u8]).await.unwrap();
+    writer.flush().await.unwrap();
+
+    // 4. Subsequent recv() calls must return the intact multi-chunk frame and follow-up frame.
+    let received = rx_side.recv().await.unwrap().expect("expected full frame");
+    assert_eq!(received, frame);
+
+    let received_followup = rx_side
+        .recv()
+        .await
+        .unwrap()
+        .expect("expected follow-up frame");
+    assert_eq!(received_followup, followup);
+}
+
 // ---------------------------------------------------------------------------
 // 5. max_duration & idle_timeout timers (with Ping excluded from activity)
 // ---------------------------------------------------------------------------

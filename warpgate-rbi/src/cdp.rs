@@ -101,7 +101,7 @@ pub trait CdpTransport: Send + Sync {
 /// Chromium `--remote-debugging-pipe` NUL-delimited (`\0`) CDP transport over any async stream
 /// (Unix domain socket, vsock bridge, or in-memory duplex stream).
 pub struct NulDelimitedCdpTransport<R, W> {
-    reader: Mutex<BufReader<R>>,
+    reader: Mutex<(BufReader<R>, Vec<u8>)>,
     writer: Mutex<W>,
     max_frame_bytes: usize,
 }
@@ -123,7 +123,7 @@ where
 {
     pub fn new(reader: R, writer: W) -> Self {
         Self {
-            reader: Mutex::new(BufReader::new(reader)),
+            reader: Mutex::new((BufReader::new(reader), Vec::new())),
             writer: Mutex::new(writer),
             max_frame_bytes: MAX_CDP_FRAME_BYTES,
         }
@@ -164,41 +164,47 @@ where
     }
 
     async fn recv(&self) -> Result<Option<String>, RbiError> {
-        let mut reader = self.reader.lock().await;
-        let mut buf = Vec::new();
+        let mut guard = self.reader.lock().await;
+        let (reader, pending) = &mut *guard;
         loop {
             let chunk = reader.fill_buf().await?;
             if chunk.is_empty() {
-                if buf.is_empty() {
+                if pending.is_empty() {
                     return Ok(None);
                 }
+                pending.clear();
                 return Err(RbiError::TransportClosed);
             }
 
             if let Some(nul_pos) = chunk.iter().position(|&b| b == 0) {
-                if buf.len().saturating_add(nul_pos) > self.max_frame_bytes {
+                if pending.len().saturating_add(nul_pos) > self.max_frame_bytes {
+                    pending.clear();
+                    reader.consume(nul_pos.saturating_add(1));
                     return Err(RbiError::Cdp(format!(
                         "inbound CDP frame exceeds maximum {} bytes",
                         self.max_frame_bytes
                     )));
                 }
                 if let Some(slice) = chunk.get(..nul_pos) {
-                    buf.extend_from_slice(slice);
+                    pending.extend_from_slice(slice);
                 }
                 reader.consume(nul_pos.saturating_add(1));
-                let text = String::from_utf8(buf)
+                let frame = std::mem::take(pending);
+                let text = String::from_utf8(frame)
                     .map_err(|e| RbiError::Cdp(format!("invalid UTF-8 in CDP frame: {e}")))?;
                 return Ok(Some(text));
             }
 
             let chunk_len = chunk.len();
-            if buf.len().saturating_add(chunk_len) > self.max_frame_bytes {
+            if pending.len().saturating_add(chunk_len) > self.max_frame_bytes {
+                pending.clear();
+                reader.consume(chunk_len);
                 return Err(RbiError::Cdp(format!(
                     "inbound CDP frame exceeds maximum {} bytes",
                     self.max_frame_bytes
                 )));
             }
-            buf.extend_from_slice(chunk);
+            pending.extend_from_slice(chunk);
             reader.consume(chunk_len);
         }
     }
