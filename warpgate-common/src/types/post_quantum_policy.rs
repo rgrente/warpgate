@@ -116,6 +116,7 @@ pub enum PostQuantumTargetProtocol {
     Postgres,
     Kubernetes,
     Rdp,
+    RemoteBrowser,
 }
 
 impl PostQuantumTargetProtocol {
@@ -133,6 +134,7 @@ impl From<PostQuantumTargetProtocol> for Protocol {
             PostQuantumTargetProtocol::Postgres => Self::Postgres,
             PostQuantumTargetProtocol::Kubernetes => Self::Kubernetes,
             PostQuantumTargetProtocol::Rdp => Self::Rdp,
+            PostQuantumTargetProtocol::RemoteBrowser => Self::RemoteBrowser,
         }
     }
 }

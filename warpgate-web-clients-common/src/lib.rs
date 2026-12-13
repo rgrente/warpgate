@@ -475,6 +475,8 @@ pub async fn run_stream_loop<S, M, Fut>(
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     keepalive.tick().await; // consume the immediate first tick
 
+    let cancel = session.cancellation();
+
     loop {
         let notified = session.wait_buffer();
         tokio::pin!(notified);
@@ -493,11 +495,15 @@ pub async fn run_stream_loop<S, M, Fut>(
         if !closed && had_messages && sink.flush().await.is_err() {
             closed = true;
         }
-        if closed || session.is_dead() {
+        if closed || session.is_dead() || cancel.is_cancelled() {
             break;
         }
 
         tokio::select! {
+            biased;
+
+            () = cancel.cancelled() => break,
+
             () = notified.as_mut() => {}
 
             maybe_msg = stream.next() => {
@@ -516,7 +522,12 @@ pub async fn run_stream_loop<S, M, Fut>(
         }
     }
 
-    session.start_disconnect_timer(registry).await;
+    if cancel.is_cancelled() || session.is_dead() {
+        session.cancel_disconnect_timer().await;
+        registry.remove_session(session.id()).await;
+    } else {
+        session.start_disconnect_timer(registry).await;
+    }
 }
 
 #[cfg(test)]
@@ -571,5 +582,293 @@ mod tests {
         outbox.replay_phase();
 
         assert_eq!(outbox.drain(), vec![TestMessage(SessionPhase::Connected)]);
+    }
+
+    struct TestSession {
+        inner: WebSession<TestMessage>,
+        removed: AtomicBool,
+    }
+
+    impl Deref for TestSession {
+        type Target = WebSession<TestMessage>;
+
+        fn deref(&self) -> &Self::Target {
+            &self.inner
+        }
+    }
+
+    impl ManagedSession for TestSession {
+        fn id(&self) -> UserSessionId {
+            self.inner.id()
+        }
+
+        fn user_id(&self) -> UserId {
+            self.inner.user_id()
+        }
+
+        fn on_removed(&self) {
+            self.removed.store(true, Ordering::SeqCst);
+            self.inner.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn run_stream_loop_exits_and_removes_immediately_on_cancellation() {
+        use poem::listener::{Acceptor, Listener, TcpListener};
+        use poem::web::websocket::WebSocket;
+        use poem::{IntoResponse, Route, Server, handler};
+        use sea_orm::Database;
+        use tokio::sync::oneshot;
+        use uuid::Uuid;
+        use warpgate_common::NodeId;
+        use warpgate_core::rate_limiting::RateLimiterRegistry;
+        use warpgate_core::CachedParameter;
+        use warpgate_db_entities::Parameters::{
+            self, ConfigMigrationValues, set_config_migration_values,
+        };
+        use warpgate_db_migrations::migrate_database;
+
+        set_config_migration_values(ConfigMigrationValues::default());
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        migrate_database(&db).await.unwrap();
+
+        let rate_limiters = Arc::new(Mutex::new(RateLimiterRegistry::new(db.clone())));
+        let policy = Arc::new(CachedParameter::new(db.clone(), |db| {
+            Box::pin(Parameters::Entity::post_quantum_policy(db))
+        }));
+        let state = State::new(&db, &rate_limiters, NodeId(Uuid::new_v4()), policy);
+
+        let cancel = CancellationToken::new();
+        let server_handle = State::register_node_local_user_session(
+            &state,
+            Protocol::RemoteBrowser,
+            UserSessionStateInit {
+                remote_address: None,
+                handle: Box::new(WebSessionHandle(cancel.clone())),
+            },
+        )
+        .await
+        .unwrap();
+        let session_id = server_handle.lock().await.user_session_id();
+
+        let session = Arc::new(TestSession {
+            inner: WebSession::new(
+                session_id,
+                UserId(Uuid::new_v4()),
+                "rbi-target".into(),
+                TargetKind::RemoteBrowser,
+                server_handle,
+                cancel.clone(),
+                8,
+                8,
+            ),
+            removed: AtomicBool::new(false),
+        });
+        let registry: ClientManager<TestSession> = ClientManager::new();
+        registry.try_insert(session.clone(), 4).await.unwrap();
+
+        let (started_tx, started_rx) = oneshot::channel::<()>();
+        let (finished_tx, finished_rx) = oneshot::channel::<()>();
+        let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+        let finished_tx = Arc::new(Mutex::new(Some(finished_tx)));
+
+        let session_for_ws = session.clone();
+        let registry_for_ws = registry.clone();
+
+        #[handler]
+        fn ws_handler(
+            ws: WebSocket,
+            poem::web::Data(ctx): poem::web::Data<&(
+                Arc<TestSession>,
+                ClientManager<TestSession>,
+                Arc<Mutex<Option<oneshot::Sender<()>>>>,
+                Arc<Mutex<Option<oneshot::Sender<()>>>>,
+            )>,
+        ) -> impl IntoResponse {
+            let (session, registry, started_tx, finished_tx) = ctx.clone();
+            ws.on_upgrade(move |socket| async move {
+                if let Some(tx) = started_tx.lock().await.take() {
+                    let _ = tx.send(());
+                }
+                run_stream_loop(
+                    &session,
+                    registry,
+                    socket,
+                    |_| Message::Text("phase".into()),
+                    |_| async {},
+                )
+                .await;
+                if let Some(tx) = finished_tx.lock().await.take() {
+                    let _ = tx.send(());
+                }
+            })
+        }
+
+        let app = Route::new().at(
+            "/ws",
+            poem::EndpointExt::data(
+                ws_handler,
+                (session_for_ws, registry_for_ws, started_tx, finished_tx),
+            ),
+        );
+        let acceptor = TcpListener::bind("127.0.0.1:0")
+            .into_acceptor()
+            .await
+            .unwrap();
+        let addr = *acceptor.local_addr()[0].as_socket_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = Server::new_with_acceptor(acceptor).run(app).await;
+        });
+
+        // Keep client WebSocket open so loop exit can only come from cancellation.
+        let (_client_ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .unwrap();
+        started_rx.await.unwrap();
+
+        let started_at = std::time::Instant::now();
+        cancel.cancel();
+
+        tokio::time::timeout(Duration::from_secs(2), finished_rx)
+            .await
+            .expect("run_stream_loop did not exit promptly on cancellation")
+            .unwrap();
+
+        assert!(
+            started_at.elapsed() < Duration::from_secs(2),
+            "cancellation should bypass the 60s DISCONNECT_GRACE timer"
+        );
+        assert!(session.removed.load(Ordering::SeqCst));
+        assert!(registry.sessions.lock().await.is_empty());
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn run_stream_loop_exits_and_removes_immediately_when_dead() {
+        use poem::listener::{Acceptor, Listener, TcpListener};
+        use poem::web::websocket::WebSocket;
+        use poem::{IntoResponse, Route, Server, handler};
+        use sea_orm::Database;
+        use tokio::sync::oneshot;
+        use uuid::Uuid;
+        use warpgate_common::NodeId;
+        use warpgate_core::CachedParameter;
+        use warpgate_core::rate_limiting::RateLimiterRegistry;
+        use warpgate_db_entities::Parameters::{
+            self, ConfigMigrationValues, set_config_migration_values,
+        };
+        use warpgate_db_migrations::migrate_database;
+
+        set_config_migration_values(ConfigMigrationValues::default());
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        migrate_database(&db).await.unwrap();
+
+        let rate_limiters = Arc::new(Mutex::new(RateLimiterRegistry::new(db.clone())));
+        let policy = Arc::new(CachedParameter::new(db.clone(), |db| {
+            Box::pin(Parameters::Entity::post_quantum_policy(db))
+        }));
+        let state = State::new(&db, &rate_limiters, NodeId(Uuid::new_v4()), policy);
+
+        let cancel = CancellationToken::new();
+        let server_handle = State::register_node_local_user_session(
+            &state,
+            Protocol::RemoteBrowser,
+            UserSessionStateInit {
+                remote_address: None,
+                handle: Box::new(WebSessionHandle(cancel.clone())),
+            },
+        )
+        .await
+        .unwrap();
+        let session_id = server_handle.lock().await.user_session_id();
+
+        let session = Arc::new(TestSession {
+            inner: WebSession::new(
+                session_id,
+                UserId(Uuid::new_v4()),
+                "rbi-target".into(),
+                TargetKind::RemoteBrowser,
+                server_handle,
+                cancel,
+                8,
+                8,
+            ),
+            removed: AtomicBool::new(false),
+        });
+        let registry: ClientManager<TestSession> = ClientManager::new();
+        registry.try_insert(session.clone(), 4).await.unwrap();
+
+        let (started_tx, started_rx) = oneshot::channel::<()>();
+        let (finished_tx, finished_rx) = oneshot::channel::<()>();
+        let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+        let finished_tx = Arc::new(Mutex::new(Some(finished_tx)));
+
+        let session_for_ws = session.clone();
+        let registry_for_ws = registry.clone();
+
+        #[handler]
+        fn ws_handler(
+            ws: WebSocket,
+            poem::web::Data(ctx): poem::web::Data<&(
+                Arc<TestSession>,
+                ClientManager<TestSession>,
+                Arc<Mutex<Option<oneshot::Sender<()>>>>,
+                Arc<Mutex<Option<oneshot::Sender<()>>>>,
+            )>,
+        ) -> impl IntoResponse {
+            let (session, registry, started_tx, finished_tx) = ctx.clone();
+            ws.on_upgrade(move |socket| async move {
+                if let Some(tx) = started_tx.lock().await.take() {
+                    let _ = tx.send(());
+                }
+                run_stream_loop(
+                    &session,
+                    registry,
+                    socket,
+                    |_| Message::Text("phase".into()),
+                    |_| async {},
+                )
+                .await;
+                if let Some(tx) = finished_tx.lock().await.take() {
+                    let _ = tx.send(());
+                }
+            })
+        }
+
+        let app = Route::new().at(
+            "/ws",
+            poem::EndpointExt::data(
+                ws_handler,
+                (session_for_ws, registry_for_ws, started_tx, finished_tx),
+            ),
+        );
+        let acceptor = TcpListener::bind("127.0.0.1:0")
+            .into_acceptor()
+            .await
+            .unwrap();
+        let addr = *acceptor.local_addr()[0].as_socket_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = Server::new_with_acceptor(acceptor).run(app).await;
+        });
+
+        let (_client_ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .unwrap();
+        started_rx.await.unwrap();
+
+        // Mark session dead without cancelling the token first.
+        session.end(CloseReason::Disconnected, None).await;
+
+        tokio::time::timeout(Duration::from_secs(2), finished_rx)
+            .await
+            .expect("run_stream_loop did not exit promptly when session ended")
+            .unwrap();
+
+        assert!(session.disconnect_timer.lock().await.is_none());
+        assert!(session.removed.load(Ordering::SeqCst));
+        assert!(registry.sessions.lock().await.is_empty());
+
+        server_task.abort();
     }
 }

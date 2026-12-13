@@ -99,6 +99,12 @@ async fn build_properties(db: &DatabaseConnection, normal: bool) -> Result<Map<S
             json!(round_up_to_10(count_targets(db, TargetKind::Vnc).await?)),
         );
         properties.insert(
+            "approximate_targets_remote_browser".into(),
+            json!(round_up_to_10(
+                count_targets(db, TargetKind::RemoteBrowser).await?
+            )),
+        );
+        properties.insert(
             "approximate_users".into(),
             json!(round_up_to_10(User::Entity::find().count(db).await?)),
         );

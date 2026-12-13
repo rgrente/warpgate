@@ -8,7 +8,7 @@ use uuid::Uuid;
 pub use warpgate_common::TargetDataRequest;
 use warpgate_common::{
     RoleId, RowId, SSHTargetAuth, SshClientKeyId, StoredSecrets, Target as TargetConfig,
-    TargetGroupId, TargetId, TargetOptions, WarpgateError,
+    TargetGroupId, TargetId, TargetOptions, TargetRemoteBrowserOptions, WarpgateError,
 };
 use warpgate_db_entities::{
     KnownHost, Role, SshClientKey, Target, TargetGroup, TargetRoleAssignment, TargetSession,
@@ -40,12 +40,63 @@ fn serialize_options_for_storage(
     Ok(serde_json::to_value(options)?)
 }
 
+fn validate_remote_browser_options(
+    options: &TargetRemoteBrowserOptions,
+) -> Result<(), ResourceError> {
+    let parsed = url::Url::parse(&options.url)
+        .map_err(|err| ResourceError::InvalidTargetUrl(err.to_string()))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(ResourceError::InvalidTargetUrl(
+            "URL must use http or https scheme".into(),
+        ));
+    }
+    if !parsed.has_host() {
+        return Err(ResourceError::InvalidTargetUrl(
+            "URL must include a host".into(),
+        ));
+    }
+
+    for origin in &options.allowed_origins {
+        let parsed = url::Url::parse(origin)
+            .map_err(|err| ResourceError::InvalidAllowedOrigin(format!("{origin:?}: {err}")))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(ResourceError::InvalidAllowedOrigin(format!(
+                "{origin:?}: origin must use http or https scheme"
+            )));
+        }
+        if !parsed.has_host() {
+            return Err(ResourceError::InvalidAllowedOrigin(format!(
+                "{origin:?}: origin must include a host"
+            )));
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(ResourceError::InvalidAllowedOrigin(format!(
+                "{origin:?}: origin must not contain credentials"
+            )));
+        }
+        if parsed.path() != "/"
+            || origin.ends_with('/')
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
+            return Err(ResourceError::InvalidAllowedOrigin(format!(
+                "{origin:?}: origin must not include a path, query, or fragment"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
 fn set_data(
     model: &mut Target::ActiveModel,
     data: &TargetDataRequest,
 ) -> Result<(), ResourceError> {
     if let Some(tls) = data.options.tls() {
         tls.check_ca().map_err(ResourceError::InvalidTlsCa)?;
+    }
+    if let TargetOptions::RemoteBrowser(options) = &data.options {
+        validate_remote_browser_options(options)?;
     }
     model.name = Set(data.name.clone());
     model.description = Set(data.description.clone().unwrap_or_default());

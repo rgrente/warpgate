@@ -11202,8 +11202,10 @@ version = "0.23.4"
 dependencies = [
  "futures",
  "poem",
+ "sea-orm",
  "serde",
  "tokio",
+ "tokio-tungstenite 0.30.0",
  "tokio-util",
  "tracing",
  "uuid",
@@ -11211,6 +11213,7 @@ dependencies = [
  "warpgate-common-http",
  "warpgate-core",
  "warpgate-db-entities",
+ "warpgate-db-migrations",
 ]
 
 [[package]]
