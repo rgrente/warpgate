@@ -58,5 +58,6 @@ pub use runtime::{
     CONTAINER_ID_PREFIX, ContainerRuntime, CtrKataConfig, CtrKataRuntime,
     DEFAULT_IMAGE_REF_PLACEHOLDER, KATA_VM_RUN_ROOT, MockContainerRuntime, RuntimeSpawnSpec,
     RuntimeTaskInfo, VSOCK_POLL_INTERVAL, VSOCK_POLL_MAX_ATTEMPTS, container_id_for_session,
-    kata_hvsock_path, parse_session_from_container_id,
+    find_qemu_guest_cid, find_qemu_guest_cid_in_proc, kata_hvsock_path,
+    parse_session_from_container_id,
 };

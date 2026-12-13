@@ -255,7 +255,9 @@ pub fn build_chromium_managed_policy(
         "AutofillCreditCardEnabled": false,
         "BrowserSignin": 0,
         "DefaultClipboardSetting": clipboard_setting,
-        "DeveloperToolsAvailability": 2,
+        // Chromium 143 blocks Target.attachToTarget (-32000 "Not allowed") even over
+        // --remote-debugging-pipe when DeveloperToolsAvailability is 2 (disallowed).
+        "DeveloperToolsAvailability": 1,
         "DnsOverHttpsMode": "off",
         "DownloadRestrictions": download_restrictions,
         "ExtensionInstallBlocklist": ["*"],
@@ -270,7 +272,8 @@ pub fn build_chromium_managed_policy(
             "file://*",
             "chrome://settings*",
             "chrome://flags*",
-            "chrome-extension://*"
+            "chrome-extension://*",
+            "devtools://*"
         ],
         "WebRtcIPHandlingPolicy": "disable_non_proxied_udp"
     });
@@ -969,6 +972,15 @@ pub async fn terminate_child_gracefully(
 /// - `--proxy-server=http://127.0.0.1:<port>` (loopback only)
 /// - `--disable-features=EncryptedClientHello`
 /// - Strictly NO `--ignore-certificate-errors` or `--remote-debugging-port`
+///
+/// # `--no-sandbox` security tradeoff
+/// Chromium is launched with `--no-sandbox` because the Kata microVM container runs with a
+/// `--read-only` rootfs, `PR_SET_NO_NEW_PRIVS`, and the pre-exec seccomp-BPF filter, where
+/// Chromium's SUID/user-namespace renderer sandbox helper cannot initialize. This disables
+/// Chromium's internal namespace sandbox; containment relies instead on the outer Kata microVM
+/// hardware virtualization boundary (zero guest NICs, vsock-only egress), non-root UID/GID 1000
+/// privilege drop with cleared supplementary groups, read-only rootfs, and the Chromium
+/// seccomp-BPF filter denying `AF_VSOCK`, `io_uring_*`, `ptrace`, and `process_vm_*`.
 pub fn build_chromium_launch_spec(
     cfg: &ChromiumLaunchConfig,
 ) -> Result<ChromiumLaunchSpec, BrokerError> {
@@ -993,6 +1005,9 @@ pub fn build_chromium_launch_spec(
         "--proxy-bypass-list=<-loopback>".to_owned(),
         "--disable-features=EncryptedClientHello".to_owned(),
         "--headless=new".to_owned(),
+        // Tradeoff: required inside the Kata microVM (read-only rootfs + PR_SET_NO_NEW_PRIVS);
+        // isolation relies on the Kata VM boundary, UID/GID 1000 drop, and Chromium seccomp-BPF.
+        "--no-sandbox".to_owned(),
         "--disable-gpu".to_owned(),
         "--no-first-run".to_owned(),
         "--no-default-browser-check".to_owned(),

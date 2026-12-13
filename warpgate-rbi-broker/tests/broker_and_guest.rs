@@ -24,8 +24,8 @@ use warpgate_rbi_broker::{
     TMPFS_DIR_MODE, TMPFS_FILE_MODE, UdsEgressDialer, accept_single_shot_handshake_uds,
     accept_single_shot_handshake_uds_with_stream, apply_guest_session_files,
     bridge_stream_to_cdp_pipe, build_chromium_launch_spec, build_chromium_managed_policy,
-    container_id_for_session, read_frame, spawn_command_with_cdp_pipe, terminate_child_gracefully,
-    validate_custom_ca_pem, verify_peer_cred, write_frame,
+    container_id_for_session, find_qemu_guest_cid_in_proc, read_frame, spawn_command_with_cdp_pipe,
+    terminate_child_gracefully, validate_custom_ca_pem, verify_peer_cred, write_frame,
 };
 
 #[derive(Clone, Default)]
@@ -427,9 +427,9 @@ fn ctr_kata_runtime_builds_hardened_args_and_parses_containers() {
 
     // Writable tmpfs mounts required under `--read-only` rootfs, WITHOUT overlaying `/etc/ssl/certs`.
     for expected_mount in [
-        "type=tmpfs,dst=/etc/chromium/policies/managed,options=rw:nosuid:nodev:noexec:mode=0755",
-        "type=tmpfs,dst=/run/warpgate-rbi-guest,options=rw:nosuid:nodev:mode=0700",
-        "type=tmpfs,dst=/tmp,options=rw:nosuid:nodev:mode=1777:size=268435456",
+        "type=tmpfs,src=tmpfs,dst=/etc/chromium/policies/managed,options=rw:nosuid:nodev:noexec:mode=0755",
+        "type=tmpfs,src=tmpfs,dst=/run/warpgate-rbi-guest,options=rw:nosuid:nodev:mode=0700",
+        "type=tmpfs,src=tmpfs,dst=/tmp,options=rw:nosuid:nodev:mode=1777:size=268435456",
     ] {
         assert!(
             args.windows(2).any(|w| w == ["--mount", expected_mount]),
@@ -946,7 +946,14 @@ async fn guest_single_shot_handshake_writes_policy_and_ca_with_0755_0644_and_clo
     assert_eq!(policy_val["AllowFileSelectionDialogs"], false);
     assert_eq!(policy_val["PrintingEnabled"], true);
     assert_eq!(policy_val["DefaultClipboardSetting"], 2);
-    assert_eq!(policy_val["DeveloperToolsAvailability"], 2);
+    assert_eq!(policy_val["DeveloperToolsAvailability"], 1);
+    let url_blocklist = policy_val["URLBlocklist"]
+        .as_array()
+        .expect("URLBlocklist must be an array");
+    assert!(
+        url_blocklist.iter().any(|entry| entry == "devtools://*"),
+        "URLBlocklist must block devtools://*, got {url_blocklist:?}"
+    );
 
     // Without custom_ca_pem, CACertificates is omitted from policy.
     let mut cfg_no_ca = config.clone();
@@ -1417,7 +1424,15 @@ async fn resolve_vsock_uds_path_polls_for_delayed_kata_hvsock_and_falls_back_bou
         .await;
     let elapsed = start.elapsed();
 
-    assert!(matches!(resolved2, Err(BrokerError::Runtime(_))));
+    match &resolved2 {
+        Err(BrokerError::Runtime(msg)) => {
+            assert!(
+                msg.contains("kata.hvsock") && msg.contains("guest_cid"),
+                "timeout error should mention both kata.hvsock and guest_cid, got: {msg}"
+            );
+        }
+        other => panic!("expected BrokerError::Runtime, got {other:?}"),
+    }
     assert!(
         elapsed >= Duration::from_millis(45) && elapsed < Duration::from_secs(2),
         "expected bounded poll duration, got {elapsed:?}"
@@ -1469,5 +1484,163 @@ async fn chromium_seccomp_bpf_enforced_in_child_blocks_af_vsock() {
     assert!(
         status.success(),
         "expected seccomp-BPF child to block AF_VSOCK and io_uring_setup with EPERM while allowing AF_INET, got {status}"
+    );
+}
+
+#[test]
+fn find_qemu_guest_cid_validates_cgroup_uid_exe_and_rejects_reserved_cids() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+    let proc_root = tmp.path().join("proc");
+    fs::create_dir_all(&proc_root).unwrap();
+
+    let write_fake_proc = |pid: &str, exe_target: &str, uid: u32, args: &[&str]| {
+        let dir = proc_root.join(pid);
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        symlink(exe_target, dir.join("exe")).unwrap();
+        fs::write(
+            dir.join("status"),
+            format!("Name:\tqemu\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"),
+        )
+        .unwrap();
+        let mut cmdline = Vec::new();
+        for arg in args {
+            cmdline.extend_from_slice(arg.as_bytes());
+            cmdline.push(0);
+        }
+        fs::write(dir.join("cmdline"), cmdline).unwrap();
+    };
+
+    let target_id = "warpgate-rbi-11111111-2222-3333-4444-555555555555";
+    let target_name = format!("sandbox-{target_id}");
+
+    // 1. Rejects non-matching container ID, untrusted UID, and non-QEMU exe in fallback /proc scan.
+    write_fake_proc(
+        "101",
+        "/opt/kata/bin/qemu-system-x86_64",
+        0,
+        &[
+            "/opt/kata/bin/qemu-system-x86_64",
+            "-name",
+            "sandbox-warpgate-rbi-other",
+            "-device",
+            "vhost-vsock-pci,id=vsock-1,guest-cid=41",
+        ],
+    );
+    write_fake_proc(
+        "102",
+        "/opt/kata/bin/qemu-system-x86_64",
+        9999,
+        &[
+            "/opt/kata/bin/qemu-system-x86_64",
+            "-name",
+            &target_name,
+            "-device",
+            "vhost-vsock-pci,id=vsock-1,guest-cid=42",
+        ],
+    );
+    write_fake_proc(
+        "103",
+        "/usr/bin/python3",
+        0,
+        &[
+            "/usr/bin/python3",
+            "-name",
+            &target_name,
+            "-device",
+            "vhost-vsock-pci,id=vsock-1,guest-cid=43",
+        ],
+    );
+    assert_eq!(
+        find_qemu_guest_cid_in_proc(&proc_root, target_id, None, &[0, 1234]),
+        None,
+        "non-matching container, untrusted UID, and non-QEMU exe must all be rejected"
+    );
+
+    // 2. Rejects reserved AF_VSOCK CIDs (0, 1, 2, u32::MAX) even for trusted QEMU processes.
+    for reserved in [0u32, 1, 2, u32::MAX] {
+        let dev = format!("vhost-vsock-pci,id=vsock-1,guest-cid={reserved}");
+        write_fake_proc(
+            "104",
+            "/opt/kata/bin/qemu-system-x86_64",
+            0,
+            &[
+                "/opt/kata/bin/qemu-system-x86_64",
+                "-name",
+                &target_name,
+                "-device",
+                &dev,
+            ],
+        );
+        assert_eq!(
+            find_qemu_guest_cid_in_proc(&proc_root, target_id, None, &[0, 1234]),
+            None,
+            "reserved CID {reserved} must be rejected"
+        );
+    }
+
+    // 3. Accepts valid CID from a trusted QEMU process (UID 0 or broker UID 1234).
+    write_fake_proc(
+        "104",
+        "/opt/kata/bin/qemu-system-x86_64",
+        1234,
+        &[
+            "/opt/kata/bin/qemu-system-x86_64",
+            "-name",
+            &target_name,
+            "-device",
+            "vhost-vsock-pci,id=vsock-1,guest-cid=55,vhostfd=3",
+        ],
+    );
+    assert_eq!(
+        find_qemu_guest_cid_in_proc(&proc_root, target_id, None, &[0, 1234]),
+        Some(55)
+    );
+
+    // 4. Cgroup-restricted mode ignores PIDs outside cgroup.procs even if otherwise valid.
+    let cgroup_procs = tmp.path().join("cgroup.procs");
+    fs::write(&cgroup_procs, "200\n").unwrap();
+    assert_eq!(
+        find_qemu_guest_cid_in_proc(&proc_root, target_id, Some(&cgroup_procs), &[0, 1234]),
+        None,
+        "PID 104 is outside cgroup.procs and must not be returned"
+    );
+
+    // 5. Reserved CIDs are still rejected inside cgroup.procs.
+    write_fake_proc(
+        "200",
+        "/opt/kata/bin/qemu-system-x86_64",
+        0,
+        &[
+            "/opt/kata/bin/qemu-system-x86_64",
+            "-name",
+            &target_name,
+            "-device",
+            "vhost-vsock-pci,id=vsock-1,guest-cid=2",
+        ],
+    );
+    assert_eq!(
+        find_qemu_guest_cid_in_proc(&proc_root, target_id, Some(&cgroup_procs), &[0, 1234]),
+        None
+    );
+
+    // 6. Valid QEMU PID inside cgroup.procs resolves its guest_cid.
+    write_fake_proc(
+        "200",
+        "/opt/kata/bin/qemu-system-x86_64",
+        0,
+        &[
+            "/opt/kata/bin/qemu-system-x86_64",
+            "-name",
+            &format!("{target_name},debug-threads=on"),
+            "-device",
+            "vhost-vsock-pci,id=vsock-1,guest-cid=77",
+        ],
+    );
+    assert_eq!(
+        find_qemu_guest_cid_in_proc(&proc_root, target_id, Some(&cgroup_procs), &[0, 1234]),
+        Some(77)
     );
 }

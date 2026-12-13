@@ -64,6 +64,9 @@ pub struct RuntimeTaskInfo {
     pub session_id: Uuid,
     pub container_id: String,
     pub vsock_uds_path: PathBuf,
+    /// Guest AF_VSOCK CID when Kata `runtime-rs` + QEMU uses kernel `vhost-vsock` instead of
+    /// `kata.hvsock` hybrid-vsock UDS.
+    pub guest_cid: Option<u32>,
 }
 
 /// Abstraction over the containerd / Kata sandbox runtime.
@@ -176,12 +179,14 @@ impl CtrKataRuntime {
             "--cpu-period".to_owned(),
             limits.cpu_period_us.to_string(),
             "--mount".to_owned(),
-            "type=tmpfs,dst=/etc/chromium/policies/managed,options=rw:nosuid:nodev:noexec:mode=0755"
+            "type=tmpfs,src=tmpfs,dst=/etc/chromium/policies/managed,options=rw:nosuid:nodev:noexec:mode=0755"
                 .to_owned(),
             "--mount".to_owned(),
-            "type=tmpfs,dst=/run/warpgate-rbi-guest,options=rw:nosuid:nodev:mode=0700".to_owned(),
+            "type=tmpfs,src=tmpfs,dst=/run/warpgate-rbi-guest,options=rw:nosuid:nodev:mode=0700"
+                .to_owned(),
             "--mount".to_owned(),
-            "type=tmpfs,dst=/tmp,options=rw:nosuid:nodev:mode=1777:size=268435456".to_owned(),
+            "type=tmpfs,src=tmpfs,dst=/tmp,options=rw:nosuid:nodev:mode=1777:size=268435456"
+                .to_owned(),
             "--label".to_owned(),
             format!("warpgate.rbi.session_id={}", spec.session_id),
             "--label".to_owned(),
@@ -230,7 +235,24 @@ impl CtrKataRuntime {
         max_attempts: usize,
         poll_interval: Duration,
     ) -> Result<PathBuf, BrokerError> {
+        let (path, _) = self
+            .resolve_vsock_endpoint_in_root(kata_vm_root, spec, max_attempts, poll_interval)
+            .await?;
+        Ok(path)
+    }
+
+    /// Resolves either a Kata hybrid-vsock `kata.hvsock` UDS path (`guest_cid = None`) or a
+    /// Kata `runtime-rs` kernel `vhost-vsock` QEMU `guest_cid` (`guest_cid = Some(cid)`).
+    pub async fn resolve_vsock_endpoint_in_root(
+        &self,
+        kata_vm_root: &Path,
+        spec: &RuntimeSpawnSpec,
+        max_attempts: usize,
+        poll_interval: Duration,
+    ) -> Result<(PathBuf, Option<u32>), BrokerError> {
         let kata_sock = kata_vm_root.join(&spec.container_id).join("kata.hvsock");
+        let allow_proc_cid = kata_vm_root == Path::new(KATA_VM_RUN_ROOT);
+        let cgroup_procs_path = cgroup_procs_path_for_spec(&spec.cgroup_path);
         for attempt in 0..=max_attempts {
             if kata_sock.exists() {
                 if let Some(parent) = spec.vsock_uds_path.parent()
@@ -240,17 +262,32 @@ impl CtrKataRuntime {
                 }
                 let _ = std::fs::remove_file(&spec.vsock_uds_path);
                 if std::os::unix::fs::symlink(&kata_sock, &spec.vsock_uds_path).is_ok() {
-                    return Ok(spec.vsock_uds_path.clone());
+                    return Ok((spec.vsock_uds_path.clone(), None));
                 }
-                return Ok(kata_sock);
+                return Ok((kata_sock, None));
+            }
+            if allow_proc_cid {
+                let container_id = spec.container_id.clone();
+                let procs_path = cgroup_procs_path.clone();
+                let cid_opt = tokio::task::spawn_blocking(move || {
+                    find_qemu_guest_cid(&container_id, Some(&procs_path))
+                })
+                .await
+                .map_err(|err| {
+                    BrokerError::Runtime(format!("failed to join QEMU guest_cid scan task: {err}"))
+                })?;
+                if let Some(cid) = cid_opt {
+                    return Ok((spec.vsock_uds_path.clone(), Some(cid)));
+                }
             }
             if attempt < max_attempts {
                 tokio::time::sleep(poll_interval).await;
             }
         }
         Err(BrokerError::Runtime(format!(
-            "Kata hvsock socket {} did not materialize after {} attempts",
+            "neither Kata hvsock socket {} nor kernel vhost-vsock guest_cid for {} materialized after {} attempts",
             kata_sock.display(),
+            spec.container_id,
             max_attempts.saturating_add(1)
         )))
     }
@@ -344,8 +381,16 @@ impl ContainerRuntime for CtrKataRuntime {
     async fn spawn(&self, spec: &RuntimeSpawnSpec) -> Result<RuntimeTaskInfo, BrokerError> {
         let args = self.build_run_args(spec);
         let _ = self.run_ctr(&args).await?;
-        let vsock_uds_path = match self.resolve_vsock_uds_path(spec).await {
-            Ok(path) => path,
+        let (vsock_uds_path, guest_cid) = match self
+            .resolve_vsock_endpoint_in_root(
+                Path::new(KATA_VM_RUN_ROOT),
+                spec,
+                VSOCK_POLL_MAX_ATTEMPTS,
+                VSOCK_POLL_INTERVAL,
+            )
+            .await
+        {
+            Ok(endpoint) => endpoint,
             Err(err) => {
                 let _ = self.destroy(spec.session_id).await;
                 return Err(err);
@@ -355,6 +400,7 @@ impl ContainerRuntime for CtrKataRuntime {
             session_id: spec.session_id,
             container_id: spec.container_id.clone(),
             vsock_uds_path,
+            guest_cid,
         })
     }
 
@@ -483,6 +529,7 @@ impl ContainerRuntime for MockContainerRuntime {
             session_id: spec.session_id,
             container_id: spec.container_id.clone(),
             vsock_uds_path: spec.vsock_uds_path.clone(),
+            guest_cid: None,
         })
     }
 
@@ -508,4 +555,153 @@ impl ContainerRuntime for MockContainerRuntime {
             .map_err(|_| BrokerError::Runtime("mock runtime mutex poisoned".to_owned()))?;
         Ok(guard.active.keys().copied().collect())
     }
+}
+
+fn cgroup_procs_path_for_spec(cgroup_path: &str) -> PathBuf {
+    let direct = Path::new(cgroup_path).join("cgroup.procs");
+    if direct.exists() {
+        return direct;
+    }
+    Path::new("/sys/fs/cgroup")
+        .join(cgroup_path.trim_start_matches('/'))
+        .join("cgroup.procs")
+}
+
+/// Returns `true` if `cid` is a valid non-reserved guest `AF_VSOCK` CID.
+///
+/// Rejects reserved CIDs: `0` (hypervisor), `1` (local), `2` (host), and `u32::MAX` (`VMADDR_CID_ANY`).
+const fn is_valid_guest_cid(cid: u32) -> bool {
+    cid > 2 && cid != u32::MAX
+}
+
+fn parse_proc_status_uids(status: &str) -> Option<(u32, u32)> {
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Uid:") {
+            let mut parts = rest.split_whitespace();
+            let real_uid = parts.next()?.parse::<u32>().ok()?;
+            let eff_uid = parts.next()?.parse::<u32>().ok()?;
+            return Some((real_uid, eff_uid));
+        }
+    }
+    None
+}
+
+fn proc_exe_is_qemu(pid_dir: &Path) -> bool {
+    let Ok(target) = std::fs::read_link(pid_dir.join("exe")) else {
+        return false;
+    };
+    target
+        .file_name()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase().contains("qemu"))
+        .unwrap_or(false)
+}
+
+fn extract_qemu_guest_cid_from_cmdline(cmdline: &[u8], target_name: &str) -> Option<u32> {
+    let args: Vec<&str> = cmdline
+        .split(|&b| b == 0)
+        .filter_map(|s| std::str::from_utf8(s).ok())
+        .collect();
+    let matches_name = args.windows(2).any(|w| {
+        w[0] == "-name"
+            && (w[1] == target_name
+                || w[1]
+                    .strip_prefix(target_name)
+                    .is_some_and(|rest| rest.starts_with(',')))
+    });
+    if !matches_name {
+        return None;
+    }
+    for arg in args {
+        if arg.contains("vhost-vsock-pci")
+            && let Some(rest) = arg.split("guest-cid=").nth(1)
+        {
+            let cid_str = rest.split(',').next().unwrap_or(rest);
+            if let Ok(cid) = cid_str.parse::<u32>()
+                && is_valid_guest_cid(cid)
+            {
+                return Some(cid);
+            }
+        }
+    }
+    None
+}
+
+/// Scans `/proc/<pid>/cmdline` for a Kata QEMU process named `sandbox-<container_id>` using
+/// kernel `vhost-vsock-pci,...,guest-cid=<N>` and returns its validated non-reserved `guest-cid`.
+///
+/// When `cgroup_procs_path` exists and is readable, restricts scanning exclusively to PIDs listed
+/// in that session cgroup. Otherwise falls back to scanning `/proc` while requiring both a trusted
+/// UID (`0` or current broker UID) in `/proc/<pid>/status` and a `qemu` executable in
+/// `/proc/<pid>/exe`.
+pub fn find_qemu_guest_cid(container_id: &str, cgroup_procs_path: Option<&Path>) -> Option<u32> {
+    let allowed_uids = [
+        0,
+        nix::unistd::Uid::effective().as_raw(),
+        nix::unistd::Uid::current().as_raw(),
+    ];
+    find_qemu_guest_cid_in_proc(
+        Path::new("/proc"),
+        container_id,
+        cgroup_procs_path,
+        &allowed_uids,
+    )
+}
+
+/// Testable core of [`find_qemu_guest_cid`] parameterized over `proc_root` and `allowed_uids`.
+pub fn find_qemu_guest_cid_in_proc(
+    proc_root: &Path,
+    container_id: &str,
+    cgroup_procs_path: Option<&Path>,
+    allowed_uids: &[u32],
+) -> Option<u32> {
+    let target_name = format!("sandbox-{container_id}");
+
+    if let Some(procs_path) = cgroup_procs_path
+        && let Ok(contents) = std::fs::read_to_string(procs_path)
+    {
+        for line in contents.lines() {
+            let pid_str = line.trim();
+            if pid_str.is_empty() || !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(cmdline) = std::fs::read(proc_root.join(pid_str).join("cmdline")) else {
+                continue;
+            };
+            if let Some(cid) = extract_qemu_guest_cid_from_cmdline(&cmdline, &target_name) {
+                return Some(cid);
+            }
+        }
+        return None;
+    }
+
+    let entries = std::fs::read_dir(proc_root).ok()?;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let Some(pid_str) = file_name.to_str() else {
+            continue;
+        };
+        if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let pid_dir = entry.path();
+        if !proc_exe_is_qemu(&pid_dir) {
+            continue;
+        }
+        let Ok(status) = std::fs::read_to_string(pid_dir.join("status")) else {
+            continue;
+        };
+        let Some((real_uid, eff_uid)) = parse_proc_status_uids(&status) else {
+            continue;
+        };
+        if !allowed_uids.contains(&real_uid) || !allowed_uids.contains(&eff_uid) {
+            continue;
+        }
+        let Ok(cmdline) = std::fs::read(pid_dir.join("cmdline")) else {
+            continue;
+        };
+        if let Some(cid) = extract_qemu_guest_cid_from_cmdline(&cmdline, &target_name) {
+            return Some(cid);
+        }
+    }
+    None
 }

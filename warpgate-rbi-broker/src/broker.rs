@@ -22,7 +22,7 @@ use crate::protocol::{
     read_frame, write_frame,
 };
 use crate::runtime::{ContainerRuntime, RuntimeSpawnSpec, container_id_for_session};
-use crate::vsock::DEFAULT_EGRESS_VSOCK_PORT;
+use crate::vsock::{DEFAULT_CONTROL_VSOCK_PORT, DEFAULT_EGRESS_VSOCK_PORT};
 
 /// Default maximum lease TTL for an RBI sandbox session (4 hours).
 pub const DEFAULT_MAX_LEASE_TTL: Duration = Duration::from_secs(4 * 60 * 60);
@@ -84,6 +84,9 @@ pub struct BrokerService {
     leases: Mutex<HashMap<Uuid, SessionLease>>,
     egress_socket_dir: PathBuf,
     egress_bridges: Mutex<HashMap<Uuid, (PathBuf, JoinHandle<()>)>>,
+    session_cids: Mutex<HashMap<Uuid, u32>>,
+    kernel_egress_routes: Arc<std::sync::Mutex<HashMap<u32, PathBuf>>>,
+    kernel_egress_listener: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
 impl BrokerService {
@@ -105,6 +108,9 @@ impl BrokerService {
             leases: Mutex::new(HashMap::new()),
             egress_socket_dir,
             egress_bridges: Mutex::new(HashMap::new()),
+            session_cids: Mutex::new(HashMap::new()),
+            kernel_egress_routes: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            kernel_egress_listener: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -198,7 +204,32 @@ impl BrokerService {
             let info = lease.to_info();
             drop(leases);
 
-            if let Some(kata_hvsock) = resolve_kata_hvsock_target(&task_info.vsock_uds_path) {
+            if let Some(cid) = task_info.guest_cid {
+                let target_egress = self
+                    .egress_socket_dir
+                    .join(format!("rbi-egress-{session_id}.sock"));
+                if let Err(err) = self
+                    .register_kernel_vsock_session(
+                        session_id,
+                        cid,
+                        &task_info.vsock_uds_path,
+                        &target_egress,
+                    )
+                    .await
+                {
+                    tracing::error!(
+                        session_id = %session_id,
+                        guest_cid = cid,
+                        error = %err,
+                        "Failed to set up kernel vhost-vsock bridges; rolling back session"
+                    );
+                    let _ = self.runtime.destroy(session_id).await;
+                    let _ = self.cgroup.destroy_session_cgroup(session_id);
+                    Self::remove_stale_file(&task_info.vsock_uds_path);
+                    self.leases.lock().await.remove(&session_id);
+                    return Err(err);
+                }
+            } else if let Some(kata_hvsock) = resolve_kata_hvsock_target(&task_info.vsock_uds_path) {
                 let bridge_path = PathBuf::from(format!(
                     "{}_{}",
                     kata_hvsock.display(),
@@ -249,10 +280,7 @@ impl BrokerService {
             lease.vsock_uds_path.clone()
         };
 
-        if let Some((bridge_path, handle)) = self.egress_bridges.lock().await.remove(&session_id) {
-            handle.abort();
-            Self::remove_stale_file(&bridge_path);
-        }
+        self.cleanup_session_bridges(session_id).await;
 
         let runtime_res = self.runtime.destroy(session_id).await;
         let cgroup_res = self.cgroup.destroy_session_cgroup(session_id);
@@ -358,12 +386,7 @@ impl BrokerService {
 
         let mut reaped = Vec::with_capacity(to_reap.len());
         for (session_id, (reason, source)) in to_reap {
-            if let Some((bridge_path, handle)) =
-                self.egress_bridges.lock().await.remove(&session_id)
-            {
-                handle.abort();
-                Self::remove_stale_file(&bridge_path);
-            }
+            self.cleanup_session_bridges(session_id).await;
             let runtime_res = self.runtime.destroy(session_id).await;
             if let Err(ref err) = runtime_res {
                 tracing::warn!(
@@ -495,6 +518,7 @@ impl BrokerService {
             shutdown_tx,
             accept_task,
             reconcile_task,
+            kernel_egress_listener: Arc::clone(&self.kernel_egress_listener),
         })
     }
 
@@ -619,7 +643,7 @@ fn spawn_hvsock_egress_bridge(
     let _ = fs::set_permissions(bridge_path, fs::Permissions::from_mode(0o660));
     let target = target_egress.to_path_buf();
     let sem = Arc::new(tokio::sync::Semaphore::new(256));
-    Ok(tokio::spawn(async move {
+        Ok(tokio::spawn(async move {
         while let Ok((mut hvsock_stream, _)) = listener.accept().await {
             let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
                 tracing::warn!("Kata hybrid-vsock egress bridge concurrency limit reached; dropping stream");
@@ -638,12 +662,186 @@ fn spawn_hvsock_egress_bridge(
     }))
 }
 
+impl BrokerService {
+    async fn cleanup_session_bridges(&self, session_id: Uuid) {
+        if let Some((bridge_path, handle)) = self.egress_bridges.lock().await.remove(&session_id) {
+            handle.abort();
+            Self::remove_stale_file(&bridge_path);
+        }
+        if let Some(cid) = self.session_cids.lock().await.remove(&session_id)
+            && let Ok(mut routes) = self.kernel_egress_routes.lock()
+        {
+            routes.remove(&cid);
+        }
+    }
+
+    async fn register_kernel_vsock_session(
+        &self,
+        session_id: Uuid,
+        guest_cid: u32,
+        control_uds_path: &Path,
+        target_egress: &Path,
+    ) -> Result<(), BrokerError> {
+        // Ensure the vsock directory exists with restricted permissions (0o750) and bind + chmod
+        // the per-session control UDS FIRST so any failure leaves zero routes/CIDs registered.
+        if let Some(parent) = control_uds_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o750))?;
+        }
+        Self::remove_stale_socket_only(control_uds_path)?;
+        let control_listener = UnixListener::bind(control_uds_path).map_err(|err| {
+            BrokerError::Runtime(format!(
+                "failed to bind kernel vsock control UDS {}: {err}",
+                control_uds_path.display()
+            ))
+        })?;
+        if let Err(err) = fs::set_permissions(
+            control_uds_path,
+            fs::Permissions::from_mode(self.config.socket_mode),
+        ) {
+            drop(control_listener);
+            Self::remove_stale_file(control_uds_path);
+            return Err(BrokerError::Io(err));
+        }
+
+        {
+            let mut guard = self.kernel_egress_listener.lock().await;
+            if guard.is_none() {
+                let listener = match crate::vsock::VsockListener::bind(
+                    crate::vsock::VMADDR_CID_ANY,
+                    DEFAULT_EGRESS_VSOCK_PORT,
+                ) {
+                    Ok(listener) => listener,
+                    Err(err) => {
+                        drop(control_listener);
+                        Self::remove_stale_file(control_uds_path);
+                        return Err(BrokerError::Runtime(format!(
+                            "failed to bind kernel AF_VSOCK egress listener on port {DEFAULT_EGRESS_VSOCK_PORT}: {err}"
+                        )));
+                    }
+                };
+                let routes = Arc::clone(&self.kernel_egress_routes);
+                let sem = Arc::new(tokio::sync::Semaphore::new(256));
+                let handle = tokio::spawn(async move {
+                    loop {
+                        let Ok((mut vsock_stream, peer_cid)) = listener.accept().await else {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            continue;
+                        };
+                        let target = routes
+                            .lock()
+                            .ok()
+                            .and_then(|map| map.get(&peer_cid).cloned());
+                        let Some(target_path) = target else {
+                            tracing::warn!(peer_cid, "Rejecting AF_VSOCK egress connection from unknown guest CID");
+                            drop(vsock_stream);
+                            continue;
+                        };
+                        let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                            drop(vsock_stream);
+                            continue;
+                        };
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            if let Ok(mut egress_stream) = UnixStream::connect(&target_path).await {
+                                let _ = tokio::io::copy_bidirectional(
+                                    &mut vsock_stream,
+                                    &mut egress_stream,
+                                )
+                                .await;
+                            }
+                        });
+                    }
+                });
+                *guard = Some(handle);
+            }
+        }
+
+        if let Ok(mut routes) = self.kernel_egress_routes.lock() {
+            routes.insert(guest_cid, target_egress.to_path_buf());
+        }
+        self.session_cids.lock().await.insert(session_id, guest_cid);
+
+        let peer_auth = self.config.peer_auth.clone();
+        let control_path_owned = control_uds_path.to_path_buf();
+        let control_handle = tokio::spawn(async move {
+            // Single-shot: accept until one SO_PEERCRED-authorized peer connects, then drop the
+            // listener and unlink the socket path so no second control connection can ever occur.
+            let mut uds_stream = loop {
+                match control_listener.accept().await {
+                    Ok((stream, _)) => match verify_peer_cred(&stream, &peer_auth) {
+                        Ok(_peer) => break stream,
+                        Err(BrokerError::UnauthorizedPeer { uid, gid }) => {
+                            let pid = stream.peer_cred().ok().and_then(|c| c.pid());
+                            emit_peer_denied(uid, gid, pid);
+                            drop(stream);
+                        }
+                        Err(err) => {
+                            tracing::warn!(
+                                session_id = %session_id,
+                                error = %err,
+                                "Failed to verify kernel vsock control UDS peer credentials; closing"
+                            );
+                            drop(stream);
+                        }
+                    },
+                    Err(err) => {
+                        tracing::warn!(
+                            session_id = %session_id,
+                            error = %err,
+                            "Kernel vsock control UDS accept error"
+                        );
+                        return;
+                    }
+                }
+            };
+            drop(control_listener);
+            Self::remove_stale_file(&control_path_owned);
+
+            // Retry brief guest boot window while warpgate-rbi-guest starts listening.
+            // Running inline inside `control_handle` ensures aborting the handle in
+            // `destroy_session` or `reap_orphans` cancels any in-flight retry loop immediately.
+            let mut vsock_stream = None;
+            for _ in 0..200 {
+                match crate::vsock::VsockStream::connect(guest_cid, DEFAULT_CONTROL_VSOCK_PORT)
+                    .await
+                {
+                    Ok(s) => {
+                        vsock_stream = Some(s);
+                        break;
+                    }
+                    Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+                }
+            }
+            let Some(mut vsock_stream) = vsock_stream else {
+                tracing::warn!(
+                    session_id = %session_id,
+                    guest_cid,
+                    port = DEFAULT_CONTROL_VSOCK_PORT,
+                    "Timed out connecting to guest AF_VSOCK control listener"
+                );
+                return;
+            };
+            let _ = tokio::io::copy_bidirectional(&mut uds_stream, &mut vsock_stream).await;
+        });
+        self.egress_bridges
+            .lock()
+            .await
+            .insert(session_id, (control_uds_path.to_path_buf(), control_handle));
+        Ok(())
+    }
+}
+
 /// Handle to a running background `BrokerService` UDS server.
 pub struct BrokerServerHandle {
     socket_path: PathBuf,
     shutdown_tx: watch::Sender<bool>,
     accept_task: JoinHandle<()>,
     reconcile_task: JoinHandle<()>,
+    kernel_egress_listener: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
 impl BrokerServerHandle {
@@ -652,11 +850,16 @@ impl BrokerServerHandle {
         &self.socket_path
     }
 
-    /// Gracefully stops the UDS accept loop and periodic orphan reconciler, removing the socket.
+    /// Gracefully stops the UDS accept loop, periodic orphan reconciler, and any kernel
+    /// `AF_VSOCK` egress listener, removing the socket.
     pub async fn shutdown(self) {
         let _ = self.shutdown_tx.send(true);
         let _ = self.accept_task.await;
         let _ = self.reconcile_task.await;
+        if let Some(handle) = self.kernel_egress_listener.lock().await.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
         BrokerService::remove_stale_file(&self.socket_path);
     }
 }

@@ -24,6 +24,7 @@ pub const MAX_CDP_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PENDING_CDP_COMMANDS: usize = 256;
 
 /// CDP modifier bitmask: Alt = 1, Ctrl = 2, Meta/Command = 4, Shift = 8.
+const MODIFIER_ALT: u8 = 1;
 const MODIFIER_CTRL: u8 = 2;
 const MODIFIER_META: u8 = 4;
 const MODIFIER_SHIFT: u8 = 8;
@@ -355,6 +356,14 @@ impl CdpDriver {
         Ok(())
     }
 
+    /// Requests the current target list (`Target.getTargets`) so any pre-existing unattached
+    /// `page` target can be explicitly attached via `Target.attachToTarget`.
+    pub async fn request_targets(&self) -> Result<(), RbiError> {
+        self.send_command("Target.getTargets", json!({}), None)
+            .await?;
+        Ok(())
+    }
+
     /// Applies page-scoped transfer hooks on an attached target (`Target.attachedToTarget`).
     pub async fn apply_child_target_policies(
         &self,
@@ -609,11 +618,22 @@ impl CdpDriver {
                 windows_virtual_key_code,
                 modifiers,
             } => {
-                if let Some((channel, reason)) =
-                    blocked_key_shortcut(*event_type, key, *modifiers, policy)
-                {
-                    emit_transfer_blocked(session_meta, channel, reason);
-                    return Ok(InputDispatchOutcome::TransferBlocked(channel));
+                match blocked_key_shortcut(*event_type, key, *modifiers, policy) {
+                    Some(BlockedKeyShortcut::Transfer(channel, reason)) => {
+                        emit_transfer_blocked(session_meta, channel, reason);
+                        return Ok(InputDispatchOutcome::TransferBlocked(channel));
+                    }
+                    Some(BlockedKeyShortcut::DevTools(reason)) => {
+                        debug!(
+                            session_id = %session_meta.session_id,
+                            key = %key,
+                            modifiers = *modifiers,
+                            reason = reason,
+                            "Blocked DevTools keyboard shortcut"
+                        );
+                        return Ok(InputDispatchOutcome::Ignored);
+                    }
+                    None => {}
                 }
 
                 let Some(page_sid) = self.primary_page_session_id().await else {
@@ -733,11 +753,47 @@ impl CdpDriver {
                         "CDP command returned error response"
                     );
                 }
+                if cmd_method.as_deref() == Some("Target.getTargets")
+                    && let Some(infos) = parsed
+                        .get("result")
+                        .and_then(|r| r.get("targetInfos"))
+                        .and_then(Value::as_array)
+                {
+                    for info in infos {
+                        let is_page = info.get("type").and_then(Value::as_str) == Some("page");
+                        let attached = info
+                            .get("attached")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if is_page
+                            && !attached
+                            && let Some(target_id) = info.get("targetId").and_then(Value::as_str)
+                            && let Err(err) = self
+                                .send_command(
+                                    "Target.attachToTarget",
+                                    json!({
+                                        "targetId": target_id,
+                                        "flatten": true,
+                                    }),
+                                    None,
+                                )
+                                .await
+                        {
+                            warn!(
+                                session_id = %session_meta.session_id,
+                                target_id = %target_id,
+                                error = %err,
+                                "Failed to send CDP Target.attachToTarget"
+                            );
+                        }
+                    }
+                }
                 continue;
             };
 
             let cdp_session_id = parsed.get("sessionId").and_then(Value::as_str);
             let params = parsed.get("params");
+            tracing::debug!(method = %method, cdp_session_id = ?cdp_session_id, "CDP inbound event");
 
             match method {
                 "Page.screencastFrame" => {
@@ -866,21 +922,42 @@ impl CdpDriver {
     }
 }
 
-/// Checks whether a keyboard event invokes a blocked transfer shortcut (print / clipboard).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockedKeyShortcut {
+    Transfer(TransferChannel, &'static str),
+    DevTools(&'static str),
+}
+
+/// Checks whether a keyboard event invokes a blocked DevTools or transfer shortcut
+/// (DevTools / print / clipboard).
 fn blocked_key_shortcut(
     event_type: KeyEventType,
     key: &str,
     modifiers: u8,
     policy: &RemoteBrowserTransferPolicy,
-) -> Option<(TransferChannel, &'static str)> {
+) -> Option<BlockedKeyShortcut> {
     if !matches!(event_type, KeyEventType::KeyDown | KeyEventType::RawKeyDown) {
         return None;
     }
 
+    let has_alt = (modifiers & MODIFIER_ALT) != 0;
     let has_ctrl = (modifiers & MODIFIER_CTRL) != 0;
     let has_meta = (modifiers & MODIFIER_META) != 0;
     let has_shift = (modifiers & MODIFIER_SHIFT) != 0;
     let has_primary_modifier = has_ctrl || has_meta;
+
+    // Unconditionally block DevTools shortcuts (F12, Ctrl/Meta+Shift+I/J/C, Meta+Alt+I/J/C).
+    // Checked before clipboard shortcuts so Ctrl/Meta+Shift+C (Inspect Element) is blocked
+    // even when clipboard copy is allowed.
+    let is_devtools_letter = key.eq_ignore_ascii_case("i")
+        || key.eq_ignore_ascii_case("j")
+        || key.eq_ignore_ascii_case("c");
+    if key.eq_ignore_ascii_case("f12")
+        || (has_primary_modifier && has_shift && is_devtools_letter)
+        || (has_meta && has_alt && is_devtools_letter)
+    {
+        return Some(BlockedKeyShortcut::DevTools("devtools_shortcut_blocked"));
+    }
 
     // Legacy X11 / Windows clipboard shortcuts: Ctrl+Insert (copy), Shift+Insert (paste).
     if key.eq_ignore_ascii_case("insert") {
@@ -890,7 +967,10 @@ fn blocked_key_shortcut(
                 RemoteBrowserClipboardMode::Disabled | RemoteBrowserClipboardMode::PasteOnly
             )
         {
-            return Some((TransferChannel::Clipboard, "clipboard_copy_blocked"));
+            return Some(BlockedKeyShortcut::Transfer(
+                TransferChannel::Clipboard,
+                "clipboard_copy_blocked",
+            ));
         }
         if has_shift
             && matches!(
@@ -898,7 +978,10 @@ fn blocked_key_shortcut(
                 RemoteBrowserClipboardMode::Disabled | RemoteBrowserClipboardMode::CopyOnly
             )
         {
-            return Some((TransferChannel::Clipboard, "clipboard_paste_blocked"));
+            return Some(BlockedKeyShortcut::Transfer(
+                TransferChannel::Clipboard,
+                "clipboard_paste_blocked",
+            ));
         }
     }
 
@@ -907,7 +990,10 @@ fn blocked_key_shortcut(
     }
 
     if key.eq_ignore_ascii_case("p") && !policy.print {
-        return Some((TransferChannel::Print, "print_shortcut_blocked"));
+        return Some(BlockedKeyShortcut::Transfer(
+            TransferChannel::Print,
+            "print_shortcut_blocked",
+        ));
     }
 
     if (key.eq_ignore_ascii_case("c") || key.eq_ignore_ascii_case("x"))
@@ -916,7 +1002,10 @@ fn blocked_key_shortcut(
             RemoteBrowserClipboardMode::Disabled | RemoteBrowserClipboardMode::PasteOnly
         )
     {
-        return Some((TransferChannel::Clipboard, "clipboard_copy_blocked"));
+        return Some(BlockedKeyShortcut::Transfer(
+            TransferChannel::Clipboard,
+            "clipboard_copy_blocked",
+        ));
     }
 
     if key.eq_ignore_ascii_case("v")
@@ -925,7 +1014,10 @@ fn blocked_key_shortcut(
             RemoteBrowserClipboardMode::Disabled | RemoteBrowserClipboardMode::CopyOnly
         )
     {
-        return Some((TransferChannel::Clipboard, "clipboard_paste_blocked"));
+        return Some(BlockedKeyShortcut::Transfer(
+            TransferChannel::Clipboard,
+            "clipboard_paste_blocked",
+        ));
     }
 
     None

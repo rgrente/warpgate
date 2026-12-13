@@ -62,6 +62,10 @@ pub const ENV_EGRESS_SOCKET_DIR: &str = "WARPGATE_RBI_EGRESS_DIR";
 pub const ENV_MANAGEMENT_IPS: &str = "WARPGATE_RBI_MANAGEMENT_IPS";
 /// Bounded timeout for sandbox spawn + single-shot guest handshake.
 pub const SANDBOX_LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Interval between fallback `Target.getTargets` polls while awaiting initial page attachment.
+pub const TARGET_POLL_INTERVAL: Duration = Duration::from_millis(500);
+/// Maximum number of fallback `Target.getTargets` poll attempts (40 x 500ms = 20s).
+pub const TARGET_POLL_MAX_ATTEMPTS: usize = 40;
 
 /// Configuration for [`RbiClientManager`].
 #[derive(Debug, Clone)]
@@ -786,11 +790,46 @@ async fn drive_admitted_session(
         session.set_phase(LiveSessionPhase::Connected).await;
 
         let cancel = session.cancellation();
+        let mut target_poll_interval = (!page_navigated).then(|| {
+            let mut interval = tokio::time::interval_at(
+                tokio::time::Instant::now() + TARGET_POLL_INTERVAL,
+                TARGET_POLL_INTERVAL,
+            );
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            interval
+        });
+        let mut target_poll_attempts: usize = 0;
         loop {
             tokio::select! {
                 biased;
 
                 () = cancel.cancelled() => break,
+
+                _ = async {
+                    if let Some(interval) = target_poll_interval.as_mut() {
+                        interval.tick().await;
+                    } else {
+                        std::future::pending::<tokio::time::Instant>().await;
+                    }
+                }, if !page_navigated && target_poll_interval.is_some() => {
+                    target_poll_attempts += 1;
+                    if let Err(err) = driver.request_targets().await {
+                        warn!(
+                            session_id = %target_session_id,
+                            attempt = target_poll_attempts,
+                            error = %err,
+                            "Failed to send CDP Target.getTargets poll"
+                        );
+                    }
+                    if target_poll_attempts >= TARGET_POLL_MAX_ATTEMPTS {
+                        warn!(
+                            session_id = %target_session_id,
+                            attempts = target_poll_attempts,
+                            "Exhausted CDP Target.getTargets poll budget without primary page attachment"
+                        );
+                        target_poll_interval = None;
+                    }
+                }
 
                 maybe_input = input_rx.recv() => {
                     let Some(input) = maybe_input else {
@@ -835,6 +874,7 @@ async fn drive_admitted_session(
                             if !page_navigated {
                                 driver.navigate(&options.url).await?;
                                 page_navigated = true;
+                                target_poll_interval = None;
                             }
                             driver.start_screencast(media.current_params()).await?;
                         }

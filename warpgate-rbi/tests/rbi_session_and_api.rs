@@ -1573,3 +1573,297 @@ async fn clipboard_paste_and_non_page_worker_target_and_fallback_page_session() 
     let _ = driver.next_event(&paste_only, &meta, &mut media).await.unwrap();
     assert_eq!(driver.primary_page_session_id().await.as_deref(), Some("page-2"));
 }
+
+#[tokio::test]
+async fn cdp_driver_request_targets_attaches_only_unattached_page_targets() {
+    let (transport, peer) = ChannelCdpTransport::pair(64);
+    let ChannelCdpPeer {
+        mut inbound_commands,
+        outbound_events,
+    } = peer;
+    let driver = CdpDriver::new(transport);
+    let meta = test_metadata();
+    let policy = RemoteBrowserTransferPolicy::default();
+    let mut media = AdaptiveMediaController::new(AdaptiveMediaConfig::default(), 1280, 720);
+
+    driver.request_targets().await.unwrap();
+    let raw_get_targets = tokio::time::timeout(Duration::from_secs(2), inbound_commands.recv())
+        .await
+        .expect("timed out waiting for Target.getTargets command")
+        .expect("CDP command channel closed unexpectedly");
+    let get_targets_cmd: Value =
+        serde_json::from_str(&raw_get_targets).expect("valid Target.getTargets JSON");
+    assert_eq!(get_targets_cmd["method"], "Target.getTargets");
+    assert!(get_targets_cmd.get("sessionId").is_none());
+
+    outbound_events
+        .send(
+            json!({
+                "id": get_targets_cmd["id"],
+                "result": {
+                    "targetInfos": [
+                        {
+                            "targetId": "browser-ui-1",
+                            "type": "browser_ui",
+                            "url": "chrome://browser",
+                            "attached": false
+                        },
+                        {
+                            "targetId": "page-unattached-1",
+                            "type": "page",
+                            "url": "about:blank",
+                            "attached": false
+                        },
+                        {
+                            "targetId": "page-attached-2",
+                            "type": "page",
+                            "url": "https://already-attached.example",
+                            "attached": true
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    // Close outbound_events so next_event finishes processing the response and exits with Ok(None).
+    drop(outbound_events);
+
+    assert_eq!(
+        driver.next_event(&policy, &meta, &mut media).await.unwrap(),
+        None
+    );
+
+    let raw_attach = tokio::time::timeout(Duration::from_secs(2), inbound_commands.recv())
+        .await
+        .expect("timed out waiting for Target.attachToTarget command")
+        .expect("CDP command channel closed unexpectedly");
+    let attach_cmd: Value =
+        serde_json::from_str(&raw_attach).expect("valid Target.attachToTarget JSON");
+    assert_eq!(attach_cmd["method"], "Target.attachToTarget");
+    assert_eq!(attach_cmd["params"]["targetId"], "page-unattached-1");
+    assert_eq!(attach_cmd["params"]["flatten"], true);
+    assert!(attach_cmd.get("sessionId").is_none());
+
+    // Neither the browser_ui target nor the already-attached page target should be attached.
+    assert!(
+        inbound_commands.try_recv().is_err(),
+        "expected Target.attachToTarget only for the unattached page target"
+    );
+}
+
+#[tokio::test]
+async fn cdp_driver_blocks_devtools_shortcuts_even_with_permissive_transfer_policy() {
+    let (transport, mut peer) = ChannelCdpTransport::pair(64);
+    let driver = CdpDriver::new(transport);
+    driver
+        .set_primary_page_session_id(Some("page-devtools-1".to_owned()))
+        .await;
+
+    let meta = test_metadata();
+    let limits = RemoteBrowserSessionLimits::default();
+    let permissive_policy = RemoteBrowserTransferPolicy {
+        clipboard: RemoteBrowserClipboardMode::Bidirectional,
+        upload: true,
+        download: true,
+        print: true,
+    };
+
+    // Alt = 1, Ctrl = 2, Meta = 4, Shift = 8
+    let blocked_shortcuts = [
+        ("F12", 0u8),       // F12
+        ("f12", 2u8),       // Ctrl+F12
+        ("I", 2 | 8),       // Ctrl+Shift+I
+        ("J", 2 | 8),       // Ctrl+Shift+J
+        ("C", 2 | 8),       // Ctrl+Shift+C (Inspect Element)
+        ("i", 4 | 8),       // Meta+Shift+I
+        ("j", 4 | 8),       // Meta+Shift+J
+        ("c", 4 | 8),       // Meta+Shift+C
+        ("i", 4 | 1),       // Meta+Alt+I (macOS DevTools)
+        ("j", 4 | 1),       // Meta+Alt+J
+        ("c", 4 | 1),       // Meta+Alt+C
+    ];
+
+    for (key, modifiers) in blocked_shortcuts {
+        let outcome = driver
+            .dispatch_input(
+                &RbiClientMessage::Key {
+                    event_type: KeyEventType::KeyDown,
+                    key: key.to_owned(),
+                    code: key.to_owned(),
+                    text: None,
+                    windows_virtual_key_code: None,
+                    modifiers,
+                },
+                &permissive_policy,
+                &limits,
+                &meta,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            InputDispatchOutcome::Ignored,
+            "DevTools shortcut ({key}, modifiers={modifiers}) must be blocked"
+        );
+        assert!(
+            peer.inbound_commands.try_recv().is_err(),
+            "blocked DevTools shortcut ({key}, modifiers={modifiers}) must not reach CDP"
+        );
+    }
+
+    // Non-DevTools keys (including Ctrl+C when clipboard is Bidirectional) remain allowed.
+    for (key, modifiers) in [("i", 0u8), ("i", 2u8), ("c", 2u8), ("F11", 0u8)] {
+        let outcome = driver
+            .dispatch_input(
+                &RbiClientMessage::Key {
+                    event_type: KeyEventType::KeyDown,
+                    key: key.to_owned(),
+                    code: key.to_owned(),
+                    text: None,
+                    windows_virtual_key_code: None,
+                    modifiers,
+                },
+                &permissive_policy,
+                &limits,
+                &meta,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            InputDispatchOutcome::Dispatched,
+            "normal key ({key}, modifiers={modifiers}) must be dispatched"
+        );
+        let cmd = recv_cdp_cmd(&mut peer).await;
+        assert_eq!(cmd["method"], "Input.dispatchKeyEvent");
+        assert_eq!(cmd["params"]["key"], key);
+    }
+}
+
+#[tokio::test]
+async fn manager_polls_target_get_targets_repeatedly_until_delayed_page_attaches_then_disarms() {
+    let (_dir, services) = make_test_services().await;
+    // No auto-attached page on startup: manager must poll Target.getTargets repeatedly.
+    let launcher = Arc::new(MockSandboxLauncher::new(None));
+    let manager = RbiClientManager::with_launcher(RbiManagerConfig::default(), launcher.clone());
+
+    let user_id = UserId(Uuid::new_v4());
+    let target = make_rbi_target("delayed-page-app", "https://delayed.internal/app");
+    let sid = manager
+        .create_session(
+            &services,
+            make_rbi_auth(user_id, "delayed-user", target),
+            None,
+            Some((1280, 720)),
+        )
+        .await
+        .unwrap();
+
+    let mut peer = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(p) = launcher.take_peer(sid.0).await {
+                return p;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("sandbox launcher should be invoked");
+
+    // Drain initial Browser-scoped commands until the first Target.getTargets poll (~500ms).
+    let first_poll = loop {
+        let cmd = recv_cdp_cmd(&mut peer).await;
+        if cmd["method"] == "Target.getTargets" {
+            break cmd;
+        }
+    };
+
+    // Respond with an empty target list so the manager must poll again on the next 500ms tick.
+    peer.outbound_events
+        .send(
+            json!({
+                "id": first_poll["id"],
+                "result": { "targetInfos": [] }
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+
+    let second_poll = recv_cdp_cmd(&mut peer).await;
+    assert_eq!(
+        second_poll["method"], "Target.getTargets",
+        "manager should keep polling Target.getTargets when first response had no page target"
+    );
+
+    // Respond to the second poll with an unattached page target.
+    peer.outbound_events
+        .send(
+            json!({
+                "id": second_poll["id"],
+                "result": {
+                    "targetInfos": [
+                        {
+                            "targetId": "delayed-page-1",
+                            "type": "page",
+                            "url": "about:blank",
+                            "attached": false
+                        }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+
+    let attach_cmd = recv_cdp_cmd(&mut peer).await;
+    assert_eq!(attach_cmd["method"], "Target.attachToTarget");
+    assert_eq!(attach_cmd["params"]["targetId"], "delayed-page-1");
+
+    // Simulate Chromium confirming attachment of the primary page target.
+    peer.outbound_events
+        .send(
+            json!({
+                "method": "Target.attachedToTarget",
+                "params": {
+                    "sessionId": "delayed-page-sid-1",
+                    "targetInfo": {
+                        "targetId": "delayed-page-1",
+                        "type": "page",
+                        "url": "about:blank"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+
+    let mut page_methods = Vec::new();
+    for _ in 0..5 {
+        let cmd = recv_cdp_cmd(&mut peer).await;
+        if cmd.get("sessionId").and_then(Value::as_str) == Some("delayed-page-sid-1") {
+            page_methods.push(cmd["method"].as_str().unwrap().to_owned());
+        }
+    }
+    assert!(page_methods.contains(&"Page.enable".to_owned()));
+    assert!(page_methods.contains(&"Emulation.setDeviceMetricsOverride".to_owned()));
+    assert!(page_methods.contains(&"Page.navigate".to_owned()));
+    assert!(page_methods.contains(&"Page.startScreencast".to_owned()));
+
+    // Once navigated, the poll interval must be disarmed (no further Target.getTargets after 700ms).
+    let unexpected = tokio::time::timeout(
+        Duration::from_millis(700),
+        peer.inbound_commands.recv(),
+    )
+    .await;
+    assert!(
+        unexpected.is_err(),
+        "expected Target.getTargets polling to disarm after page navigation, but got: {unexpected:?}"
+    );
+
+    manager.remove_session(sid).await;
+}

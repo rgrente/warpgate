@@ -7,8 +7,9 @@
 # - Runs the QEMU VMM process unprivileged inside a dedicated user/mount namespace rather
 #   than as host UID 0, significantly shrinking host kernel & daemon escape blast radius.
 # - Requires a host kernel >= 5.15 with unprivileged user namespaces enabled, delegated
-#   cgroup v2 subtree (`Delegate=yes` in the broker systemd unit), and `/dev/kvm` access
-#   granted strictly via ACL/group (`kvm`) to the rootless hypervisor UID.
+#   cgroup v2 subtree (`Delegate=yes` in the broker systemd unit), and `/dev/kvm` plus
+#   `/dev/vhost-vsock` (when `use_vsock = true`) access granted strictly via ACL/group
+#   (e.g. `kvm` / dedicated udev rule) to the rootless hypervisor UID.
 # - Because `internetworking_model = "none"` and `disable_vhost_net = true`, the hypervisor
 #   needs NO `CAP_NET_ADMIN`, NO TAP devices, and NO vhost-net fd, making rootless QEMU
 #   strictly cleaner and free of network-namespace privilege escalation paths.
@@ -31,7 +32,8 @@ disable_vhost_net = true
 default_vcpus = 2
 default_maxvcpus = 2
 default_memory = 1536
-memory_slots = 4
+default_maxmemory = 4096
+memory_slots = 10
 
 # Virtio entropy device — mandatory for guest CRNG and template re-seeding invariant.
 entropy_source = "/dev/urandom"
@@ -53,7 +55,10 @@ disable_nesting_checks = false
 enable_vhost_user_store = false
 file_mem_backend = ""
 
-# Use hybrid vsock (AF_VSOCK bridged to host Unix domain socket) as the sole host-guest channel.
+# Use kernel vhost-vsock (`/dev/vhost-vsock` / `vhost-vsock-pci`) for direct host-guest AF_VSOCK
+# transport as the sole host-guest channel (requires the `vhost_vsock` kernel module and
+# `/dev/vhost-vsock` access for the hypervisor UID in rootless mode; `use_vsock = false` selects
+# Kata hybrid vsock).
 use_vsock = true
 
 [agent.kata]
@@ -61,6 +66,10 @@ enable_debug = false
 debug_console_enabled = false
 
 [runtime]
+name = "virt_container"
+hypervisor_name = "qemu"
+agent_name = "kata"
+static_sandbox_resource_mgmt = true
 # Zero virtual NICs inside the guest microVM — all browser traffic must traverse
 # guest loopback 127.0.0.1:3128 -> vsock -> host warpgate-rbi egress proxy.
 internetworking_model = "none"
