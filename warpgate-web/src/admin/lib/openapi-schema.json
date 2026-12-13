@@ -8079,8 +8079,7 @@
           "MySql",
           "Postgres",
           "Kubernetes",
-          "Rdp",
-          "RemoteBrowser"
+          "Rdp"
         ]
       },
       "PostgresProtocolVersion": {

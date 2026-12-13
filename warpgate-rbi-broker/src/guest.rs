@@ -771,10 +771,11 @@ fn install_inherited_fd(src: RawFd, dst: RawFd) -> std::io::Result<()> {
     }
 }
 
-/// Builds a classic BPF filter (`Vec<libc::sock_filter>`) for Chromium's child process that
-/// denies `socket(AF_VSOCK, ...)`, `io_uring_setup`, `io_uring_enter`, `io_uring_register`,
-/// `ptrace`, `process_vm_readv`, and `process_vm_writev` with `SECCOMP_RET_ERRNO | EPERM`.
-pub fn build_chromium_seccomp_bpf() -> Vec<libc::sock_filter> {
+/// Builds a classic BPF filter (`[libc::sock_filter; 16]`, stack-allocated for async-signal-safe
+/// `pre_exec`) for Chromium's child process that denies `socket(AF_VSOCK, ...)`,
+/// `io_uring_setup`, `io_uring_enter`, `io_uring_register`, `ptrace`, `process_vm_readv`, and
+/// `process_vm_writev` with `SECCOMP_RET_ERRNO | EPERM`.
+pub fn build_chromium_seccomp_bpf() -> [libc::sock_filter; 16] {
     const BPF_LD: u16 = 0x00;
     const BPF_W: u16 = 0x00;
     const BPF_ABS: u16 = 0x20;
@@ -802,34 +803,34 @@ pub fn build_chromium_seccomp_bpf() -> Vec<libc::sock_filter> {
     let sys_io_uring_register = libc::SYS_io_uring_register as u32;
     let af_vsock = libc::AF_VSOCK as u32;
 
-    vec![
+    [
         // 0: load seccomp_data.arch (offset 4)
         insn(BPF_LD | BPF_W | BPF_ABS, 0, 0, 4),
-        // 1: verify expected arch; else jump to deny (offset 13 -> +11)
+        // 1: verify expected arch; if match -> 3 (+1), else -> 2 (+0)
         insn(BPF_JMP | BPF_JEQ | BPF_K, 1, 0, AUDIT_ARCH),
         // 2: deny mismatched arch
         insn(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO_EPERM),
         // 3: load seccomp_data.nr (offset 0)
         insn(BPF_LD | BPF_W | BPF_ABS, 0, 0, 0),
-        // 4: if nr == SYS_socket -> jump to 11 (+6)
-        insn(BPF_JMP | BPF_JEQ | BPF_K, 6, 0, sys_socket),
-        // 5: if nr == SYS_ptrace -> deny (13, +7)
-        insn(BPF_JMP | BPF_JEQ | BPF_K, 7, 0, sys_ptrace),
-        // 6: if nr == SYS_process_vm_readv -> deny (13, +6)
-        insn(BPF_JMP | BPF_JEQ | BPF_K, 6, 0, sys_process_vm_readv),
-        // 7: if nr == SYS_process_vm_writev -> deny (13, +5)
-        insn(BPF_JMP | BPF_JEQ | BPF_K, 5, 0, sys_process_vm_writev),
-        // 8: if nr == SYS_io_uring_setup -> deny (13, +4)
-        insn(BPF_JMP | BPF_JEQ | BPF_K, 4, 0, sys_io_uring_setup),
-        // 9: if nr == SYS_io_uring_enter -> deny (13, +3)
-        insn(BPF_JMP | BPF_JEQ | BPF_K, 3, 0, sys_io_uring_enter),
-        // 10: if nr == SYS_io_uring_register -> deny (13, +2)
-        insn(BPF_JMP | BPF_JEQ | BPF_K, 2, 0, sys_io_uring_register),
-        // 11: allow all other syscalls -> 14 (+2)
+        // 4: if nr == SYS_socket -> 12 (4 + 1 + 7 = 12)
+        insn(BPF_JMP | BPF_JEQ | BPF_K, 7, 0, sys_socket),
+        // 5: if nr == SYS_ptrace -> 14 (5 + 1 + 8 = 14)
+        insn(BPF_JMP | BPF_JEQ | BPF_K, 8, 0, sys_ptrace),
+        // 6: if nr == SYS_process_vm_readv -> 14 (6 + 1 + 7 = 14)
+        insn(BPF_JMP | BPF_JEQ | BPF_K, 7, 0, sys_process_vm_readv),
+        // 7: if nr == SYS_process_vm_writev -> 14 (7 + 1 + 6 = 14)
+        insn(BPF_JMP | BPF_JEQ | BPF_K, 6, 0, sys_process_vm_writev),
+        // 8: if nr == SYS_io_uring_setup -> 14 (8 + 1 + 5 = 14)
+        insn(BPF_JMP | BPF_JEQ | BPF_K, 5, 0, sys_io_uring_setup),
+        // 9: if nr == SYS_io_uring_enter -> 14 (9 + 1 + 4 = 14)
+        insn(BPF_JMP | BPF_JEQ | BPF_K, 4, 0, sys_io_uring_enter),
+        // 10: if nr == SYS_io_uring_register -> 14 (10 + 1 + 3 = 14)
+        insn(BPF_JMP | BPF_JEQ | BPF_K, 3, 0, sys_io_uring_register),
+        // 11: allow all other syscalls
         insn(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW),
         // 12: socket() check — load args[0] low 32 bits (offset 16 = domain)
         insn(BPF_LD | BPF_W | BPF_ABS, 0, 0, 16),
-        // 13: if domain == AF_VSOCK -> deny (14, +0), else allow (15, +1)
+        // 13: if domain == AF_VSOCK -> 14 (+0), else -> 15 (+1)
         insn(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, af_vsock),
         // 14: deny
         insn(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO_EPERM),
@@ -839,7 +840,7 @@ pub fn build_chromium_seccomp_bpf() -> Vec<libc::sock_filter> {
 }
 
 #[allow(unsafe_code)]
-fn install_chromium_seccomp_filter() -> std::io::Result<()> {
+pub fn install_chromium_seccomp_filter() -> std::io::Result<()> {
     let mut filter = build_chromium_seccomp_bpf();
     let prog = libc::sock_fprog {
         len: filter.len() as u16,

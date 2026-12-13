@@ -369,6 +369,10 @@
         if (!connected) {
             return
         }
+        // Let Ctrl+V / Cmd+V trigger the browser's native paste event so onPaste can send clipboard_paste.
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
+            return
+        }
         e.preventDefault()
         const text = down && e.key.length === 1 && !e.ctrlKey && !e.metaKey
             ? e.key

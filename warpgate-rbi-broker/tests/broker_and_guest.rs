@@ -1426,30 +1426,48 @@ async fn resolve_vsock_uds_path_polls_for_delayed_kata_hvsock_and_falls_back_bou
 
 #[tokio::test]
 async fn chromium_seccomp_bpf_enforced_in_child_blocks_af_vsock() {
-    let bpf = warpgate_rbi_broker::build_chromium_seccomp_bpf();
-    assert!(!bpf.is_empty());
+    use std::os::unix::process::CommandExt;
 
-    // Spawn a child via ChromiumLaunchSpec::spawn_with_cdp_pipe (using `sh -c`) and verify
-    // that inside the child, `socket(AF_VSOCK)` fails with EPERM while normal commands run.
-    let mut spec = warpgate_rbi_broker::build_chromium_launch_spec(
-        &warpgate_rbi_broker::ChromiumLaunchConfig::hardened("https://example.com"),
-    )
-    .unwrap();
-    spec.program = PathBuf::from("/usr/bin/python3");
-    spec.args = vec![
-        "-c".to_owned(),
-        "import socket, errno\ntry:\n s = socket.socket(40, socket.SOCK_STREAM)\n exit(2)\nexcept OSError as e:\n exit(0 if e.errno == errno.EPERM else 3)".to_owned(),
-    ];
-    spec.uid = unsafe { libc::getuid() };
-    spec.gid = unsafe { libc::getgid() };
-    // Avoid setuid/setgid failure when running unprivileged in tests by testing `build_chromium_seccomp_bpf`
-    // directly when non-root, and full child enforcement when root.
-    if spec.uid != 0 {
-        assert!(bpf.iter().any(|i| i.k == libc::AF_VSOCK as u32));
-        assert!(bpf.iter().any(|i| i.k == libc::SYS_ptrace as u32));
-        return;
+    let bpf = warpgate_rbi_broker::build_chromium_seccomp_bpf();
+    assert_eq!(bpf.len(), 16);
+
+    // Unprivileged processes can install PR_SET_NO_NEW_PRIVS + SECCOMP_MODE_FILTER in pre_exec.
+    let mut cmd = std::process::Command::new("/usr/bin/python3");
+    cmd.args([
+        "-c",
+        &concat!(
+            "import socket, errno, ctypes, sys\n",
+            "# 1. Normal AF_INET socket must succeed\n",
+            "s_inet = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n",
+            "s_inet.close()\n",
+            "# 2. AF_VSOCK (40) must fail with EPERM\n",
+            "try:\n",
+            "    socket.socket(40, socket.SOCK_STREAM)\n",
+            "    sys.exit(2)\n",
+            "except OSError as e:\n",
+            "    if e.errno != errno.EPERM:\n",
+            "        sys.exit(3)\n",
+            "# 3. io_uring_setup / ptrace must fail with EPERM\n",
+            "libc_cdll = ctypes.CDLL(None, use_errno=True)\n",
+            "rc = libc_cdll.syscall(",
+            // pass SYS_io_uring_setup from Rust
+            "{sys_io_uring_setup}, 0, 0)\n",
+            "if rc != -1 or ctypes.get_errno() != errno.EPERM:\n",
+            "    sys.exit(4)\n",
+            "sys.exit(0)\n",
+        )
+        .replace("{sys_io_uring_setup}", &libc::SYS_io_uring_setup.to_string()),
+    ]);
+    #[allow(unsafe_code)]
+    unsafe {
+        cmd.pre_exec(|| warpgate_rbi_broker::install_chromium_seccomp_filter());
     }
-    let mut spawned = spec.spawn_with_cdp_pipe().unwrap();
-    let status = spawned.child.wait().await.unwrap();
-    assert!(status.success(), "expected AF_VSOCK to fail with EPERM in seccomp child, got {status}");
+    let status = tokio::process::Command::from(cmd)
+        .status()
+        .await
+        .expect("python3 seccomp child should run");
+    assert!(
+        status.success(),
+        "expected seccomp-BPF child to block AF_VSOCK and io_uring_setup with EPERM while allowing AF_INET, got {status}"
+    );
 }

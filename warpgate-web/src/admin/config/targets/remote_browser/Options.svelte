@@ -2,7 +2,6 @@
     import { faPlus, faTrash } from '@fortawesome/free-solid-svg-icons'
     import { Button, FormGroup, Input } from '@sveltestrap/sveltestrap'
     import {
-        PostQuantumTargetProtocol,
         RemoteBrowserClipboardMode,
         type TargetOptionsTargetRemoteBrowserOptions,
         TlsMode,
@@ -116,7 +115,7 @@
     {#if options.tls}
         <TlsConfiguration
             bind:value={options.tls}
-            protocol={PostQuantumTargetProtocol.RemoteBrowser}
+            allowCustomCa={true}
         />
     {/if}
 </Section>

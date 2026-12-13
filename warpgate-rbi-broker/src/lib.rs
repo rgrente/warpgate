@@ -41,7 +41,8 @@ pub use guest::{
     accept_single_shot_handshake_vsock_with_stream, apply_guest_session_files,
     bridge_stream_to_cdp_pipe, bridge_stream_to_cdp_pipe_with_drain_timeout,
     build_chromium_launch_spec, build_chromium_managed_policy, build_chromium_seccomp_bpf,
-    handle_single_shot_handshake_stream, spawn_command_with_cdp_pipe, terminate_child_gracefully,
+    handle_single_shot_handshake_stream, install_chromium_seccomp_filter,
+    spawn_command_with_cdp_pipe, terminate_child_gracefully,
     validate_custom_ca_pem, validate_loopback_proxy_addr, validate_target_url,
 };
 pub use vsock::{

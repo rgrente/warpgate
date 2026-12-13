@@ -52,7 +52,7 @@ impl VsockStream {
         }
 
         let mut guard = async_fd.writable().await?;
-        guard.clear_ready();
+        guard.retain_ready();
         let mut so_err: libc::c_int = 0;
         let mut len = size_of::<libc::c_int>() as libc::socklen_t;
         let rc = unsafe {

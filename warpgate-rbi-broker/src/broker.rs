@@ -207,11 +207,26 @@ impl BrokerService {
                 let target_egress = self
                     .egress_socket_dir
                     .join(format!("rbi-egress-{session_id}.sock"));
-                if let Ok(handle) = spawn_hvsock_egress_bridge(&bridge_path, &target_egress) {
-                    self.egress_bridges
-                        .lock()
-                        .await
-                        .insert(session_id, (bridge_path, handle));
+                match spawn_hvsock_egress_bridge(&bridge_path, &target_egress) {
+                    Ok(handle) => {
+                        self.egress_bridges
+                            .lock()
+                            .await
+                            .insert(session_id, (bridge_path, handle));
+                    }
+                    Err(err) => {
+                        tracing::error!(
+                            session_id = %session_id,
+                            bridge_path = %bridge_path.display(),
+                            error = %err,
+                            "Failed to bind Kata hybrid-vsock egress bridge; rolling back session"
+                        );
+                        let _ = self.runtime.destroy(session_id).await;
+                        let _ = self.cgroup.destroy_session_cgroup(session_id);
+                        Self::remove_stale_file(&task_info.vsock_uds_path);
+                        self.leases.lock().await.remove(&session_id);
+                        return Err(err);
+                    }
                 }
             }
 
@@ -343,6 +358,12 @@ impl BrokerService {
 
         let mut reaped = Vec::with_capacity(to_reap.len());
         for (session_id, (reason, source)) in to_reap {
+            if let Some((bridge_path, handle)) =
+                self.egress_bridges.lock().await.remove(&session_id)
+            {
+                handle.abort();
+                Self::remove_stale_file(&bridge_path);
+            }
             let runtime_res = self.runtime.destroy(session_id).await;
             if let Err(ref err) = runtime_res {
                 tracing::warn!(
@@ -597,10 +618,17 @@ fn spawn_hvsock_egress_bridge(
     let listener = UnixListener::bind(bridge_path)?;
     let _ = fs::set_permissions(bridge_path, fs::Permissions::from_mode(0o660));
     let target = target_egress.to_path_buf();
+    let sem = Arc::new(tokio::sync::Semaphore::new(256));
     Ok(tokio::spawn(async move {
         while let Ok((mut hvsock_stream, _)) = listener.accept().await {
+            let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                tracing::warn!("Kata hybrid-vsock egress bridge concurrency limit reached; dropping stream");
+                drop(hvsock_stream);
+                continue;
+            };
             let target_path = target.clone();
             tokio::spawn(async move {
+                let _permit = permit;
                 if let Ok(mut egress_stream) = UnixStream::connect(&target_path).await {
                     let _ = tokio::io::copy_bidirectional(&mut hvsock_stream, &mut egress_stream)
                         .await;

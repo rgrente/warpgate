@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures::future::BoxFuture;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -98,7 +98,7 @@ impl Default for RbiManagerConfig {
 
 impl RbiManagerConfig {
     /// Builds configuration reading optional `WARPGATE_RBI_BROKER_SOCKET`,
-    /// `WARPGATE_RBI_EGRESS_DIR`, and `WARPGATE_RBI_MANAGEMENT_CIDRS` environment variables.
+    /// `WARPGATE_RBI_EGRESS_DIR`, and `WARPGATE_RBI_MANAGEMENT_IPS` environment variables.
     pub fn from_env() -> Self {
         let mut cfg = Self::default();
         if let Ok(path) = std::env::var(ENV_BROKER_SOCKET_PATH)
@@ -246,6 +246,24 @@ pub trait RbiSandboxLauncher: Send + Sync {
         metadata: &SessionMetadata,
         viewport: (u16, u16),
     ) -> Result<RbiSandboxInstance, RbiError>;
+
+    /// Launches the sandbox while observing `cancel` so mid-handshake cancellation
+    /// tears down any partially spawned broker session / egress listener immediately.
+    async fn launch_cancellable(
+        &self,
+        session_id: Uuid,
+        options: &TargetRemoteBrowserOptions,
+        metadata: &SessionMetadata,
+        viewport: (u16, u16),
+        cancel: CancellationToken,
+    ) -> Result<RbiSandboxInstance, RbiError> {
+        tokio::select! {
+            res = self.launch(session_id, options, metadata, viewport) => res,
+            () = cancel.cancelled() => Err(RbiError::Handshake(
+                "session cancelled during sandbox launch".to_owned(),
+            )),
+        }
+    }
 }
 
 /// Default production sandbox launcher backed by `warpgate-rbi-broker` and host `EgressProxy`.
@@ -286,6 +304,24 @@ impl RbiSandboxLauncher for BrokerSandboxLauncher {
         metadata: &SessionMetadata,
         viewport: (u16, u16),
     ) -> Result<RbiSandboxInstance, RbiError> {
+        self.launch_cancellable(
+            session_id,
+            options,
+            metadata,
+            viewport,
+            CancellationToken::new(),
+        )
+        .await
+    }
+
+    async fn launch_cancellable(
+        &self,
+        session_id: Uuid,
+        options: &TargetRemoteBrowserOptions,
+        metadata: &SessionMetadata,
+        viewport: (u16, u16),
+        cancel: CancellationToken,
+    ) -> Result<RbiSandboxInstance, RbiError> {
         let policy = EgressPolicy::from_target_options(options, metadata.clone())?
             .with_host_management_ips(self.host_management_ips.clone());
         let proxy = EgressProxy::new(policy)?;
@@ -316,45 +352,59 @@ impl RbiSandboxLauncher for BrokerSandboxLauncher {
         let egress_handle = UdsEgressListener::bind(&egress_socket_path, Arc::new(proxy))?.spawn();
 
         let broker = self.broker.clone();
-        let spawned = match tokio::time::timeout(
-            SANDBOX_LAUNCH_TIMEOUT,
-            broker.spawn_session(session_id, self.profile),
-        )
-        .await
-        {
-            Ok(Ok(info)) => info,
-            Ok(Err(err)) => {
-                egress_handle.shutdown().await;
-                return Err(RbiError::Broker(err));
-            }
-            Err(_) => {
+        let spawned = tokio::select! {
+            res = tokio::time::timeout(
+                SANDBOX_LAUNCH_TIMEOUT,
+                broker.spawn_session(session_id, self.profile),
+            ) => match res {
+                Ok(Ok(info)) => info,
+                Ok(Err(err)) => {
+                    egress_handle.shutdown().await;
+                    return Err(RbiError::Broker(err));
+                }
+                Err(_) => {
+                    let _ = broker.destroy_session(session_id).await;
+                    egress_handle.shutdown().await;
+                    return Err(RbiError::Handshake(
+                        "timed out waiting for broker spawn_session".to_owned(),
+                    ));
+                }
+            },
+            () = cancel.cancelled() => {
                 let _ = broker.destroy_session(session_id).await;
                 egress_handle.shutdown().await;
                 return Err(RbiError::Handshake(
-                    "timed out waiting for broker spawn_session".to_owned(),
+                    "session cancelled during broker spawn_session".to_owned(),
                 ));
             }
         };
 
         // Single-shot host-to-guest control handshake over the broker's vsock UDS channel.
         let guest_cfg = build_guest_session_config(session_id, options, viewport, custom_ca_pem);
-        let cdp_stream = match tokio::time::timeout(
-            SANDBOX_LAUNCH_TIMEOUT,
-            perform_guest_handshake(&spawned.vsock_uds_path, &guest_cfg),
-        )
-        .await
-        {
-            Ok(Ok(stream)) => stream,
-            Ok(Err(err)) => {
-                let _ = broker.destroy_session(session_id).await;
-                egress_handle.shutdown().await;
-                return Err(err);
-            }
-            Err(_) => {
+        let cdp_stream = tokio::select! {
+            res = tokio::time::timeout(
+                SANDBOX_LAUNCH_TIMEOUT,
+                perform_guest_handshake(&spawned.vsock_uds_path, &guest_cfg),
+            ) => match res {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(err)) => {
+                    let _ = broker.destroy_session(session_id).await;
+                    egress_handle.shutdown().await;
+                    return Err(err);
+                }
+                Err(_) => {
+                    let _ = broker.destroy_session(session_id).await;
+                    egress_handle.shutdown().await;
+                    return Err(RbiError::Handshake(
+                        "timed out waiting for guest control handshake".to_owned(),
+                    ));
+                }
+            },
+            () = cancel.cancelled() => {
                 let _ = broker.destroy_session(session_id).await;
                 egress_handle.shutdown().await;
                 return Err(RbiError::Handshake(
-                    "timed out waiting for guest control handshake".to_owned(),
+                    "session cancelled during guest control handshake".to_owned(),
                 ));
             }
         };
@@ -382,31 +432,78 @@ fn is_kata_hvsock_path(path: &Path) -> bool {
     canonical.file_name().and_then(|n| n.to_str()) == Some("kata.hvsock")
 }
 
+async fn read_hvsock_line_unbuffered(stream: &mut UnixStream) -> Result<String, RbiError> {
+    let mut bytes = Vec::with_capacity(64);
+    let mut byte = [0u8; 1];
+    loop {
+        let n = stream.read(&mut byte).await.map_err(|e| {
+            RbiError::Handshake(format!("failed to read Kata hvsock CONNECT response: {e}"))
+        })?;
+        if n == 0 {
+            return Err(RbiError::Handshake(
+                "Kata hvsock closed before CONNECT response".to_owned(),
+            ));
+        }
+        bytes.push(byte[0]);
+        if byte[0] == b'\n' {
+            break;
+        }
+        if bytes.len() > 256 {
+            return Err(RbiError::Handshake(
+                "Kata hvsock CONNECT response line too long".to_owned(),
+            ));
+        }
+    }
+    String::from_utf8(bytes).map_err(|_| {
+        RbiError::Handshake("Kata hvsock CONNECT response was not valid UTF-8".to_owned())
+    })
+}
+
 async fn perform_guest_handshake(
     vsock_uds_path: &Path,
     guest_cfg: &GuestSessionConfig,
 ) -> Result<UnixStream, RbiError> {
-    let mut stream = UnixStream::connect(vsock_uds_path)
-        .await
-        .map_err(|e| RbiError::Handshake(format!("failed to connect to guest control socket: {e}")))?;
-
-    if is_kata_hvsock_path(vsock_uds_path) {
-        let connect_cmd = format!("CONNECT {DEFAULT_CONTROL_VSOCK_PORT}\n");
-        stream.write_all(connect_cmd.as_bytes()).await.map_err(|e| {
-            RbiError::Handshake(format!("failed to send Kata hvsock CONNECT: {e}"))
-        })?;
-        let mut reader = BufReader::new(&mut stream);
-        let mut line = String::new();
-        reader.read_line(&mut line).await.map_err(|e| {
-            RbiError::Handshake(format!("failed to read Kata hvsock CONNECT response: {e}"))
-        })?;
-        if !line.starts_with("OK ") {
-            return Err(RbiError::Handshake(format!(
-                "unexpected Kata hvsock CONNECT response: {}",
-                line.trim()
-            )));
+    let is_hvsock = is_kata_hvsock_path(vsock_uds_path);
+    let mut stream = if is_hvsock {
+        // Retry CONNECT 3127\n briefly while the Kata guest kernel + PID 1 finish booting.
+        loop {
+            match UnixStream::connect(vsock_uds_path).await {
+                Ok(mut s) => {
+                    let connect_cmd = format!("CONNECT {DEFAULT_CONTROL_VSOCK_PORT}\n");
+                    if s.write_all(connect_cmd.as_bytes()).await.is_ok()
+                        && let Ok(line) = read_hvsock_line_unbuffered(&mut s).await
+                    {
+                        if line.starts_with("OK ") {
+                            break s;
+                        }
+                        if !line.trim().is_empty() {
+                            return Err(RbiError::Handshake(format!(
+                                "unexpected Kata hvsock CONNECT response: {}",
+                                line.trim()
+                            )));
+                        }
+                    }
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::ConnectionRefused
+                            | std::io::ErrorKind::NotFound
+                            | std::io::ErrorKind::ConnectionReset
+                    ) => {}
+                Err(err) => {
+                    return Err(RbiError::Handshake(format!(
+                        "failed to connect to Kata hvsock: {err}"
+                    )));
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-    }
+    } else {
+        UnixStream::connect(vsock_uds_path).await.map_err(|e| {
+            RbiError::Handshake(format!("failed to connect to guest control socket: {e}"))
+        })?
+    };
 
     write_frame(&mut stream, guest_cfg)
         .await
@@ -612,10 +709,26 @@ async fn drive_admitted_session(
     let initial_viewport = clamp_viewport(initial_req.0, initial_req.1, &options.session_limits);
 
     let cancel = session.cancellation();
-    let sandbox = tokio::select! {
-        res = launcher.launch(session.id().0, &options, &metadata, initial_viewport) => match res {
-            Ok(s) => s,
-            Err(err) => {
+    let sandbox = match launcher
+        .launch_cancellable(
+            session.id().0,
+            &options,
+            &metadata,
+            initial_viewport,
+            cancel.clone(),
+        )
+        .await
+    {
+        Ok(s) => s,
+        Err(err) => {
+            if cancel.is_cancelled() {
+                emit_session_revoked(&metadata, SessionRevokeReason::AdminRevoked);
+                emit_session_closed(
+                    &metadata,
+                    SessionCloseReason::Revoked,
+                    started_at.elapsed().as_secs(),
+                );
+            } else {
                 warn!(
                     session_id = %target_session_id,
                     error = %err,
@@ -626,19 +739,8 @@ async fn drive_admitted_session(
                     SessionCloseReason::Error,
                     started_at.elapsed().as_secs(),
                 );
-                return Err(err);
             }
-        },
-        () = cancel.cancelled() => {
-            emit_session_revoked(&metadata, SessionRevokeReason::AdminRevoked);
-            emit_session_closed(
-                &metadata,
-                SessionCloseReason::Revoked,
-                started_at.elapsed().as_secs(),
-            );
-            return Err(RbiError::Handshake(
-                "session cancelled during sandbox launch".to_owned(),
-            ));
+            return Err(err);
         }
     };
 
