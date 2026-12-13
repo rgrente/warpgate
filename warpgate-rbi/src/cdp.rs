@@ -15,7 +15,9 @@ use crate::audit::emit_transfer_blocked;
 use crate::error::RbiError;
 use crate::media::{AdaptiveMediaController, ScreencastParams, clamp_viewport};
 use crate::policy::SessionMetadata;
-use crate::protocol::{KeyEventType, RbiClientMessage, RbiServerMessage, TransferChannel};
+use crate::protocol::{
+    FrameFormat, KeyEventType, RbiClientMessage, RbiServerMessage, TransferChannel,
+};
 
 /// Maximum single inbound CDP JSON-RPC frame size (16 MiB) to bound memory on screencast frames.
 pub const MAX_CDP_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -1120,13 +1122,17 @@ impl CdpDriver {
                         .and_then(|m| m.get("deviceWidth"))
                         .and_then(Value::as_u64)
                         .and_then(|v| u16::try_from(v).ok())
+                        .filter(|&v| v > 0)
                         .unwrap_or_else(|| media.current_params().max_width);
                     let height = metadata
                         .and_then(|m| m.get("deviceHeight"))
                         .and_then(Value::as_u64)
                         .and_then(|v| u16::try_from(v).ok())
+                        .filter(|&v| v > 0)
                         .unwrap_or_else(|| media.current_params().max_height);
 
+                    let format = FrameFormat::detect_from_base64(data)
+                        .unwrap_or_else(|| media.format());
                     let seq = media.next_seq();
                     return Ok(Some(CdpDriverEvent::Frame(
                         RbiServerMessage::frame_with_format(
@@ -1134,7 +1140,7 @@ impl CdpDriver {
                             width,
                             height,
                             seq,
-                            media.format(),
+                            format,
                         ),
                     )));
                 }

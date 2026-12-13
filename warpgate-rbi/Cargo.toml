@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 async-trait.workspace = true
 bytes.workspace = true
+data-encoding.workspace = true
 futures.workspace = true
 http.workspace = true
 httparse = { version = "1.10", default-features = false, features = ["std"] }

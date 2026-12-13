@@ -96,7 +96,8 @@
 
     let ws = $state<ReconnectingWebSocket | undefined>()
     let latestFrame: {
-        data: string
+        rawBytes?: Uint8Array<ArrayBuffer>
+        data?: string
         width: number
         height: number
         format: 'jpeg' | 'webp'
@@ -236,7 +237,41 @@
     }
 
     function onWsMessage(data: string | ArrayBuffer) {
-        if (!ws || typeof data !== 'string') {
+        if (!ws) {
+            return
+        }
+        if (data instanceof ArrayBuffer) {
+            if (data.byteLength < 18) {
+                return
+            }
+            const view = new DataView(data)
+            // Verify magic "WRBI" (0x57, 0x52, 0x42, 0x49) and protocol version 1
+            if (
+                view.getUint8(0) !== 0x57 ||
+                view.getUint8(1) !== 0x52 ||
+                view.getUint8(2) !== 0x42 ||
+                view.getUint8(3) !== 0x49 ||
+                view.getUint8(4) !== 1
+            ) {
+                return
+            }
+            const formatByte = view.getUint8(5)
+            if (formatByte !== 0 && formatByte !== 1) {
+                return
+            }
+            const format: 'jpeg' | 'webp' = formatByte === 1 ? 'webp' : 'jpeg'
+            const width = view.getUint16(6, false)
+            const height = view.getUint16(8, false)
+            if (width === 0 || height === 0) {
+                return
+            }
+            const seq = Number(view.getBigUint64(10, false))
+            const rawBytes = new Uint8Array(data, 18)
+            // Keep only the latest unrendered frame (drop-oldest on client side too)
+            latestFrame = { rawBytes, width, height, format, seq }
+            return
+        }
+        if (typeof data !== 'string') {
             return
         }
         let msg: RbiServerMessage
@@ -259,6 +294,9 @@
                 }
                 break
             case 'frame':
+                if (msg.width <= 0 || msg.height <= 0) {
+                    break
+                }
                 // Keep only the latest unrendered frame (drop-oldest on client side too)
                 latestFrame = {
                     data: msg.data,
@@ -305,19 +343,49 @@
         latestFrame = null
         renderingFrame = true
         try {
-            const mime = frame.format === 'webp' ? 'image/webp' : 'image/jpeg'
-            const img = new Image()
-            await new Promise<void>((resolve, reject) => {
-                img.onload = () => resolve()
-                img.onerror = () => reject(new Error('Frame decode failed'))
-                img.src = `data:${mime};base64,${frame.data}`
-            })
-            if (canvas.width !== frame.width || canvas.height !== frame.height) {
-                canvas.width = frame.width
-                canvas.height = frame.height
+            if (frame.rawBytes) {
+                const mime =
+                    frame.format === 'webp' ? 'image/webp' : 'image/jpeg'
+                const blob = new Blob([frame.rawBytes], { type: mime })
+                const bitmap = await createImageBitmap(blob)
+                try {
+                    if (!canvas || !ctx) {
+                        return
+                    }
+                    if (
+                        canvas.width !== frame.width ||
+                        canvas.height !== frame.height
+                    ) {
+                        canvas.width = frame.width
+                        canvas.height = frame.height
+                    }
+                    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
+                    painted = true
+                } finally {
+                    bitmap.close()
+                }
+            } else if (frame.data !== undefined) {
+                const mime =
+                    frame.format === 'webp' ? 'image/webp' : 'image/jpeg'
+                const img = new Image()
+                await new Promise<void>((resolve, reject) => {
+                    img.onload = () => resolve()
+                    img.onerror = () => reject(new Error('Frame decode failed'))
+                    img.src = `data:${mime};base64,${frame.data}`
+                })
+                if (!canvas || !ctx) {
+                    return
+                }
+                if (
+                    canvas.width !== frame.width ||
+                    canvas.height !== frame.height
+                ) {
+                    canvas.width = frame.width
+                    canvas.height = frame.height
+                }
+                ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+                painted = true
             }
-            ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
-            painted = true
         } catch {
             // Skip corrupted frame and wait for the next live frame
         } finally {
@@ -569,7 +637,9 @@
         if (canvas) {
             canvas.width = viewportWidth
             canvas.height = viewportHeight
-            ctx = canvas.getContext('2d', { alpha: false })
+            ctx =
+                canvas.getContext('2d', { alpha: false, desynchronized: true }) ??
+                canvas.getContext('2d')
         }
         if (viewportArea) {
             resizeObserver = new ResizeObserver(() => {

@@ -20,14 +20,41 @@ impl FrameFormat {
 
     /// Returns the format string accepted by Chromium's `Page.startScreencast`.
     ///
-    /// Chromium's screencast endpoint accepts `"jpeg"` (or `"png"`); `"webp"` is advertised on
-    /// our wire format when supported by the encoder/transport, and falls back to `"jpeg"` if
-    /// Chromium requires JPEG encoding.
+    /// Chromium's `Page.startScreencast` only supports `"jpeg"` or `"png"` (never `"webp"`),
+    /// so both variants request `"jpeg"` over CDP to prevent Chromium from silently emitting JPEG
+    /// bytes under a mismatched label.
     pub const fn cdp_format(self) -> &'static str {
         match self {
-            Self::Jpeg => "jpeg",
-            Self::Webp => "webp",
+            Self::Jpeg | Self::Webp => "jpeg",
         }
+    }
+
+    /// Detects the actual image format from raw encoded bytes via container magic bytes:
+    /// - WebP: `RIFF` at `0..4` and `WEBP` at `8..12`
+    /// - JPEG: `0xFF 0xD8 0xFF` at `0..3`
+    ///
+    /// Returns `None` if the bytes do not match a recognized magic header.
+    pub fn detect_from_bytes(bytes: &[u8]) -> Option<Self> {
+        if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP".as_slice()) {
+            Some(Self::Webp)
+        } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+            Some(Self::Jpeg)
+        } else {
+            None
+        }
+    }
+
+    /// Detects the actual image format from the leading bytes of a base64-encoded payload,
+    /// decoding at most the first 16 base64 characters (12 raw bytes).
+    pub fn detect_from_base64(data: &str) -> Option<Self> {
+        let trimmed = data.trim_start();
+        let prefix = if trimmed.len() >= 16 {
+            trimmed.as_bytes().get(..16)?
+        } else {
+            trimmed.as_bytes()
+        };
+        let header = data_encoding::BASE64.decode(prefix).ok()?;
+        Self::detect_from_bytes(&header)
     }
 }
 
@@ -263,6 +290,47 @@ impl RbiServerMessage {
             Self::Error { message } => message.len(),
             Self::Phase(_) | Self::ResizeAck { .. } | Self::TransferBlocked { .. } => 0,
         }
+    }
+
+    /// Encodes a `Frame` message into a compact binary WebSocket frame with an 18-byte big-endian
+    /// header followed by raw decoded image bytes:
+    /// - `0..4`: `b"WRBI"` magic
+    /// - `4`: `1u8` protocol version
+    /// - `5`: format (`0` = JPEG, `1` = WebP)
+    /// - `6..8`: `width` (`u16` BE)
+    /// - `8..10`: `height` (`u16` BE)
+    /// - `10..18`: `seq` (`u64` BE)
+    /// - `18..`: raw image payload bytes
+    ///
+    /// Returns `None` for non-`Frame` variants or if base64 decoding fails.
+    pub fn to_binary_frame(&self) -> Option<Vec<u8>> {
+        let Self::Frame {
+            data,
+            width,
+            height,
+            seq,
+            format,
+        } = self
+        else {
+            return None;
+        };
+
+        let raw = data_encoding::BASE64.decode(data.as_bytes()).ok()?;
+        let effective_format = FrameFormat::detect_from_bytes(&raw).unwrap_or(*format);
+        let format_byte = match effective_format {
+            FrameFormat::Jpeg => 0u8,
+            FrameFormat::Webp => 1u8,
+        };
+
+        let mut buf = Vec::with_capacity(18 + raw.len());
+        buf.extend_from_slice(b"WRBI");
+        buf.push(1u8);
+        buf.push(format_byte);
+        buf.extend_from_slice(&width.to_be_bytes());
+        buf.extend_from_slice(&height.to_be_bytes());
+        buf.extend_from_slice(&seq.to_be_bytes());
+        buf.extend_from_slice(&raw);
+        Some(buf)
     }
 
     /// Encodes this message as a JSON WebSocket text payload.

@@ -25,7 +25,7 @@ pub mod session;
 pub mod tls_ca;
 pub mod tls_sni;
 
-pub use api::ws_handler;
+pub use api::{encode_server_ws_message, ws_handler};
 pub use audit::{
     EgressBlockReason, SessionCloseReason, SessionRevokeReason, emit_egress_blocked,
     emit_session_admitted, emit_session_closed, emit_session_revoked, emit_transfer_blocked,
@@ -53,7 +53,7 @@ pub use media::{
     DEFAULT_MAX_QUALITY, DEFAULT_MIN_QUALITY, EnqueueOutcome, MIN_VIEWPORT_HEIGHT,
     MIN_VIEWPORT_WIDTH, ScreencastParams, clamp_viewport,
 };
-pub use origin::{NormalizedOrigin, OriginAllowlist, OriginScheme};
+pub use origin::{NormalizedOrigin, OriginAllowlist, OriginScheme, WildcardOrigin};
 pub use policy::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_HEADER_READ_TIMEOUT, DEFAULT_HTTP_BODY_TIMEOUT,
     DEFAULT_MAX_HEADER_BYTES, DEFAULT_TLS_HANDSHAKE_TIMEOUT, EgressPolicy, SessionMetadata,

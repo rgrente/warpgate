@@ -26,8 +26,8 @@ use warpgate_rbi::{
     InputDispatchOutcome, KeyEventType, MouseButtonKind, NulDelimitedCdpTransport,
     RbiClientManager, RbiClientMessage, RbiError, RbiManagerConfig, RbiSandboxInstance,
     RbiSandboxLauncher, RbiServerMessage, RbiSession, RbiSessionTimers, ScreencastParams,
-    SessionMetadata, SessionRevokeReason, TransferChannel, clamp_viewport, run_limit_timers,
-    sanitize_css_cursor,
+    SessionMetadata, SessionRevokeReason, TransferChannel, clamp_viewport,
+    encode_server_ws_message, run_limit_timers, sanitize_css_cursor,
 };
 use warpgate_web_clients_common::{
     CloseReason, LiveSessionPhase, SessionPhase, Sheddable,
@@ -2819,6 +2819,252 @@ async fn cdp_driver_deduplicates_cursor_and_navigation_state_events() {
             url: "https://app.internal/b".to_owned(),
             can_go_back: false,
             can_go_forward: false,
+        })
+    );
+}
+
+#[test]
+fn server_message_to_binary_frame_encodes_wrbi_v1_header_and_rejects_non_frames() {
+    // 1. WebP frame encodes exact 18-byte WRBI v1 big-endian header + decoded raw payload.
+    let webp_msg = RbiServerMessage::frame_with_format(
+        "AAECAw==".to_owned(),
+        1280,
+        720,
+        0x0102_0304_0506_0708,
+        FrameFormat::Webp,
+    );
+    let encoded_webp = webp_msg
+        .to_binary_frame()
+        .expect("valid base64 WebP frame must encode to binary");
+    assert_eq!(encoded_webp.len(), 18 + 4);
+    assert_eq!(&encoded_webp[0..4], b"WRBI");
+    assert_eq!(encoded_webp[4], 1u8);
+    assert_eq!(encoded_webp[5], 1u8);
+    assert_eq!(&encoded_webp[6..8], &1280u16.to_be_bytes());
+    assert_eq!(&encoded_webp[8..10], &720u16.to_be_bytes());
+    assert_eq!(
+        &encoded_webp[10..18],
+        &0x0102_0304_0506_0708u64.to_be_bytes()
+    );
+    assert_eq!(&encoded_webp[18..], &[0x00, 0x01, 0x02, 0x03]);
+
+    // 2. JPEG frame sets format byte to 0.
+    let jpeg_msg = RbiServerMessage::frame_with_format(
+        "/9j/".to_owned(),
+        800,
+        600,
+        42,
+        FrameFormat::Jpeg,
+    );
+    let encoded_jpeg = jpeg_msg
+        .to_binary_frame()
+        .expect("valid base64 JPEG frame must encode to binary");
+    assert_eq!(encoded_jpeg.len(), 18 + 3);
+    assert_eq!(&encoded_jpeg[0..4], b"WRBI");
+    assert_eq!(encoded_jpeg[4], 1u8);
+    assert_eq!(encoded_jpeg[5], 0u8);
+    assert_eq!(&encoded_jpeg[6..8], &800u16.to_be_bytes());
+    assert_eq!(&encoded_jpeg[8..10], &600u16.to_be_bytes());
+    assert_eq!(&encoded_jpeg[10..18], &42u64.to_be_bytes());
+    assert_eq!(&encoded_jpeg[18..], &[0xff, 0xd8, 0xff]);
+
+    // 3. Invalid base64 returns None.
+    let invalid_b64 = RbiServerMessage::frame_with_format(
+        "!!!not-valid-base64!!!".to_owned(),
+        1280,
+        720,
+        1,
+        FrameFormat::Webp,
+    );
+    assert!(invalid_b64.to_binary_frame().is_none());
+
+    // 4. Non-Frame server messages return None.
+    assert!(
+        RbiServerMessage::Phase(SessionPhase::Connected)
+            .to_binary_frame()
+            .is_none()
+    );
+    assert!(
+        RbiServerMessage::ResizeAck {
+            width: 1280,
+            height: 720,
+        }
+        .to_binary_frame()
+        .is_none()
+    );
+    assert!(
+        RbiServerMessage::TransferBlocked {
+            channel: TransferChannel::Clipboard,
+        }
+        .to_binary_frame()
+        .is_none()
+    );
+    assert!(
+        RbiServerMessage::NavigationState {
+            url: "https://app.internal".to_owned(),
+            can_go_back: false,
+            can_go_forward: false,
+        }
+        .to_binary_frame()
+        .is_none()
+    );
+    assert!(
+        RbiServerMessage::CursorChanged {
+            cursor: "pointer".to_owned(),
+        }
+        .to_binary_frame()
+        .is_none()
+    );
+    assert!(
+        RbiServerMessage::Error {
+            message: "err".to_owned(),
+        }
+        .to_binary_frame()
+        .is_none()
+    );
+
+    // 5. AdaptiveMediaController::with_format overrides format while default remains Jpeg.
+    let default_media = AdaptiveMediaController::new(AdaptiveMediaConfig::default(), 1280, 720);
+    assert_eq!(default_media.format(), FrameFormat::Jpeg);
+    assert_eq!(RbiManagerConfig::default().frame_format, FrameFormat::Jpeg);
+    assert_eq!(FrameFormat::Jpeg.cdp_format(), "jpeg");
+    assert_eq!(FrameFormat::Webp.cdp_format(), "jpeg");
+    let webp_media = default_media.with_format(FrameFormat::Webp);
+    assert_eq!(webp_media.format(), FrameFormat::Webp);
+    assert_eq!(webp_media.current_params().format, FrameFormat::Webp);
+
+    // 6. Magic-byte detection overrides mislabeled format bytes so frames are never mislabeled.
+    let mislabeled_jpeg_as_webp = RbiServerMessage::frame_with_format(
+        "/9j/4AAQ".to_owned(), // 0xFF 0xD8 0xFF 0xE0 0x00 0x10 (JPEG SOI + APP0)
+        640,
+        480,
+        99,
+        FrameFormat::Webp,
+    );
+    let corrected_jpeg = mislabeled_jpeg_as_webp
+        .to_binary_frame()
+        .expect("mislabeled JPEG must still encode to binary");
+    assert_eq!(
+        corrected_jpeg[5], 0u8,
+        "JPEG magic bytes must override Webp label to JPEG format byte 0"
+    );
+
+    let mislabeled_webp_as_jpeg = RbiServerMessage::frame_with_format(
+        "UklGRgAAAABXRUJQ".to_owned(), // b"RIFF\0\0\0\0WEBP"
+        640,
+        480,
+        100,
+        FrameFormat::Jpeg,
+    );
+    let corrected_webp = mislabeled_webp_as_jpeg
+        .to_binary_frame()
+        .expect("mislabeled WebP must still encode to binary");
+    assert_eq!(
+        corrected_webp[5], 1u8,
+        "RIFF+WEBP magic bytes must override Jpeg label to WebP format byte 1"
+    );
+}
+
+#[test]
+fn api_encode_server_ws_message_falls_back_to_text_on_invalid_base64_frame() {
+    // Valid base64 Frame encodes to Message::Binary with WRBI v1 header.
+    let valid_frame = RbiServerMessage::frame("/9j/".to_owned(), 1280, 720, 7);
+    match encode_server_ws_message(&valid_frame) {
+        poem::web::websocket::Message::Binary(bytes) => {
+            assert_eq!(&bytes[0..4], b"WRBI");
+            assert_eq!(bytes[4], 1u8);
+            assert_eq!(bytes[5], 0u8);
+            assert_eq!(&bytes[18..], &[0xff, 0xd8, 0xff]);
+        }
+        other => panic!("expected Message::Binary for valid frame, got {other:?}"),
+    }
+
+    // Invalid base64 Frame cannot decode to binary and MUST fall back to Message::Text JSON.
+    let invalid_b64_frame = RbiServerMessage::frame_with_format(
+        "!!!not-valid-base64!!!".to_owned(),
+        1280,
+        720,
+        8,
+        FrameFormat::Jpeg,
+    );
+    assert!(invalid_b64_frame.to_binary_frame().is_none());
+    match encode_server_ws_message(&invalid_b64_frame) {
+        poem::web::websocket::Message::Text(text) => {
+            let parsed: Value =
+                serde_json::from_str(&text).expect("fallback Message::Text must be valid JSON");
+            assert_eq!(parsed["type"], "frame");
+            assert_eq!(parsed["data"], "!!!not-valid-base64!!!");
+            assert_eq!(parsed["width"], 1280);
+            assert_eq!(parsed["height"], 720);
+            assert_eq!(parsed["seq"], 8);
+            assert_eq!(parsed["format"], "jpeg");
+        }
+        other => panic!("expected Message::Text fallback for invalid base64 frame, got {other:?}"),
+    }
+
+    // Non-Frame control messages always encode as Message::Text.
+    match encode_server_ws_message(&RbiServerMessage::ResizeAck {
+        width: 1024,
+        height: 768,
+    }) {
+        poem::web::websocket::Message::Text(text) => {
+            let parsed: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(parsed["type"], "resize_ack");
+            assert_eq!(parsed["width"], 1024);
+            assert_eq!(parsed["height"], 768);
+        }
+        other => panic!("expected Message::Text for ResizeAck, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn cdp_driver_screencast_frame_detects_magic_bytes_and_guards_zero_dimensions() {
+    let (transport, peer) = ChannelCdpTransport::pair(16);
+    let driver = CdpDriver::new(transport);
+    driver
+        .set_primary_page_session_id(Some("page-magic-1".to_owned()))
+        .await;
+
+    let meta = test_metadata();
+    let policy = RemoteBrowserTransferPolicy::default();
+    // Even if AdaptiveMediaController was configured with Webp, JPEG magic bytes from Chromium
+    // must be stamped as FrameFormat::Jpeg, and deviceWidth/deviceHeight == 0 must fall back to
+    // the active media viewport dimensions (1280x720).
+    let mut media = AdaptiveMediaController::new(AdaptiveMediaConfig::default(), 1280, 720)
+        .with_format(FrameFormat::Webp);
+
+    peer.outbound_events
+        .send(
+            json!({
+                "method": "Page.screencastFrame",
+                "sessionId": "page-magic-1",
+                "params": {
+                    "data": "/9j/4AAQ",
+                    "metadata": {
+                        "deviceWidth": 0,
+                        "deviceHeight": 0
+                    },
+                    "sessionId": 1
+                }
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+
+    let evt = driver
+        .next_event(&policy, &meta, &mut media)
+        .await
+        .unwrap()
+        .expect("expected Frame event");
+    assert_eq!(
+        evt,
+        CdpDriverEvent::Frame(RbiServerMessage::Frame {
+            data: "/9j/4AAQ".to_owned(),
+            width: 1280,
+            height: 720,
+            seq: 1,
+            format: FrameFormat::Jpeg,
         })
     );
 }

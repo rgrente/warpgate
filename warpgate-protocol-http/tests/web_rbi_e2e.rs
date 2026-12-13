@@ -602,16 +602,52 @@ async fn recv_until_connected_and_frame(
             .expect("WS recv timed out")
             .expect("WS stream ended before connected+frame")
             .expect("WS frame error");
-        if let WsMessage::Text(text) = next {
-            let val: Value = serde_json::from_str(text.as_str()).unwrap();
-            if val.get("type") == Some(&json!("phase")) && val.get("phase") == Some(&json!("connected"))
-            {
-                saw_connected = true;
+        match next {
+            WsMessage::Text(text) => {
+                let val: Value = serde_json::from_str(text.as_str()).unwrap();
+                if val.get("type") == Some(&json!("phase"))
+                    && val.get("phase") == Some(&json!("connected"))
+                {
+                    saw_connected = true;
+                }
+                if val.get("type") == Some(&json!("frame")) {
+                    saw_frame = true;
+                }
+                received.push(val);
             }
-            if val.get("type") == Some(&json!("frame")) {
+            WsMessage::Binary(bytes) => {
+                assert!(
+                    bytes.len() >= 18,
+                    "binary WRBI frame must be at least 18 bytes, got {}",
+                    bytes.len()
+                );
+                assert_eq!(&bytes[0..4], b"WRBI");
+                assert_eq!(bytes[4], 1);
+                let format_byte = bytes[5];
+                let format = match format_byte {
+                    0 => "jpeg",
+                    1 => "webp",
+                    other => panic!("unexpected WRBI frame format byte: {other}"),
+                };
+                let width = u16::from_be_bytes([bytes[6], bytes[7]]);
+                let height = u16::from_be_bytes([bytes[8], bytes[9]]);
+                let seq = u64::from_be_bytes([
+                    bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15], bytes[16],
+                    bytes[17],
+                ]);
+                let payload: Vec<u8> = bytes[18..].to_vec();
                 saw_frame = true;
+                received.push(json!({
+                    "type": "binary_frame",
+                    "format": format,
+                    "format_byte": format_byte,
+                    "width": width,
+                    "height": height,
+                    "seq": seq,
+                    "payload": payload,
+                }));
             }
-            received.push(val);
+            _ => {}
         }
     }
 
@@ -723,11 +759,18 @@ async fn authorized_user_creates_and_streams_while_unauthorized_user_is_denied_w
     let detail: Value = detail_resp.json().await.unwrap();
     assert_eq!(detail["target_name"], "corp-portal");
 
-    // 5. Connect over WS and verify phase=connected + streamed JPEG frame + mouse input forwarding.
+    // 5. Connect over WS and verify phase=connected + streamed binary JPEG frame + mouse input forwarding.
     let mut ws = harness.connect_ws(&alice_token, session_id).await.unwrap();
     let msgs = recv_until_connected_and_frame(&mut ws).await;
     assert!(msgs.iter().any(|m| m["type"] == "resize_ack"));
-    assert!(msgs.iter().any(|m| m["type"] == "frame" && m["data"] == "AAECAw=="));
+    assert!(msgs.iter().any(|m| {
+        m["type"] == "binary_frame"
+            && m["format"] == "jpeg"
+            && m["format_byte"] == 0
+            && m["width"] == 1280
+            && m["height"] == 720
+            && m["payload"] == json!([0, 1, 2, 3])
+    }));
 
     // Verify broker session, cgroup, and per-session EgressProxy UDS are live.
     assert_eq!(harness.broker_client.list_sessions().await.unwrap().len(), 1);

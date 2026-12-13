@@ -763,13 +763,11 @@ async fn drive_admitted_session(
     session.bind_input(input_tx);
 
     let mut media = AdaptiveMediaController::new(
-        AdaptiveMediaConfig {
-            format: config.frame_format,
-            ..AdaptiveMediaConfig::default()
-        },
+        AdaptiveMediaConfig::default(),
         initial_viewport.0,
         initial_viewport.1,
-    );
+    )
+    .with_format(config.frame_format);
 
     let run_result: Result<(), RbiError> = async {
         let egress_policy = EgressPolicy::from_target_options(&options, metadata.clone())?

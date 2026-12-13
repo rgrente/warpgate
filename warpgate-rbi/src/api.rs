@@ -11,7 +11,19 @@ use warpgate_common_http::auth::AuthenticatedRequestContext;
 use warpgate_web_clients_common::{ClientManager, run_stream_loop};
 
 use crate::manager::RbiClientManager;
-use crate::protocol::RbiClientMessage;
+use crate::protocol::{RbiClientMessage, RbiServerMessage};
+
+/// Encodes an outbound [`RbiServerMessage`] into a WebSocket frame.
+///
+/// Valid `Frame` messages are encoded as compact binary `WRBI` v1 frames; non-frame messages
+/// and frames whose base64 payload fails to decode fall back to JSON `Message::Text`.
+pub fn encode_server_ws_message(msg: &RbiServerMessage) -> Message {
+    if let Some(bytes) = msg.to_binary_frame() {
+        Message::Binary(bytes)
+    } else {
+        Message::Text(msg.to_json_string())
+    }
+}
 
 /// WebSocket upgrade handler for `/api/web-rbi/sessions/:session_id/stream`.
 ///
@@ -52,7 +64,7 @@ pub async fn ws_handler(
             &session,
             registry,
             socket,
-            |msg| Message::Text(msg.to_json_string()),
+            encode_server_ws_message,
             move |text| {
                 let session = Arc::clone(&input_session);
                 async move {

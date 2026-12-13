@@ -261,6 +261,12 @@ impl AdaptiveMediaController {
         }
     }
 
+    #[must_use]
+    pub const fn with_format(mut self, format: FrameFormat) -> Self {
+        self.config.format = format;
+        self
+    }
+
     pub const fn current_params(&self) -> ScreencastParams {
         ScreencastParams {
             format: self.config.format,
