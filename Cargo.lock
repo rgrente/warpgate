@@ -11112,6 +11112,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "warpgate-rbi"
+version = "0.32.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "futures",
+ "http",
+ "httparse",
+ "ipnet",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+ "warpgate-common",
+ "warpgate-tls",
+]
+
+[[package]]
 name = "warpgate-resources"
 version = "0.31.0-beta.1"
 dependencies = [
