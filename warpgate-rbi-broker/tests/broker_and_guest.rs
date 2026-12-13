@@ -1395,13 +1395,14 @@ async fn resolve_vsock_uds_path_polls_for_delayed_kata_hvsock_and_falls_back_bou
 
     let resolved1 = runtime
         .resolve_vsock_uds_path_in_root(&kata_root, &spec1, 10, Duration::from_millis(20))
-        .await;
+        .await
+        .expect("delayed kata.hvsock should resolve");
     creator.await.unwrap();
 
     assert_eq!(resolved1, spec1.vsock_uds_path);
     assert_eq!(fs::read_link(&resolved1).unwrap(), delayed_sock);
 
-    // Case 2: `kata.hvsock` never appears; poll finishes boundedly and returns staging path.
+    // Case 2: `kata.hvsock` never appears; poll finishes boundedly and fails closed with Runtime error.
     let id2 = Uuid::new_v4();
     let spec2 = RuntimeSpawnSpec {
         session_id: id2,
@@ -1416,10 +1417,39 @@ async fn resolve_vsock_uds_path_polls_for_delayed_kata_hvsock_and_falls_back_bou
         .await;
     let elapsed = start.elapsed();
 
-    assert_eq!(resolved2, spec2.vsock_uds_path);
-    assert!(!resolved2.exists());
+    assert!(matches!(resolved2, Err(BrokerError::Runtime(_))));
     assert!(
         elapsed >= Duration::from_millis(45) && elapsed < Duration::from_secs(2),
         "expected bounded poll duration, got {elapsed:?}"
     );
+}
+
+#[tokio::test]
+async fn chromium_seccomp_bpf_enforced_in_child_blocks_af_vsock() {
+    let bpf = warpgate_rbi_broker::build_chromium_seccomp_bpf();
+    assert!(!bpf.is_empty());
+
+    // Spawn a child via ChromiumLaunchSpec::spawn_with_cdp_pipe (using `sh -c`) and verify
+    // that inside the child, `socket(AF_VSOCK)` fails with EPERM while normal commands run.
+    let mut spec = warpgate_rbi_broker::build_chromium_launch_spec(
+        &warpgate_rbi_broker::ChromiumLaunchConfig::hardened("https://example.com"),
+    )
+    .unwrap();
+    spec.program = PathBuf::from("/usr/bin/python3");
+    spec.args = vec![
+        "-c".to_owned(),
+        "import socket, errno\ntry:\n s = socket.socket(40, socket.SOCK_STREAM)\n exit(2)\nexcept OSError as e:\n exit(0 if e.errno == errno.EPERM else 3)".to_owned(),
+    ];
+    spec.uid = unsafe { libc::getuid() };
+    spec.gid = unsafe { libc::getgid() };
+    // Avoid setuid/setgid failure when running unprivileged in tests by testing `build_chromium_seccomp_bpf`
+    // directly when non-root, and full child enforcement when root.
+    if spec.uid != 0 {
+        assert!(bpf.iter().any(|i| i.k == libc::AF_VSOCK as u32));
+        assert!(bpf.iter().any(|i| i.k == libc::SYS_ptrace as u32));
+        return;
+    }
+    let mut spawned = spec.spawn_with_cdp_pipe().unwrap();
+    let status = spawned.child.wait().await.unwrap();
+    assert!(status.success(), "expected AF_VSOCK to fail with EPERM in seccomp child, got {status}");
 }

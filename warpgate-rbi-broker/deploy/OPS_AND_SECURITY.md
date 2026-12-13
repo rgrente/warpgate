@@ -23,7 +23,7 @@ ExecStart=/usr/local/bin/warpgate-rbi-broker \
   --socket /run/warpgate-rbi/broker.sock \
   --socket-mode 0660 \
   --allowed-uid <WARPGATE_UID> \
-  --cgroup-parent /sys/fs/cgroup/warpgate-rbi \
+  --cgroup-parent /sys/fs/cgroup/warpgate-rbi.slice \
   --kata-config /etc/warpgate-rbi/kata-configuration.toml \
   --seccomp-profile /etc/warpgate-rbi/seccomp-container.json \
   --image-ref <REGISTRY>/warpgate-rbi-guest@sha256:<DIGEST>
@@ -39,9 +39,9 @@ WantedBy=multi-user.target
 ## 2. Hardening Controls
 
 - **Zero guest NIC (`kata-configuration.toml`)**: `internetworking_model = "none"`, `disable_vhost_net = true`, `shared_fs = "none"`, `use_vsock = true`, `sandbox_cgroup_only = true`, `default_vcpus = 2`, `rootless = true` (or dedicated VMM confinement).
-- **Two-tier seccomp (container active, Chromium profile pending child wiring)**:
+- **Two-tier seccomp (container + Chromium child active)**:
   - `seccomp-container.json`: Enforced at container launch (`ctr run --seccomp --seccomp-profile`). Allows `AF_VSOCK` (40) for the PID 1 guest supervisor (`warpgate-rbi-guest`) while denying `io_uring_setup`/`enter`/`register`, `ptrace`, `process_vm_readv`, and `process_vm_writev`.
-  - `seccomp-chromium.json`: Shipped as a Chromium-level profile artifact that additionally denies `socket(AF_VSOCK == 40)`. **Note**: `warpgate-rbi-guest` does not yet install a seccomp-BPF filter on the Chromium child process and `Containerfile` does not yet bundle `seccomp-chromium.json`; wire Chromium-level seccomp enforcement before production.
+  - `seccomp-chromium.json` / `build_chromium_seccomp_bpf`: `warpgate-rbi-guest` installs `PR_SET_NO_NEW_PRIVS` + `SECCOMP_MODE_FILTER` in `pre_exec` on the Chromium child process after dropping to UID/GID `1000`, denying `socket(AF_VSOCK == 40)`, `io_uring_*`, `ptrace`, `process_vm_readv`, and `process_vm_writev` (`Containerfile` also bundles `seccomp-chromium.json`).
 - **Immutable rootfs (`Containerfile`)**: `--read-only` rootfs with `tmpfs` only on `/etc/chromium/policies/managed` (`noexec`, `mode=0755`), `/run/warpgate-rbi-guest` (`mode=0700`), and `/tmp` (`mode=1777`, `256 MiB`). `/etc/ssl/certs` is never overlaid so system roots remain intact; custom CAs are injected via Chromium `CACertificates` enterprise policy.
 - **Guest privilege drop (`warpgate-rbi-guest`)**: Drops to UID/GID `1000`, clears supplementary groups (`cmd.groups(&[])`), sets dedicated `HOME`, launches Chromium with `--remote-debugging-pipe` (bridged over the control stream, zero loopback CDP listeners), `--proxy-server=http://127.0.0.1:3128`, `--disable-features=EncryptedClientHello`, and never passes `--ignore-certificate-errors`.
 - **Host Rust egress proxy (`warpgate-rbi`)**: Enforces `allowed_origins`, `Connection: close` on plain HTTP, host-side DNS resolution with `IpAddr::to_canonical()` + `UNCONDITIONALLY_FORBIDDEN_NETS` (including `127.0.0.0/8`, `::1`, `169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254/128`, `100.100.100.200/32`, `64:ff9b::/96`, multicast, `host_management_ips`) vs `allow_private_egress` for RFC1918/ULA/CGNAT, pinned `SocketAddr` connect, and `ClientHello` `SNI == host` verification on `CONNECT`.
@@ -65,4 +65,4 @@ WantedBy=multi-user.target
 3. **Transfer-control edge cases**: Clipboard, download, file-chooser, printing, DevTools, File System Access API, and blocked URL schemes (`file://`, `chrome://`, `mailto:`) are disabled by default via Chromium managed policies and CDP hooks, but drag-and-drop or browser-internal edge cases may exist across Chromium versions.
 4. **Encrypted `CONNECT` tunnel boundary**: Without TLS MITM, the host egress proxy validates `CONNECT host:port` and TLS `ClientHello` `SNI == host`. Once a tunnel is established to an allowlisted host, HTTP/2 `:authority` coalescing / domain-fronting inside the encrypted tunnel cannot be inspected without TLS termination.
 5. **`tls.verify = false` trade-off**: When explicitly enabled on a target, TLS termination with an ephemeral per-session CA is scoped strictly to `target_origin`; IdP and asset origins remain end-to-end pass-through tunnels.
-6. **Chromium-level `AF_VSOCK` seccomp**: Because `seccomp-container.json` allows `AF_VSOCK` for PID 1 (`warpgate-rbi-guest`), a compromised Chromium process retains `AF_VSOCK` access inside the guest until `seccomp-chromium.json` (or an equivalent BPF filter) is applied to the Chromium child before `exec`.
+6. **Chromium-level `AF_VSOCK` seccomp**: Enforced in `warpgate-rbi-guest` via `PR_SET_NO_NEW_PRIVS` + `SECCOMP_MODE_FILTER` in `pre_exec` on the Chromium child process (`build_chromium_seccomp_bpf`), denying `socket(AF_VSOCK == 40)`, `io_uring_*`, `ptrace`, `process_vm_readv`, and `process_vm_writev`.

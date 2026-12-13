@@ -234,6 +234,7 @@ pub struct CdpDriver {
     transport: Arc<dyn CdpTransport>,
     next_id: AtomicU64,
     primary_page_session_id: Mutex<Option<String>>,
+    page_sessions: Mutex<Vec<String>>,
     pending_commands: Mutex<VecDeque<(u64, &'static str)>>,
 }
 
@@ -243,6 +244,7 @@ impl CdpDriver {
             transport,
             next_id: AtomicU64::new(1),
             primary_page_session_id: Mutex::new(None),
+            page_sessions: Mutex::new(Vec::new()),
             pending_commands: Mutex::new(VecDeque::with_capacity(32)),
         }
     }
@@ -381,7 +383,7 @@ impl CdpDriver {
         let (read_write_setting, sanitized_write_setting) = match mode {
             RemoteBrowserClipboardMode::Disabled => ("denied", "denied"),
             RemoteBrowserClipboardMode::CopyOnly => ("denied", "granted"),
-            RemoteBrowserClipboardMode::PasteOnly => ("granted", "denied"),
+            RemoteBrowserClipboardMode::PasteOnly => ("denied", "denied"),
             RemoteBrowserClipboardMode::Bidirectional => ("granted", "granted"),
         };
 
@@ -650,6 +652,42 @@ impl CdpDriver {
                     height: clamped_h,
                 })
             }
+            RbiClientMessage::ClipboardPaste { text } => {
+                if !matches!(
+                    policy.clipboard,
+                    RemoteBrowserClipboardMode::PasteOnly
+                        | RemoteBrowserClipboardMode::Bidirectional
+                ) {
+                    emit_transfer_blocked(
+                        session_meta,
+                        TransferChannel::Clipboard,
+                        "clipboard_paste_denied",
+                    );
+                    return Ok(InputDispatchOutcome::TransferBlocked(
+                        TransferChannel::Clipboard,
+                    ));
+                }
+                let Some(page_sid) = self.primary_page_session_id().await else {
+                    return Ok(InputDispatchOutcome::Ignored);
+                };
+                const MAX_PASTE_BYTES: usize = 64 * 1024;
+                let bounded = if text.len() > MAX_PASTE_BYTES {
+                    let mut end = MAX_PASTE_BYTES;
+                    while !text.is_char_boundary(end) {
+                        end = end.saturating_sub(1);
+                    }
+                    &text[..end]
+                } else {
+                    text.as_str()
+                };
+                self.send_command(
+                    "Input.insertText",
+                    json!({ "text": bounded }),
+                    Some(&page_sid),
+                )
+                .await?;
+                Ok(InputDispatchOutcome::Dispatched)
+            }
             RbiClientMessage::Ping { .. } => Ok(InputDispatchOutcome::Ignored),
         }
     }
@@ -775,16 +813,26 @@ impl CdpDriver {
                             .and_then(|info| info.get("type"))
                             .and_then(Value::as_str);
                         let is_page_target = target_type.is_none_or(|t| t == "page");
+                        let is_frame_target =
+                            matches!(target_type, None | Some("page" | "iframe"));
                         let mut is_primary_page = false;
                         if is_page_target {
+                            {
+                                let mut pages = self.page_sessions.lock().await;
+                                if !pages.iter().any(|id| id == child_sid) {
+                                    pages.push(child_sid.to_owned());
+                                }
+                            }
                             let mut guard = self.primary_page_session_id.lock().await;
                             if guard.is_none() {
                                 *guard = Some(child_sid.to_owned());
                                 is_primary_page = true;
                             }
                         }
+                        if is_frame_target {
+                            self.apply_child_target_policies(child_sid, policy).await?;
+                        }
 
-                        self.apply_child_target_policies(child_sid, policy).await?;
                         return Ok(Some(CdpDriverEvent::ChildTargetAttached {
                             session_id: child_sid.to_owned(),
                             is_primary_page,
@@ -796,9 +844,14 @@ impl CdpDriver {
                         .and_then(|p| p.get("sessionId"))
                         .and_then(Value::as_str)
                     {
+                        let fallback_page = {
+                            let mut pages = self.page_sessions.lock().await;
+                            pages.retain(|id| id != detached_sid);
+                            pages.first().cloned()
+                        };
                         let mut guard = self.primary_page_session_id.lock().await;
                         if guard.as_deref() == Some(detached_sid) {
-                            *guard = None;
+                            *guard = fallback_page;
                         }
                     }
                 }

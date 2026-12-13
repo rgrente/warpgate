@@ -1467,3 +1467,109 @@ async fn manager_distinguishes_disconnect_grace_expiry_from_admin_revocation() {
     // Confirm CloseReason is accessible and session transitions cleanly.
     assert_eq!(CloseReason::Disconnected, CloseReason::Disconnected);
 }
+
+#[tokio::test]
+async fn clipboard_paste_and_non_page_worker_target_and_fallback_page_session() {
+    let (transport, mut peer) = ChannelCdpTransport::pair(64);
+    let driver = CdpDriver::new(transport);
+    let meta = test_metadata();
+    let limits = RemoteBrowserSessionLimits::default();
+
+    let copy_only = RemoteBrowserTransferPolicy {
+        clipboard: RemoteBrowserClipboardMode::CopyOnly,
+        upload: false,
+        download: false,
+        print: false,
+    };
+    let paste_only = RemoteBrowserTransferPolicy {
+        clipboard: RemoteBrowserClipboardMode::PasteOnly,
+        upload: false,
+        download: false,
+        print: false,
+    };
+
+    // Attach primary page, secondary page, and a non-page worker target.
+    for (sid, ttype) in [
+        ("page-1", "page"),
+        ("page-2", "page"),
+        ("worker-1", "service_worker"),
+    ] {
+        peer.outbound_events
+            .send(
+                json!({
+                    "method": "Target.attachedToTarget",
+                    "params": {
+                        "sessionId": sid,
+                        "targetInfo": { "targetId": sid, "type": ttype, "url": "https://app.example" }
+                    }
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+    }
+
+    let mut media = AdaptiveMediaController::new(AdaptiveMediaConfig::default(), 1280, 720);
+    let _ = driver.next_event(&paste_only, &meta, &mut media).await.unwrap();
+    let _ = recv_cdp_cmd(&mut peer).await; // Page.enable page-1
+    let _ = recv_cdp_cmd(&mut peer).await; // Page.setInterceptFileChooserDialog page-1
+
+    let _ = driver.next_event(&paste_only, &meta, &mut media).await.unwrap();
+    let _ = recv_cdp_cmd(&mut peer).await; // Page.enable page-2
+    let _ = recv_cdp_cmd(&mut peer).await; // Page.setInterceptFileChooserDialog page-2
+
+    let _ = driver.next_event(&paste_only, &meta, &mut media).await.unwrap();
+    // P2-5: worker-1 must NOT receive Page.enable; primary_page_session_id stays page-1.
+    assert_eq!(driver.primary_page_session_id().await.as_deref(), Some("page-1"));
+
+    // P1-4: CopyOnly blocks ClipboardPaste, PasteOnly dispatches Input.insertText.
+    let paste_msg = RbiClientMessage::ClipboardPaste {
+        text: "hello-rbi".to_owned(),
+    };
+    assert_eq!(
+        driver
+            .dispatch_input(&paste_msg, &copy_only, &limits, &meta)
+            .await
+            .unwrap(),
+        InputDispatchOutcome::TransferBlocked(TransferChannel::Clipboard)
+    );
+    assert_eq!(
+        driver
+            .dispatch_input(&paste_msg, &paste_only, &limits, &meta)
+            .await
+            .unwrap(),
+        InputDispatchOutcome::Dispatched
+    );
+    let insert_cmd = recv_cdp_cmd(&mut peer).await;
+    assert_eq!(insert_cmd["method"], "Input.insertText");
+    assert_eq!(insert_cmd["params"]["text"], "hello-rbi");
+    assert_eq!(insert_cmd["sessionId"], "page-1");
+
+    // P2-5: detaching page-1 promotes page-2 as primary_page_session_id.
+    peer.outbound_events
+        .send(
+            json!({
+                "method": "Target.detachedFromTarget",
+                "params": { "sessionId": "page-1" }
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let _ = driver.set_viewport(800, 600).await;
+    let vp_cmd = recv_cdp_cmd(&mut peer).await;
+    assert_eq!(vp_cmd["sessionId"], "page-1"); // before next_event processes detach
+    // Process detach event via a dummy screencast frame after it so next_event returns
+    peer.outbound_events
+        .send(
+            json!({
+                "method": "Page.screencastFrame",
+                "params": { "data": "AA==", "sessionId": 1, "metadata": {} }
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let _ = driver.next_event(&paste_only, &meta, &mut media).await.unwrap();
+    assert_eq!(driver.primary_page_session_id().await.as_deref(), Some("page-2"));
+}

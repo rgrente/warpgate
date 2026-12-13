@@ -87,6 +87,27 @@ pub const UNCONDITIONALLY_FORBIDDEN_NETS: &[(IpNet, IpBlockReason)] = &[
         )),
         IpBlockReason::Nat64,
     ),
+    // 64:ff9b:1::/48 (RFC 8215 local-use NAT64 prefix)
+    (
+        IpNet::V6(Ipv6Net::new_assert(
+            Ipv6Addr::new(0x0064, 0xff9b, 0x0001, 0, 0, 0, 0, 0),
+            48,
+        )),
+        IpBlockReason::Nat64,
+    ),
+    // 240.0.0.0/4 (IPv4 reserved / limited broadcast 255.255.255.255)
+    (
+        IpNet::V4(Ipv4Net::new_assert(Ipv4Addr::new(240, 0, 0, 0), 4)),
+        IpBlockReason::Unspecified,
+    ),
+    // fec0::/10 (deprecated IPv6 site-local)
+    (
+        IpNet::V6(Ipv6Net::new_assert(
+            Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 0),
+            10,
+        )),
+        IpBlockReason::LinkLocalOrMetadata,
+    ),
     // 224.0.0.0/4 (IPv4 multicast)
     (
         IpNet::V4(Ipv4Net::new_assert(Ipv4Addr::new(224, 0, 0, 0), 4)),

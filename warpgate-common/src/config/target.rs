@@ -838,11 +838,18 @@ impl TargetOptions {
             Self::Http(TargetHTTPOptions { tls, .. })
             | Self::Kubernetes(TargetKubernetesOptions { tls, .. })
             | Self::MySql(TargetMySqlOptions { tls, .. })
-            | Self::Postgres(TargetPostgresOptions { tls, .. })
-            | Self::RemoteBrowser(TargetRemoteBrowserOptions { tls, .. }) => {
+            | Self::Postgres(TargetPostgresOptions { tls, .. }) => {
                 if required {
                     tls.crypto_level = TlsCryptoLevel::PostQuantumOnly;
                 }
+                if tls.crypto_level == TlsCryptoLevel::PostQuantumOnly {
+                    tls.mode = TlsMode::Required;
+                }
+            }
+            Self::RemoteBrowser(TargetRemoteBrowserOptions { tls, .. }) => {
+                // Pass-through CONNECT tunnels cannot enforce PQ key-exchange yet,
+                // so do not auto-upgrade RemoteBrowser to PostQuantumOnly; enforce
+                // TlsMode::Required when explicitly configured.
                 if tls.crypto_level == TlsCryptoLevel::PostQuantumOnly {
                     tls.mode = TlsMode::Required;
                 }

@@ -150,6 +150,9 @@ pub enum RbiClientMessage {
         width: u16,
         height: u16,
     },
+    ClipboardPaste {
+        text: String,
+    },
     Ping {
         #[serde(default)]
         ts: Option<u64>,

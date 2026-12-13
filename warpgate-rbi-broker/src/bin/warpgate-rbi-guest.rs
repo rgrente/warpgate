@@ -7,10 +7,12 @@ use std::time::Duration;
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 use warpgate_rbi_broker::{
-    CdpBridgeOutcome, ChromiumLaunchConfig, DEFAULT_CA_CERT_PATH, DEFAULT_CHROMIUM_GID,
-    DEFAULT_CHROMIUM_UID, DEFAULT_GUEST_PROXY_ADDR, DEFAULT_POLICY_DIR, GuestFsPaths,
-    LoopbackProxyForwarder, UdsEgressDialer, accept_single_shot_handshake_uds_with_stream,
-    bridge_stream_to_cdp_pipe, build_chromium_launch_spec, terminate_child_gracefully,
+    AsyncByteStream, CdpBridgeOutcome, ChromiumLaunchConfig, DEFAULT_CA_CERT_PATH,
+    DEFAULT_CHROMIUM_GID, DEFAULT_CHROMIUM_UID, DEFAULT_GUEST_PROXY_ADDR, DEFAULT_POLICY_DIR,
+    EgressDialer, GuestFsPaths, LoopbackProxyForwarder, UdsEgressDialer, VsockEgressDialer,
+    accept_single_shot_handshake_uds_with_stream,
+    accept_single_shot_handshake_vsock_with_stream, bridge_stream_to_cdp_pipe,
+    build_chromium_launch_spec, terminate_child_gracefully,
 };
 
 const CHILD_TERMINATE_GRACE: Duration = Duration::from_secs(2);
@@ -22,13 +24,13 @@ const BRIDGE_DRAIN_AFTER_CHILD_EXIT: Duration = Duration::from_millis(200);
     about = "In-guest RBI supervisor for Kata microVMs (UID 0 handshake + loopback proxy + UID 1000 Chromium)"
 )]
 struct Cli {
-    /// Control-plane UDS path for the single-shot host-to-guest session handshake.
+    /// Control-plane UDS path or `vsock:<port>` for the single-shot host-to-guest session handshake.
     #[arg(long, default_value = "/run/warpgate-rbi-guest/control.sock")]
-    control_socket: PathBuf,
+    control_socket: String,
 
-    /// Host egress UDS/vsock bridge path that loopback 127.0.0.1:3128 streams are forwarded to.
+    /// Host egress UDS path or `vsock:<port>` that loopback 127.0.0.1:3128 streams are forwarded to.
     #[arg(long, default_value = "/run/warpgate-rbi-guest/egress.sock")]
-    egress_socket: PathBuf,
+    egress_socket: String,
 
     /// Loopback proxy bind address (must be 127.0.0.1:<port>, default 127.0.0.1:3128).
     #[arg(long, default_value_t = DEFAULT_GUEST_PROXY_ADDR)]
@@ -77,11 +79,34 @@ async fn main() -> ExitCode {
     // 1. Single-shot control-plane handshake as UID 0 (writes 0755/0644 policy + trust store),
     //    keeping the accepted control stream open for the Chromium `--remote-debugging-pipe` bridge.
     let handshake_res = tokio::select! {
-        res = accept_single_shot_handshake_uds_with_stream(
-            &cli.control_socket,
-            &fs_paths,
-            cli.proxy_addr,
-        ) => res,
+        res = async {
+            if let Some(raw_port) = cli.control_socket.strip_prefix("vsock:") {
+                let port: u32 = raw_port.parse().map_err(|e| {
+                    warpgate_rbi_broker::BrokerError::GuestConfig(format!(
+                        "invalid vsock control port '{raw_port}': {e}"
+                    ))
+                })?;
+                let (cfg, ack, stream) = accept_single_shot_handshake_vsock_with_stream(
+                    port,
+                    &fs_paths,
+                    cli.proxy_addr,
+                )
+                .await?;
+                Ok::<_, warpgate_rbi_broker::BrokerError>((
+                    cfg,
+                    ack,
+                    Box::new(stream) as Box<dyn AsyncByteStream>,
+                ))
+            } else {
+                let (cfg, ack, stream) = accept_single_shot_handshake_uds_with_stream(
+                    PathBuf::from(&cli.control_socket).as_path(),
+                    &fs_paths,
+                    cli.proxy_addr,
+                )
+                .await?;
+                Ok((cfg, ack, Box::new(stream) as Box<dyn AsyncByteStream>))
+            }
+        } => res,
         sig_res = wait_for_termination_signal() => {
             match sig_res {
                 Ok(()) => {
@@ -111,7 +136,18 @@ async fn main() -> ExitCode {
     );
 
     // 2. Bind loopback 127.0.0.1:3128 proxy forwarder to the host egress channel.
-    let dialer = Arc::new(UdsEgressDialer::new(cli.egress_socket));
+    let dialer: Arc<dyn EgressDialer> = if let Some(raw_port) = cli.egress_socket.strip_prefix("vsock:") {
+        let port: u32 = match raw_port.parse() {
+            Ok(port) => port,
+            Err(err) => {
+                tracing::error!(error = %err, "Invalid vsock egress port");
+                return ExitCode::FAILURE;
+            }
+        };
+        Arc::new(VsockEgressDialer::new(port))
+    } else {
+        Arc::new(UdsEgressDialer::new(PathBuf::from(&cli.egress_socket)))
+    };
     let forwarder = match LoopbackProxyForwarder::new(cli.proxy_addr, dialer) {
         Ok(fwd) => fwd,
         Err(err) => {

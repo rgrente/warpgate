@@ -25,6 +25,7 @@ use uuid::Uuid;
 
 use crate::error::BrokerError;
 use crate::protocol::{read_frame, write_frame};
+use crate::vsock::{VMADDR_CID_ANY, VMADDR_CID_HOST, VsockListener, VsockStream};
 
 /// Default managed Chromium policy directory on UID-0-only tmpfs.
 pub const DEFAULT_POLICY_DIR: &str = "/etc/chromium/policies/managed";
@@ -395,6 +396,22 @@ pub async fn accept_single_shot_handshake_uds(
     Ok((config, ack))
 }
 
+/// Accepts EXACTLY ONE control-plane handshake over `AF_VSOCK` (`VMADDR_CID_ANY`, `port`),
+/// writes policy/trust files, sends `GuestHandshakeAck`, closes the listener so no second
+/// handshake can ever occur, and returns the accepted `VsockStream` still open for the
+/// `--remote-debugging-pipe` bridge.
+pub async fn accept_single_shot_handshake_vsock_with_stream(
+    port: u32,
+    paths: &GuestFsPaths,
+    proxy_addr: SocketAddr,
+) -> Result<(GuestSessionConfig, GuestHandshakeAck, VsockStream), BrokerError> {
+    let listener = VsockListener::bind(VMADDR_CID_ANY, port)?;
+    let (mut stream, _peer_cid) = listener.accept().await?;
+    let (config, ack) = handle_single_shot_handshake_stream(&mut stream, paths, proxy_addr).await?;
+    drop(listener);
+    Ok((config, ack, stream))
+}
+
 /// Validates that `addr` is exclusively IPv4 loopback (`127.0.0.1`).
 pub fn validate_loopback_proxy_addr(addr: SocketAddr) -> Result<(), BrokerError> {
     if addr.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) {
@@ -431,6 +448,30 @@ impl UdsEgressDialer {
 impl EgressDialer for UdsEgressDialer {
     async fn connect(&self) -> Result<Box<dyn AsyncByteStream>, BrokerError> {
         let stream = UnixStream::connect(&self.path).await?;
+        Ok(Box::new(stream))
+    }
+}
+
+/// `EgressDialer` implementation connecting to the host over `AF_VSOCK` (`VMADDR_CID_HOST`).
+#[derive(Debug, Clone, Copy)]
+pub struct VsockEgressDialer {
+    cid: u32,
+    port: u32,
+}
+
+impl VsockEgressDialer {
+    pub const fn new(port: u32) -> Self {
+        Self {
+            cid: VMADDR_CID_HOST,
+            port,
+        }
+    }
+}
+
+#[async_trait]
+impl EgressDialer for VsockEgressDialer {
+    async fn connect(&self) -> Result<Box<dyn AsyncByteStream>, BrokerError> {
+        let stream = VsockStream::connect(self.cid, self.port).await?;
         Ok(Box::new(stream))
     }
 }
@@ -600,9 +641,10 @@ impl ChromiumLaunchSpec {
     }
 
     /// Spawns Chromium with its `--remote-debugging-pipe` FDs 3 (read) and 4 (write) wired to
-    /// async Tokio pipes owned by the guest supervisor.
+    /// async Tokio pipes owned by the guest supervisor, and installs a seccomp-BPF filter
+    /// denying `socket(AF_VSOCK, ...)`, `io_uring_*`, `ptrace`, and `process_vm_*` on the child.
     pub fn spawn_with_cdp_pipe(&self) -> Result<SpawnedCdpChild, BrokerError> {
-        spawn_command_with_cdp_pipe(self.to_std_command())
+        spawn_command_with_cdp_pipe_inner(self.to_std_command(), true)
     }
 }
 
@@ -629,7 +671,14 @@ pub enum CdpBridgeOutcome {
 ///
 /// The parent's ends are immediately wrapped in non-blocking Tokio Unix pipes via safe
 /// `OwnedFd` conversions, and the child's ends are closed in the parent immediately after spawn.
-pub fn spawn_command_with_cdp_pipe(mut cmd: StdCommand) -> Result<SpawnedCdpChild, BrokerError> {
+pub fn spawn_command_with_cdp_pipe(cmd: StdCommand) -> Result<SpawnedCdpChild, BrokerError> {
+    spawn_command_with_cdp_pipe_inner(cmd, false)
+}
+
+fn spawn_command_with_cdp_pipe_inner(
+    mut cmd: StdCommand,
+    apply_chromium_seccomp: bool,
+) -> Result<SpawnedCdpChild, BrokerError> {
     let (to_child_rx, to_child_tx) = std::io::pipe()?;
     let (from_child_rx, from_child_tx) = std::io::pipe()?;
 
@@ -641,12 +690,17 @@ pub fn spawn_command_with_cdp_pipe(mut cmd: StdCommand) -> Result<SpawnedCdpChil
     let raw_child_read: RawFd = to_child_rx.as_raw_fd();
     let raw_child_write: RawFd = from_child_tx.as_raw_fd();
 
-    // Wire `raw_child_read` -> FD 3 and `raw_child_write` -> FD 4 in the forked child before exec.
-    // Linux/Rust std has no safe API for inheriting arbitrary FDs > 2 without invoking a shell, so
-    // we isolate the minimal async-signal-safe `fcntl`/`dup2` sequence here.
+    // Wire `raw_child_read` -> FD 3 and `raw_child_write` -> FD 4 in the forked child before exec,
+    // and optionally install the Chromium seccomp-BPF filter denying AF_VSOCK.
     #[allow(unsafe_code)]
     unsafe {
-        cmd.pre_exec(move || wire_child_cdp_fds(raw_child_read, raw_child_write));
+        cmd.pre_exec(move || {
+            wire_child_cdp_fds(raw_child_read, raw_child_write)?;
+            if apply_chromium_seccomp {
+                install_chromium_seccomp_filter()?;
+            }
+            Ok(())
+        });
     }
 
     let child = tokio::process::Command::from(cmd).spawn()?;
@@ -715,6 +769,96 @@ fn install_inherited_fd(src: RawFd, dst: RawFd) -> std::io::Result<()> {
             Err(err) => return Err(errno_to_io(err)),
         }
     }
+}
+
+/// Builds a classic BPF filter (`Vec<libc::sock_filter>`) for Chromium's child process that
+/// denies `socket(AF_VSOCK, ...)`, `io_uring_setup`, `io_uring_enter`, `io_uring_register`,
+/// `ptrace`, `process_vm_readv`, and `process_vm_writev` with `SECCOMP_RET_ERRNO | EPERM`.
+pub fn build_chromium_seccomp_bpf() -> Vec<libc::sock_filter> {
+    const BPF_LD: u16 = 0x00;
+    const BPF_W: u16 = 0x00;
+    const BPF_ABS: u16 = 0x20;
+    const BPF_JMP: u16 = 0x05;
+    const BPF_JEQ: u16 = 0x10;
+    const BPF_K: u16 = 0x00;
+    const BPF_RET: u16 = 0x06;
+
+    const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+    const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0000 | (libc::EPERM as u32);
+
+    #[cfg(target_arch = "x86_64")]
+    const AUDIT_ARCH: u32 = 0xc000_003e;
+    #[cfg(target_arch = "aarch64")]
+    const AUDIT_ARCH: u32 = 0xc000_00b7;
+
+    let insn = |code: u16, jt: u8, jf: u8, k: u32| libc::sock_filter { code, jt, jf, k };
+
+    let sys_socket = libc::SYS_socket as u32;
+    let sys_ptrace = libc::SYS_ptrace as u32;
+    let sys_process_vm_readv = libc::SYS_process_vm_readv as u32;
+    let sys_process_vm_writev = libc::SYS_process_vm_writev as u32;
+    let sys_io_uring_setup = libc::SYS_io_uring_setup as u32;
+    let sys_io_uring_enter = libc::SYS_io_uring_enter as u32;
+    let sys_io_uring_register = libc::SYS_io_uring_register as u32;
+    let af_vsock = libc::AF_VSOCK as u32;
+
+    vec![
+        // 0: load seccomp_data.arch (offset 4)
+        insn(BPF_LD | BPF_W | BPF_ABS, 0, 0, 4),
+        // 1: verify expected arch; else jump to deny (offset 13 -> +11)
+        insn(BPF_JMP | BPF_JEQ | BPF_K, 1, 0, AUDIT_ARCH),
+        // 2: deny mismatched arch
+        insn(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO_EPERM),
+        // 3: load seccomp_data.nr (offset 0)
+        insn(BPF_LD | BPF_W | BPF_ABS, 0, 0, 0),
+        // 4: if nr == SYS_socket -> jump to 11 (+6)
+        insn(BPF_JMP | BPF_JEQ | BPF_K, 6, 0, sys_socket),
+        // 5: if nr == SYS_ptrace -> deny (13, +7)
+        insn(BPF_JMP | BPF_JEQ | BPF_K, 7, 0, sys_ptrace),
+        // 6: if nr == SYS_process_vm_readv -> deny (13, +6)
+        insn(BPF_JMP | BPF_JEQ | BPF_K, 6, 0, sys_process_vm_readv),
+        // 7: if nr == SYS_process_vm_writev -> deny (13, +5)
+        insn(BPF_JMP | BPF_JEQ | BPF_K, 5, 0, sys_process_vm_writev),
+        // 8: if nr == SYS_io_uring_setup -> deny (13, +4)
+        insn(BPF_JMP | BPF_JEQ | BPF_K, 4, 0, sys_io_uring_setup),
+        // 9: if nr == SYS_io_uring_enter -> deny (13, +3)
+        insn(BPF_JMP | BPF_JEQ | BPF_K, 3, 0, sys_io_uring_enter),
+        // 10: if nr == SYS_io_uring_register -> deny (13, +2)
+        insn(BPF_JMP | BPF_JEQ | BPF_K, 2, 0, sys_io_uring_register),
+        // 11: allow all other syscalls -> 14 (+2)
+        insn(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW),
+        // 12: socket() check — load args[0] low 32 bits (offset 16 = domain)
+        insn(BPF_LD | BPF_W | BPF_ABS, 0, 0, 16),
+        // 13: if domain == AF_VSOCK -> deny (14, +0), else allow (15, +1)
+        insn(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, af_vsock),
+        // 14: deny
+        insn(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO_EPERM),
+        // 15: allow
+        insn(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW),
+    ]
+}
+
+#[allow(unsafe_code)]
+fn install_chromium_seccomp_filter() -> std::io::Result<()> {
+    let mut filter = build_chromium_seccomp_bpf();
+    let prog = libc::sock_fprog {
+        len: filter.len() as u16,
+        filter: filter.as_mut_ptr(),
+    };
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if unsafe {
+        libc::prctl(
+            libc::PR_SET_SECCOMP,
+            libc::SECCOMP_MODE_FILTER,
+            &raw const prog,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Bridges an open host control/vsock stream bidirectionally to Chromium's `--remote-debugging-pipe`

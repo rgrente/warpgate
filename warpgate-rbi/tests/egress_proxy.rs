@@ -1784,3 +1784,51 @@ async fn uds_shutdown_tears_down_active_connect_tunnel_and_enforces_concurrency_
 
     assert!(!uds_path.exists(), "socket file must be removed after shutdown");
 }
+
+#[tokio::test]
+async fn ip_filter_blocks_additional_reserved_ranges_and_tls_mode_required_rejects_http() {
+    // P2-2: RFC 8215 NAT64 (64:ff9b:1::/48), IPv4 reserved (240.0.0.0/4), IPv6 site-local (fec0::/10)
+    assert_eq!(
+        check_ip("64:ff9b:1::1".parse().unwrap(), true, &[])
+            .unwrap_err()
+            .1,
+        IpBlockReason::Nat64
+    );
+    assert_eq!(
+        check_ip("240.0.0.1".parse().unwrap(), true, &[])
+            .unwrap_err()
+            .1,
+        IpBlockReason::Unspecified
+    );
+    assert_eq!(
+        check_ip("fec0::1".parse().unwrap(), true, &[])
+            .unwrap_err()
+            .1,
+        IpBlockReason::LinkLocalOrMetadata
+    );
+
+    // P1-3: TlsMode::Required rejects plaintext HTTP even for an allowlisted origin
+    let mut opts = TargetRemoteBrowserOptions {
+        url: "http://app.example.com/".to_owned(),
+        allowed_origins: vec!["http://app.example.com".to_owned()],
+        ..Default::default()
+    };
+    opts.tls.mode = warpgate_tls::TlsMode::Required;
+    let policy = EgressPolicy::from_target_options(&opts, test_session()).unwrap();
+    let proxy = Arc::new(EgressProxy::new(policy).unwrap());
+    let (mut client, server) = tokio::io::duplex(4096);
+    tokio::spawn(async move {
+        let _ = proxy.handle_stream(server).await;
+    });
+    client
+        .write_all(b"GET http://app.example.com/ HTTP/1.1\r\nHost: app.example.com\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp = Vec::new();
+    client.read_to_end(&mut resp).await.unwrap();
+    let resp_str = String::from_utf8_lossy(&resp);
+    assert!(
+        resp_str.starts_with("HTTP/1.1 403 Forbidden"),
+        "expected 403 when tls.mode is Required on HTTP, got {resp_str}"
+    );
+}

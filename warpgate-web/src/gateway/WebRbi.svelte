@@ -167,8 +167,9 @@
         if (!sessionId) {
             return
         }
+        const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:'
         ws = new ReconnectingWebSocket({
-            url: `wss://${location.host}/@warpgate/api/web-rbi/sessions/${sessionId}/stream`,
+            url: `${wsProto}//${location.host}/@warpgate/api/web-rbi/sessions/${sessionId}/stream`,
             onOpen: () => {
                 if (pingTimer) {
                     clearInterval(pingTimer)
@@ -383,6 +384,21 @@
         })
     }
 
+    function onPaste(e: ClipboardEvent) {
+        if (!connected) {
+            return
+        }
+        const text = e.clipboardData?.getData('text/plain')
+        if (!text) {
+            return
+        }
+        e.preventDefault()
+        send({
+            type: 'clipboard_paste',
+            text,
+        })
+    }
+
     function toggleFullscreen() {
         if (document.fullscreenElement) {
             void document.exitFullscreen()
@@ -491,6 +507,7 @@
 <svelte:window
     onkeydown={e => onKey(e, true)}
     onkeyup={e => onKey(e, false)}
+    onpaste={onPaste}
 />
 <svelte:document
     onfullscreenchange={() => (isFullscreen = !!document.fullscreenElement)}

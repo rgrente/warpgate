@@ -11127,6 +11127,7 @@ dependencies = [
  "http",
  "httparse",
  "ipnet",
+ "libc",
  "poem",
  "rcgen",
  "rustls",
@@ -11160,6 +11161,7 @@ version = "0.32.0"
 dependencies = [
  "async-trait",
  "clap",
+ "libc",
  "nix 0.31.4",
  "serde",
  "serde_json",

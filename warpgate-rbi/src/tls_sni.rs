@@ -73,9 +73,21 @@ pub async fn peek_client_hello<S: AsyncRead + Unpin>(
     max_bytes: usize,
     timeout: Duration,
 ) -> Result<PeekedClientHello, TlsPeekError> {
+    peek_client_hello_with_sni_policy(stream, initial_bytes, max_bytes, timeout, true).await
+}
+
+/// Reads and parses the initial TLS ClientHello from `stream`, optionally allowing
+/// missing SNI (for IP-literal HTTPS targets per RFC 6066).
+pub async fn peek_client_hello_with_sni_policy<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    initial_bytes: Vec<u8>,
+    max_bytes: usize,
+    timeout: Duration,
+    require_sni: bool,
+) -> Result<PeekedClientHello, TlsPeekError> {
     tokio::time::timeout(
         timeout,
-        peek_client_hello_inner(stream, initial_bytes, max_bytes),
+        peek_client_hello_inner(stream, initial_bytes, max_bytes, require_sni),
     )
     .await
     .map_err(|_| TlsPeekError::Timeout)?
@@ -85,6 +97,7 @@ async fn peek_client_hello_inner<S: AsyncRead + Unpin>(
     stream: &mut S,
     mut raw_bytes: Vec<u8>,
     max_bytes: usize,
+    require_sni: bool,
 ) -> Result<PeekedClientHello, TlsPeekError> {
     if raw_bytes.len() > max_bytes {
         return Err(TlsPeekError::ClientHelloTooLarge { max_bytes });
@@ -157,7 +170,7 @@ async fn peek_client_hello_inner<S: AsyncRead + Unpin>(
             let client_hello_msg = handshake_buf
                 .get(..total)
                 .ok_or(TlsPeekError::InvalidClientHello("handshake length mismatch"))?;
-            let server_name = parse_client_hello_sni(client_hello_msg)?;
+            let server_name = parse_client_hello_sni_with_policy(client_hello_msg, require_sni)?;
             return Ok(PeekedClientHello {
                 server_name,
                 raw_bytes,
@@ -212,6 +225,13 @@ async fn read_at_least<S: AsyncRead + Unpin>(
 /// Parses a complete TLS Handshake ClientHello message (including the 4-byte
 /// handshake header) and extracts the RFC 6066 SNI `host_name`.
 pub fn parse_client_hello_sni(handshake_msg: &[u8]) -> Result<String, TlsPeekError> {
+    parse_client_hello_sni_with_policy(handshake_msg, true)
+}
+
+fn parse_client_hello_sni_with_policy(
+    handshake_msg: &[u8],
+    require_sni: bool,
+) -> Result<String, TlsPeekError> {
     let mut cursor = ByteCursor::new(handshake_msg);
 
     let hs_type = cursor.read_u8()?;
@@ -261,7 +281,11 @@ pub fn parse_client_hello_sni(handshake_msg: &[u8]) -> Result<String, TlsPeekErr
 
     // Extensions are optional in TLS 1.2, so absence means missing SNI.
     if body.is_empty() {
-        return Err(TlsPeekError::MissingSni);
+        return if require_sni {
+            Err(TlsPeekError::MissingSni)
+        } else {
+            Ok(String::new())
+        };
     }
 
     let extensions_len = usize::from(body.read_u16()?);
@@ -290,7 +314,11 @@ pub fn parse_client_hello_sni(handshake_msg: &[u8]) -> Result<String, TlsPeekErr
         }
     }
 
-    found_sni.ok_or(TlsPeekError::MissingSni)
+    if require_sni {
+        found_sni.ok_or(TlsPeekError::MissingSni)
+    } else {
+        Ok(found_sni.unwrap_or_default())
+    }
 }
 
 fn parse_sni_extension(ext_data: &[u8]) -> Result<Option<String>, TlsPeekError> {

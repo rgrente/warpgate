@@ -1,14 +1,15 @@
 use std::fs;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::ops::Deref;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures::future::BoxFuture;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -20,8 +21,8 @@ use warpgate_common::{
 use warpgate_core::{AdmittedTarget, Services, TargetAuthorization};
 use warpgate_db_entities::Target::TargetKind;
 use warpgate_rbi_broker::{
-    BrokerClient, GuestClipboardMode, GuestHandshakeAck, GuestSessionConfig, GuestTransferPolicy,
-    SessionProfile, read_frame, write_frame,
+    BrokerClient, DEFAULT_CONTROL_VSOCK_PORT, GuestClipboardMode, GuestHandshakeAck,
+    GuestSessionConfig, GuestTransferPolicy, SessionProfile, read_frame, write_frame,
 };
 use warpgate_web_clients_common::{
     ClientManager, LiveSessionPhase, register_provisional_web_client_session,
@@ -50,19 +51,24 @@ pub const DEFAULT_MAX_SESSIONS_PER_USER: usize = 4;
 /// Default maximum concurrent RBI sessions across all users on one Warpgate node.
 pub const DEFAULT_MAX_TOTAL_SESSIONS: usize = 32;
 /// Default Unix domain socket path for `warpgate-rbi-broker`.
-pub const DEFAULT_BROKER_SOCKET_PATH: &str = "/run/warpgate-rbi-broker/broker.sock";
+pub const DEFAULT_BROKER_SOCKET_PATH: &str = "/run/warpgate-rbi/broker.sock";
 /// Default directory for per-session host egress Unix domain sockets.
 pub const DEFAULT_EGRESS_SOCKET_DIR: &str = "/run/warpgate-rbi/egress";
 /// Environment variable overriding `DEFAULT_BROKER_SOCKET_PATH`.
 pub const ENV_BROKER_SOCKET_PATH: &str = "WARPGATE_RBI_BROKER_SOCKET";
 /// Environment variable overriding `DEFAULT_EGRESS_SOCKET_DIR`.
 pub const ENV_EGRESS_SOCKET_DIR: &str = "WARPGATE_RBI_EGRESS_DIR";
+/// Environment variable supplying additional host management IPs (comma-separated).
+pub const ENV_MANAGEMENT_IPS: &str = "WARPGATE_RBI_MANAGEMENT_IPS";
+/// Bounded timeout for sandbox spawn + single-shot guest handshake.
+pub const SANDBOX_LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Configuration for [`RbiClientManager`].
 #[derive(Debug, Clone)]
 pub struct RbiManagerConfig {
     pub broker_socket_path: PathBuf,
     pub egress_socket_dir: PathBuf,
+    pub host_management_ips: Vec<IpAddr>,
     pub profile: SessionProfile,
     pub max_sessions_per_user: usize,
     pub max_total_sessions: usize,
@@ -78,6 +84,7 @@ impl Default for RbiManagerConfig {
         Self {
             broker_socket_path: PathBuf::from(DEFAULT_BROKER_SOCKET_PATH),
             egress_socket_dir: PathBuf::from(DEFAULT_EGRESS_SOCKET_DIR),
+            host_management_ips: collect_local_host_management_ips(),
             profile: SessionProfile::Standard,
             max_sessions_per_user: DEFAULT_MAX_SESSIONS_PER_USER,
             max_total_sessions: DEFAULT_MAX_TOTAL_SESSIONS,
@@ -90,8 +97,8 @@ impl Default for RbiManagerConfig {
 }
 
 impl RbiManagerConfig {
-    /// Builds configuration reading optional `WARPGATE_RBI_BROKER_SOCKET` and
-    /// `WARPGATE_RBI_EGRESS_DIR` environment variables.
+    /// Builds configuration reading optional `WARPGATE_RBI_BROKER_SOCKET`,
+    /// `WARPGATE_RBI_EGRESS_DIR`, and `WARPGATE_RBI_MANAGEMENT_CIDRS` environment variables.
     pub fn from_env() -> Self {
         let mut cfg = Self::default();
         if let Ok(path) = std::env::var(ENV_BROKER_SOCKET_PATH)
@@ -104,8 +111,62 @@ impl RbiManagerConfig {
         {
             cfg.egress_socket_dir = PathBuf::from(dir);
         }
+        if let Ok(ips) = std::env::var(ENV_MANAGEMENT_IPS) {
+            for entry in ips.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if let Ok(ip) = entry.parse::<IpAddr>() {
+                    let canonical = ip.to_canonical();
+                    if !cfg.host_management_ips.contains(&canonical) {
+                        cfg.host_management_ips.push(canonical);
+                    }
+                }
+            }
+        }
         cfg
     }
+}
+
+/// Collects local non-loopback interface IP addresses on the Warpgate host
+/// so `EgressPolicy` unconditionally blocks access to the host's own management/LAN IPs
+/// even when `allow_private_egress = true`.
+pub fn collect_local_host_management_ips() -> Vec<IpAddr> {
+    let mut ips = Vec::new();
+    #[cfg(unix)]
+    #[allow(unsafe_code)]
+    unsafe {
+        let mut ifaddrs: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&raw mut ifaddrs) == 0 {
+            let mut cur = ifaddrs;
+            while !cur.is_null() {
+                let ifa = &*cur;
+                if !ifa.ifa_addr.is_null() {
+                    let family = i32::from((*ifa.ifa_addr).sa_family);
+                    let ip_opt = if family == libc::AF_INET {
+                        let sin = &*(ifa.ifa_addr.cast::<libc::sockaddr_in>());
+                        Some(IpAddr::V4(std::net::Ipv4Addr::from(u32::from_be(
+                            sin.sin_addr.s_addr,
+                        ))))
+                    } else if family == libc::AF_INET6 {
+                        let sin6 = &*(ifa.ifa_addr.cast::<libc::sockaddr_in6>());
+                        Some(IpAddr::V6(std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr)))
+                    } else {
+                        None
+                    };
+                    if let Some(ip) = ip_opt {
+                        let canonical = ip.to_canonical();
+                        if !canonical.is_loopback()
+                            && !canonical.is_unspecified()
+                            && !ips.contains(&canonical)
+                        {
+                            ips.push(canonical);
+                        }
+                    }
+                }
+                cur = ifa.ifa_next;
+            }
+            libc::freeifaddrs(ifaddrs);
+        }
+    }
+    ips
 }
 
 /// Converts Warpgate's `TargetRemoteBrowserOptions` into the guest supervisor's
@@ -193,6 +254,7 @@ pub struct BrokerSandboxLauncher {
     broker: BrokerClient,
     egress_socket_dir: PathBuf,
     profile: SessionProfile,
+    host_management_ips: Vec<IpAddr>,
 }
 
 impl BrokerSandboxLauncher {
@@ -205,7 +267,13 @@ impl BrokerSandboxLauncher {
             broker: BrokerClient::new(broker_socket_path),
             egress_socket_dir: egress_socket_dir.into(),
             profile,
+            host_management_ips: collect_local_host_management_ips(),
         }
+    }
+
+    pub fn with_host_management_ips(mut self, host_management_ips: Vec<IpAddr>) -> Self {
+        self.host_management_ips = host_management_ips;
+        self
     }
 }
 
@@ -218,7 +286,8 @@ impl RbiSandboxLauncher for BrokerSandboxLauncher {
         metadata: &SessionMetadata,
         viewport: (u16, u16),
     ) -> Result<RbiSandboxInstance, RbiError> {
-        let policy = EgressPolicy::from_target_options(options, metadata.clone())?;
+        let policy = EgressPolicy::from_target_options(options, metadata.clone())?
+            .with_host_management_ips(self.host_management_ips.clone());
         let proxy = EgressProxy::new(policy)?;
 
         let mut custom_ca_parts: Vec<String> = Vec::new();
@@ -247,22 +316,46 @@ impl RbiSandboxLauncher for BrokerSandboxLauncher {
         let egress_handle = UdsEgressListener::bind(&egress_socket_path, Arc::new(proxy))?.spawn();
 
         let broker = self.broker.clone();
-        let spawned = match broker.spawn_session(session_id, self.profile).await {
-            Ok(info) => info,
-            Err(err) => {
+        let spawned = match tokio::time::timeout(
+            SANDBOX_LAUNCH_TIMEOUT,
+            broker.spawn_session(session_id, self.profile),
+        )
+        .await
+        {
+            Ok(Ok(info)) => info,
+            Ok(Err(err)) => {
                 egress_handle.shutdown().await;
                 return Err(RbiError::Broker(err));
+            }
+            Err(_) => {
+                let _ = broker.destroy_session(session_id).await;
+                egress_handle.shutdown().await;
+                return Err(RbiError::Handshake(
+                    "timed out waiting for broker spawn_session".to_owned(),
+                ));
             }
         };
 
         // Single-shot host-to-guest control handshake over the broker's vsock UDS channel.
         let guest_cfg = build_guest_session_config(session_id, options, viewport, custom_ca_pem);
-        let cdp_stream = match perform_guest_handshake(&spawned.vsock_uds_path, &guest_cfg).await {
-            Ok(stream) => stream,
-            Err(err) => {
+        let cdp_stream = match tokio::time::timeout(
+            SANDBOX_LAUNCH_TIMEOUT,
+            perform_guest_handshake(&spawned.vsock_uds_path, &guest_cfg),
+        )
+        .await
+        {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(err)) => {
                 let _ = broker.destroy_session(session_id).await;
                 egress_handle.shutdown().await;
                 return Err(err);
+            }
+            Err(_) => {
+                let _ = broker.destroy_session(session_id).await;
+                egress_handle.shutdown().await;
+                return Err(RbiError::Handshake(
+                    "timed out waiting for guest control handshake".to_owned(),
+                ));
             }
         };
 
@@ -284,13 +377,37 @@ impl RbiSandboxLauncher for BrokerSandboxLauncher {
     }
 }
 
+fn is_kata_hvsock_path(path: &Path) -> bool {
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    canonical.file_name().and_then(|n| n.to_str()) == Some("kata.hvsock")
+}
+
 async fn perform_guest_handshake(
-    vsock_uds_path: &std::path::Path,
+    vsock_uds_path: &Path,
     guest_cfg: &GuestSessionConfig,
 ) -> Result<UnixStream, RbiError> {
     let mut stream = UnixStream::connect(vsock_uds_path)
         .await
         .map_err(|e| RbiError::Handshake(format!("failed to connect to guest control socket: {e}")))?;
+
+    if is_kata_hvsock_path(vsock_uds_path) {
+        let connect_cmd = format!("CONNECT {DEFAULT_CONTROL_VSOCK_PORT}\n");
+        stream.write_all(connect_cmd.as_bytes()).await.map_err(|e| {
+            RbiError::Handshake(format!("failed to send Kata hvsock CONNECT: {e}"))
+        })?;
+        let mut reader = BufReader::new(&mut stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.map_err(|e| {
+            RbiError::Handshake(format!("failed to read Kata hvsock CONNECT response: {e}"))
+        })?;
+        if !line.starts_with("OK ") {
+            return Err(RbiError::Handshake(format!(
+                "unexpected Kata hvsock CONNECT response: {}",
+                line.trim()
+            )));
+        }
+    }
+
     write_frame(&mut stream, guest_cfg)
         .await
         .map_err(|e| RbiError::Handshake(format!("failed to send guest session config: {e}")))?;
@@ -341,11 +458,14 @@ impl RbiClientManager {
     }
 
     pub fn with_config(config: RbiManagerConfig) -> Self {
-        let launcher = Arc::new(BrokerSandboxLauncher::new(
-            config.broker_socket_path.clone(),
-            config.egress_socket_dir.clone(),
-            config.profile,
-        ));
+        let launcher = Arc::new(
+            BrokerSandboxLauncher::new(
+                config.broker_socket_path.clone(),
+                config.egress_socket_dir.clone(),
+                config.profile,
+            )
+            .with_host_management_ips(config.host_management_ips.clone()),
+        );
         Self::with_launcher(config, launcher)
     }
 
@@ -491,23 +611,34 @@ async fn drive_admitted_session(
     let initial_req = requested_viewport.unwrap_or((1280, 720));
     let initial_viewport = clamp_viewport(initial_req.0, initial_req.1, &options.session_limits);
 
-    let sandbox = match launcher
-        .launch(session.id().0, &options, &metadata, initial_viewport)
-        .await
-    {
-        Ok(s) => s,
-        Err(err) => {
-            warn!(
-                session_id = %target_session_id,
-                error = %err,
-                "Failed to launch RBI sandbox"
-            );
+    let cancel = session.cancellation();
+    let sandbox = tokio::select! {
+        res = launcher.launch(session.id().0, &options, &metadata, initial_viewport) => match res {
+            Ok(s) => s,
+            Err(err) => {
+                warn!(
+                    session_id = %target_session_id,
+                    error = %err,
+                    "Failed to launch RBI sandbox"
+                );
+                emit_session_closed(
+                    &metadata,
+                    SessionCloseReason::Error,
+                    started_at.elapsed().as_secs(),
+                );
+                return Err(err);
+            }
+        },
+        () = cancel.cancelled() => {
+            emit_session_revoked(&metadata, SessionRevokeReason::AdminRevoked);
             emit_session_closed(
                 &metadata,
-                SessionCloseReason::Error,
+                SessionCloseReason::Revoked,
                 started_at.elapsed().as_secs(),
             );
-            return Err(err);
+            return Err(RbiError::Handshake(
+                "session cancelled during sandbox launch".to_owned(),
+            ));
         }
     };
 

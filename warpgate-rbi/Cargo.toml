@@ -33,6 +33,9 @@ warpgate-rbi-broker = { path = "../warpgate-rbi-broker" }
 warpgate-tls = { path = "../warpgate-tls" }
 warpgate-web-clients-common = { path = "../warpgate-web-clients-common" }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 poem = { workspace = true, features = ["test"] }
 sea-orm = { workspace = true, features = ["sqlx-sqlite"] }

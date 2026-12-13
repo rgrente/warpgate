@@ -22,6 +22,7 @@ use crate::protocol::{
     read_frame, write_frame,
 };
 use crate::runtime::{ContainerRuntime, RuntimeSpawnSpec, container_id_for_session};
+use crate::vsock::DEFAULT_EGRESS_VSOCK_PORT;
 
 /// Default maximum lease TTL for an RBI sandbox session (4 hours).
 pub const DEFAULT_MAX_LEASE_TTL: Duration = Duration::from_secs(4 * 60 * 60);
@@ -81,6 +82,8 @@ pub struct BrokerService {
     cgroup: CgroupManager,
     runtime: Arc<dyn ContainerRuntime>,
     leases: Mutex<HashMap<Uuid, SessionLease>>,
+    egress_socket_dir: PathBuf,
+    egress_bridges: Mutex<HashMap<Uuid, (PathBuf, JoinHandle<()>)>>,
 }
 
 impl BrokerService {
@@ -90,12 +93,26 @@ impl BrokerService {
         cgroup: CgroupManager,
         runtime: Arc<dyn ContainerRuntime>,
     ) -> Self {
+        let egress_socket_dir = std::env::var("WARPGATE_RBI_EGRESS_DIR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/run/warpgate-rbi/egress"));
         Self {
             config,
             cgroup,
             runtime,
             leases: Mutex::new(HashMap::new()),
+            egress_socket_dir,
+            egress_bridges: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Overrides the host directory where Warpgate binds `rbi-egress-<session_id>.sock`
+    /// for Kata hybrid-vsock egress bridging.
+    pub fn with_egress_socket_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.egress_socket_dir = dir.into();
+        self
     }
 
     /// Returns the broker's configuration.
@@ -177,8 +194,28 @@ impl BrokerService {
         let mut leases = self.leases.lock().await;
         if let Some(lease) = leases.get_mut(&session_id) {
             lease.state = SessionState::Running;
-            lease.vsock_uds_path = task_info.vsock_uds_path;
-            return Ok(lease.to_info());
+            lease.vsock_uds_path = task_info.vsock_uds_path.clone();
+            let info = lease.to_info();
+            drop(leases);
+
+            if let Some(kata_hvsock) = resolve_kata_hvsock_target(&task_info.vsock_uds_path) {
+                let bridge_path = PathBuf::from(format!(
+                    "{}_{}",
+                    kata_hvsock.display(),
+                    DEFAULT_EGRESS_VSOCK_PORT
+                ));
+                let target_egress = self
+                    .egress_socket_dir
+                    .join(format!("rbi-egress-{session_id}.sock"));
+                if let Ok(handle) = spawn_hvsock_egress_bridge(&bridge_path, &target_egress) {
+                    self.egress_bridges
+                        .lock()
+                        .await
+                        .insert(session_id, (bridge_path, handle));
+                }
+            }
+
+            return Ok(info);
         }
 
         // Edge case: destroyed concurrently while starting.
@@ -196,6 +233,11 @@ impl BrokerService {
             lease.state = SessionState::Destroying;
             lease.vsock_uds_path.clone()
         };
+
+        if let Some((bridge_path, handle)) = self.egress_bridges.lock().await.remove(&session_id) {
+            handle.abort();
+            Self::remove_stale_file(&bridge_path);
+        }
 
         let runtime_res = self.runtime.destroy(session_id).await;
         let cgroup_res = self.cgroup.destroy_session_cgroup(session_id);
@@ -351,8 +393,13 @@ impl BrokerService {
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(parent, fs::Permissions::from_mode(0o750))?;
+            }
         }
-        Self::remove_stale_file(&self.config.socket_path);
+        Self::remove_stale_socket_only(&self.config.socket_path)?;
 
         let listener = UnixListener::bind(&self.config.socket_path)?;
         fs::set_permissions(
@@ -387,14 +434,24 @@ impl BrokerService {
 
         let accept_service = Arc::clone(&self);
         let mut accept_shutdown = shutdown_rx;
+        let conn_semaphore = Arc::new(tokio::sync::Semaphore::new(64));
         let accept_task = tokio::spawn(async move {
             loop {
                 tokio::select! {
                     accept_res = listener.accept() => {
                         match accept_res {
                             Ok((stream, _addr)) => {
+                                let permit = match Arc::clone(&conn_semaphore).try_acquire_owned() {
+                                    Ok(permit) => permit,
+                                    Err(_) => {
+                                        tracing::warn!("Broker UDS concurrency limit reached; rejecting connection");
+                                        drop(stream);
+                                        continue;
+                                    }
+                                };
                                 let svc = Arc::clone(&accept_service);
                                 tokio::spawn(async move {
+                                    let _permit = permit;
                                     svc.handle_connection(stream).await;
                                 });
                             }
@@ -435,7 +492,19 @@ impl BrokerService {
         }
 
         loop {
-            match read_frame::<_, BrokerRequest>(&mut stream).await {
+            let read_res = match tokio::time::timeout(
+                Duration::from_secs(30),
+                read_frame::<_, BrokerRequest>(&mut stream),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => {
+                    tracing::debug!("Broker UDS read_frame timed out; closing connection");
+                    break;
+                }
+            };
+            match read_res {
                 Ok(Some(request)) => {
                     let response = self.handle_request(request).await;
                     if let Err(err) = write_frame(&mut stream, &response).await {
@@ -474,6 +543,30 @@ impl BrokerService {
         }
     }
 
+    fn remove_stale_socket_only(path: &Path) -> Result<(), BrokerError> {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::FileTypeExt;
+                    if !meta.file_type().is_socket() {
+                        return Err(BrokerError::Io(std::io::Error::new(
+                            std::io::ErrorKind::AlreadyExists,
+                            format!(
+                                "refusing to unlink non-socket path at {}",
+                                path.display()
+                            ),
+                        )));
+                    }
+                }
+                Self::remove_stale_file(path);
+                Ok(())
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(BrokerError::Io(err)),
+        }
+    }
+
     fn remove_stale_file(path: &Path) {
         if let Err(err) = fs::remove_file(path)
             && err.kind() != ErrorKind::NotFound
@@ -485,6 +578,36 @@ impl BrokerService {
             );
         }
     }
+}
+
+fn resolve_kata_hvsock_target(path: &Path) -> Option<PathBuf> {
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if canonical.file_name().and_then(|n| n.to_str()) == Some("kata.hvsock") {
+        Some(canonical)
+    } else {
+        None
+    }
+}
+
+fn spawn_hvsock_egress_bridge(
+    bridge_path: &Path,
+    target_egress: &Path,
+) -> Result<JoinHandle<()>, BrokerError> {
+    let _ = fs::remove_file(bridge_path);
+    let listener = UnixListener::bind(bridge_path)?;
+    let _ = fs::set_permissions(bridge_path, fs::Permissions::from_mode(0o660));
+    let target = target_egress.to_path_buf();
+    Ok(tokio::spawn(async move {
+        while let Ok((mut hvsock_stream, _)) = listener.accept().await {
+            let target_path = target.clone();
+            tokio::spawn(async move {
+                if let Ok(mut egress_stream) = UnixStream::connect(&target_path).await {
+                    let _ = tokio::io::copy_bidirectional(&mut hvsock_stream, &mut egress_stream)
+                        .await;
+                }
+            });
+        }
+    }))
 }
 
 /// Handle to a running background `BrokerService` UDS server.

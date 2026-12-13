@@ -51,14 +51,15 @@ RUN install -d -o root -g root -m 0755 /etc/chromium/policies/managed \
     && install -d -o chromium -g chromium -m 0700 /tmp/chromium-profile
 
 COPY --from=builder /src/target/release/warpgate-rbi-guest /usr/local/bin/warpgate-rbi-guest
-RUN chmod 0755 /usr/local/bin/warpgate-rbi-guest
+COPY warpgate-rbi-broker/deploy/seccomp-chromium.json /etc/warpgate-rbi/seccomp-chromium.json
+RUN chmod 0755 /usr/local/bin/warpgate-rbi-guest && chmod 0644 /etc/warpgate-rbi/seccomp-chromium.json
 
 # Supervisor starts as UID 0 to complete the single-shot control handshake on UID-0-only tmpfs
-# and bind 127.0.0.1:3128, then drops Chromium to UID/GID 1000.
+# and bind 127.0.0.1:3128, then drops Chromium to UID/GID 1000 with seccomp-BPF denying AF_VSOCK.
 USER 0:0
 
 LABEL org.opencontainers.image.title="warpgate-rbi-guest" \
       org.opencontainers.image.description="Immutable read-only Kata guest image for Warpgate Remote Browser Isolation" \
       org.opencontainers.image.licenses="Apache-2.0"
 
-ENTRYPOINT ["/usr/local/bin/warpgate-rbi-guest"]
+ENTRYPOINT ["/usr/local/bin/warpgate-rbi-guest", "--control-socket", "vsock:3127", "--egress-socket", "vsock:3129"]

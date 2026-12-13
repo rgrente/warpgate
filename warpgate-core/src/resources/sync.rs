@@ -241,6 +241,7 @@ impl Outcome {
 struct PostSyncRevocations {
     admitted: AdmittedSessions,
     remote_browser_targets: Vec<TargetId>,
+    role_access_changed: bool,
 }
 
 impl PostSyncRevocations {
@@ -248,6 +249,7 @@ impl PostSyncRevocations {
         Self {
             admitted: AdmittedSessions(vec![]),
             remote_browser_targets: vec![],
+            role_access_changed: false,
         }
     }
 }
@@ -375,9 +377,15 @@ async fn attempt_sync(
         return Ok(None);
     }
     audit_changes(attempt.id, attempt.admin, &applied);
+    let role_access_changed = !applied.role_assignments.is_empty()
+        || plan
+            .changes
+            .iter()
+            .any(|c| c.kind() == super::ResourceKind::Role && c.action().is_pending());
     Ok(Some(PostSyncRevocations {
         admitted: applied.admitted,
         remote_browser_targets: applied.revoked_remote_browser_targets,
+        role_access_changed,
     }))
 }
 
@@ -575,6 +583,12 @@ impl Services {
             {
                 closed = Err(err);
             }
+        }
+        if revocations.role_access_changed
+            && let Err(err) = self.close_sessions_without_role_access().await
+            && closed.is_ok()
+        {
+            closed = Err(err);
         }
         let row = outcome.record(&self.db).await?;
         closed?;

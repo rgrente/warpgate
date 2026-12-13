@@ -32,7 +32,6 @@ use crate::error::EgressProxyError;
 use crate::origin::{NormalizedOrigin, OriginScheme};
 use crate::policy::EgressPolicy;
 use crate::tls_ca::{SessionTlsCa, build_insecure_upstream_client_config};
-use crate::tls_sni::peek_client_hello;
 
 const MAX_HTTP_HEADERS: usize = 128;
 const MAX_CHUNK_LINE_BYTES: usize = 4096;
@@ -235,11 +234,13 @@ impl EgressProxy {
             .await?;
         client.flush().await?;
 
-        let peeked = match peek_client_hello(
+        let is_ip_literal = origin.host_ip().is_some();
+        let peeked = match crate::tls_sni::peek_client_hello_with_sni_policy(
             &mut client,
             leftover.to_vec(),
             self.policy.max_client_hello_bytes,
             self.policy.tls_peek_timeout,
+            !is_ip_literal,
         )
         .await
         {
@@ -251,7 +252,12 @@ impl EgressProxy {
             }
         };
 
-        if !peeked.server_name.eq_ignore_ascii_case(&origin.host) {
+        let sni_ok = if is_ip_literal {
+            peeked.server_name.is_empty()
+        } else {
+            peeked.server_name.eq_ignore_ascii_case(&origin.host)
+        };
+        if !sni_ok {
             emit_egress_blocked(
                 &self.policy.session,
                 &origin.host,
@@ -259,7 +265,11 @@ impl EgressProxy {
             );
             let _ = client.shutdown().await;
             return Err(EgressProxyError::SniMismatch {
-                expected: origin.host,
+                expected: if is_ip_literal {
+                    String::new()
+                } else {
+                    origin.host
+                },
                 actual: peeked.server_name,
             });
         }
@@ -372,6 +382,18 @@ impl EgressProxy {
             );
             let _ = write_simple_response(&mut client, 403, "Forbidden").await;
             return Err(EgressProxyError::OriginNotAllowed(origin.to_string()));
+        }
+
+        if self.policy.tls.mode == warpgate_tls::TlsMode::Required {
+            emit_egress_blocked(
+                &self.policy.session,
+                &origin.host,
+                EgressBlockReason::TlsNotDetected,
+            );
+            let _ = write_simple_response(&mut client, 403, "Forbidden").await;
+            return Err(EgressProxyError::InvalidRequest(
+                "plaintext HTTP rejected when tls.mode is Required".to_owned(),
+            ));
         }
 
         // Resolve DNS on host and validate all returned IPs.
