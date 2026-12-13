@@ -97,6 +97,20 @@ impl SessionHandle for WebSessionHandle {
 /// framebuffer deltas but never a resize. Each crate's `ServerMessage` implements this.
 pub trait Sheddable {
     fn is_droppable(&self) -> bool;
+
+    /// Optional payload byte footprint for droppable messages (used when a byte cap is enforced).
+    /// Non-droppable messages are never counted against byte caps.
+    fn droppable_bytes(&self) -> usize {
+        0
+    }
+}
+
+/// Snapshot of an [`Outbox`]'s droppable-message occupancy and cumulative drop counter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutboxStats {
+    pub queued_droppable: usize,
+    pub queued_droppable_bytes: usize,
+    pub dropped_droppable: u64,
 }
 
 /// outbound queue and latest phase
@@ -104,40 +118,83 @@ struct Outbox<M> {
     buffer: VecDeque<M>,
     /// Max retained *droppable* messages; non-droppable ones are never counted or shed.
     shed_cap: usize,
+    /// Optional max retained *droppable* payload bytes; non-droppable ones are never counted or shed.
+    shed_byte_cap: Option<usize>,
+    /// Current count of queued droppable messages in `buffer`.
+    queued_droppable: usize,
+    /// Current total payload bytes of queued droppable messages in `buffer`.
+    queued_droppable_bytes: usize,
+    /// Cumulative number of droppable messages dropped (evicted oldest or rejected oversized).
+    dropped_droppable: u64,
     phase: SessionPhase,
     /// The latest phase is still in `buffer`, not yet delivered
     phase_queued: bool,
 }
 
 impl<M: Sheddable + From<SessionPhase>> Outbox<M> {
-    fn new(initial_capacity: usize, shed_cap: usize) -> Self {
+    fn new(initial_capacity: usize, shed_cap: usize, shed_byte_cap: Option<usize>) -> Self {
         Self {
             buffer: VecDeque::with_capacity(initial_capacity),
             shed_cap,
+            shed_byte_cap,
+            queued_droppable: 0,
+            queued_droppable_bytes: 0,
+            dropped_droppable: 0,
             phase: SessionPhase::Connecting,
             phase_queued: false,
         }
     }
 
-    /// Queue a message, shedding the oldest droppable messages beyond `shed_cap` (never a
-    /// structural one). The buffer stays small, so the scan is over a handful of items.
-    fn enqueue(&mut self, msg: M) {
-        let droppable = msg.is_droppable();
-        self.buffer.push_back(msg);
-        if droppable {
-            while self.buffer.iter().filter(|m| m.is_droppable()).count() > self.shed_cap {
-                let Some(idx) = self.buffer.iter().position(Sheddable::is_droppable) else {
-                    break;
-                };
-                self.buffer.remove(idx);
+    /// Queue a message, evicting the oldest droppable messages whenever `shed_cap` or
+    /// `shed_byte_cap` would be exceeded (never evicting non-droppable structural messages).
+    ///
+    /// Returns `(enqueued, dropped_now)` where `enqueued` is `false` only if a single droppable
+    /// message alone exceeds `shed_byte_cap` (or `shed_cap == 0`) and is shed immediately.
+    fn enqueue(&mut self, msg: M) -> (bool, u64) {
+        if !msg.is_droppable() {
+            self.buffer.push_back(msg);
+            return (true, 0);
+        }
+
+        let msg_bytes = msg.droppable_bytes();
+        if self.shed_cap == 0
+            || self
+                .shed_byte_cap
+                .is_some_and(|byte_cap| msg_bytes > byte_cap)
+        {
+            self.dropped_droppable = self.dropped_droppable.saturating_add(1);
+            return (false, 1);
+        }
+
+        let mut dropped_now = 0u64;
+        while self.queued_droppable >= self.shed_cap
+            || self
+                .shed_byte_cap
+                .is_some_and(|cap| self.queued_droppable_bytes.saturating_add(msg_bytes) > cap)
+        {
+            let Some(idx) = self.buffer.iter().position(Sheddable::is_droppable) else {
+                break;
+            };
+            if let Some(evicted) = self.buffer.remove(idx) {
+                self.queued_droppable = self.queued_droppable.saturating_sub(1);
+                self.queued_droppable_bytes = self
+                    .queued_droppable_bytes
+                    .saturating_sub(evicted.droppable_bytes());
+                self.dropped_droppable = self.dropped_droppable.saturating_add(1);
+                dropped_now = dropped_now.saturating_add(1);
             }
         }
+
+        self.queued_droppable = self.queued_droppable.saturating_add(1);
+        self.queued_droppable_bytes = self.queued_droppable_bytes.saturating_add(msg_bytes);
+        self.buffer.push_back(msg);
+        (true, dropped_now)
     }
 
     fn transition(&mut self, phase: SessionPhase) {
         self.phase = phase.clone();
         self.phase_queued = true;
-        self.enqueue(M::from(phase));
+        let _ = self.enqueue(M::from(phase));
     }
 
     /// Re-send the current phase to a newly attached client, unless it is already
@@ -150,7 +207,17 @@ impl<M: Sheddable + From<SessionPhase>> Outbox<M> {
 
     fn drain(&mut self) -> Vec<M> {
         self.phase_queued = false;
+        self.queued_droppable = 0;
+        self.queued_droppable_bytes = 0;
         self.buffer.drain(..).collect()
+    }
+
+    const fn stats(&self) -> OutboxStats {
+        OutboxStats {
+            queued_droppable: self.queued_droppable,
+            queued_droppable_bytes: self.queued_droppable_bytes,
+            dropped_droppable: self.dropped_droppable,
+        }
     }
 }
 
@@ -173,6 +240,7 @@ pub struct WebSession<M> {
     output_notify: Notify,
 
     is_dead: AtomicBool,
+    disconnect_grace_expired: Arc<AtomicBool>,
     disconnect_timer: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -188,6 +256,31 @@ impl<M: Sheddable + From<SessionPhase>> WebSession<M> {
         initial_capacity: usize,
         shed_cap: usize,
     ) -> Self {
+        Self::new_with_byte_cap(
+            id,
+            user_id,
+            target_name,
+            target_kind,
+            server_handle,
+            cancel,
+            initial_capacity,
+            shed_cap,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_byte_cap(
+        id: UserSessionId,
+        user_id: UserId,
+        target_name: String,
+        target_kind: TargetKind,
+        server_handle: Arc<Mutex<WarpgateServerHandle>>,
+        cancel: CancellationToken,
+        initial_capacity: usize,
+        shed_cap: usize,
+        shed_byte_cap: Option<usize>,
+    ) -> Self {
         Self {
             id,
             user_id,
@@ -195,17 +288,32 @@ impl<M: Sheddable + From<SessionPhase>> WebSession<M> {
             target_kind,
             server_handle,
             cancel,
-            outbox: Mutex::new(Outbox::new(initial_capacity, shed_cap)),
+            outbox: Mutex::new(Outbox::new(initial_capacity, shed_cap, shed_byte_cap)),
             output_notify: Notify::new(),
             is_dead: AtomicBool::new(false),
+            disconnect_grace_expired: Arc::new(AtomicBool::new(false)),
             disconnect_timer: Mutex::new(None),
         }
     }
 
     /// Queue an outbound message and wake any waiting sender.
     pub async fn push(&self, msg: M) {
-        self.outbox.lock().await.enqueue(msg);
-        self.output_notify.notify_waiters();
+        let _ = self.push_counted(msg).await;
+    }
+
+    /// Queue an outbound message, returning how many droppable messages were shed during enqueue
+    /// (oldest evicted or oversized rejected). Updates byte/count accounting atomically.
+    pub async fn push_counted(&self, msg: M) -> u64 {
+        let (enqueued, dropped) = self.outbox.lock().await.enqueue(msg);
+        if enqueued {
+            self.output_notify.notify_waiters();
+        }
+        dropped
+    }
+
+    /// Returns the current droppable queue occupancy and cumulative drop count.
+    pub async fn outbox_stats(&self) -> OutboxStats {
+        self.outbox.lock().await.stats()
     }
 
     pub async fn set_phase(&self, phase: LiveSessionPhase) {
@@ -281,12 +389,32 @@ impl<M: Sheddable + From<SessionPhase>> WebSession<M> {
 
     /// Arm the grace timer that reaps this session if no client attaches in time.
     pub async fn start_disconnect_timer<S: ManagedSession>(&self, registry: ClientManager<S>) {
+        self.start_disconnect_timer_with_grace(registry, DISCONNECT_GRACE)
+            .await;
+    }
+
+    /// Arm a disconnect grace timer with an explicit duration (useful for deterministic tests).
+    pub async fn start_disconnect_timer_with_grace<S: ManagedSession>(
+        &self,
+        registry: ClientManager<S>,
+        grace: Duration,
+    ) {
         let id = self.id;
+        let expired = Arc::clone(&self.disconnect_grace_expired);
         let timer = tokio::spawn(async move {
-            tokio::time::sleep(DISCONNECT_GRACE).await;
+            tokio::time::sleep(grace).await;
+            expired.store(true, Ordering::SeqCst);
             registry.remove_session(id).await;
         });
-        *self.disconnect_timer.lock().await = Some(timer);
+        let mut slot = self.disconnect_timer.lock().await;
+        if let Some(prev) = slot.replace(timer) {
+            prev.abort();
+        }
+    }
+
+    /// Returns `true` if this session was reaped because its disconnect grace timer expired.
+    pub fn is_disconnect_grace_expired(&self) -> bool {
+        self.disconnect_grace_expired.load(Ordering::SeqCst)
     }
 
     pub async fn cancel_disconnect_timer(&self) {
@@ -434,12 +562,45 @@ impl<S: ManagedSession> ClientManager<S> {
             .cloned()
     }
 
+    pub async fn list_user_sessions(&self, user: &FullUserAuthorization) -> Vec<Arc<S>> {
+        self.list_sessions_for_user(user.user_id()).await
+    }
+
+    pub async fn list_sessions_for_user(&self, user_id: UserId) -> Vec<Arc<S>> {
+        self.sessions
+            .lock()
+            .await
+            .values()
+            .filter(|session| session.user_id() == user_id)
+            .cloned()
+            .collect()
+    }
+
+    pub async fn total_sessions(&self) -> usize {
+        self.sessions.lock().await.len()
+    }
+
     pub async fn try_insert(
         &self,
         session: Arc<S>,
         max_per_user: usize,
     ) -> Result<(), WarpgateError> {
+        self.try_insert_with_limits(session, max_per_user, None)
+            .await
+    }
+
+    pub async fn try_insert_with_limits(
+        &self,
+        session: Arc<S>,
+        max_per_user: usize,
+        max_total: Option<usize>,
+    ) -> Result<(), WarpgateError> {
         let mut sessions = self.sessions.lock().await;
+        if let Some(limit) = max_total
+            && sessions.len() >= limit
+        {
+            return Err(WarpgateError::SessionLimitReached);
+        }
         let live = sessions
             .values()
             .filter(|s| s.user_id() == session.user_id())
@@ -550,7 +711,7 @@ mod tests {
     }
 
     fn outbox() -> Outbox<TestMessage> {
-        Outbox::new(0, 16)
+        Outbox::new(0, 16, None)
     }
 
     #[test]
@@ -582,6 +743,70 @@ mod tests {
         outbox.replay_phase();
 
         assert_eq!(outbox.drain(), vec![TestMessage(SessionPhase::Connected)]);
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum SizedMessage {
+        Phase(SessionPhase),
+        Frame { id: u64, bytes: usize },
+    }
+
+    impl From<SessionPhase> for SizedMessage {
+        fn from(phase: SessionPhase) -> Self {
+            Self::Phase(phase)
+        }
+    }
+
+    impl Sheddable for SizedMessage {
+        fn is_droppable(&self) -> bool {
+            matches!(self, Self::Frame { .. })
+        }
+
+        fn droppable_bytes(&self) -> usize {
+            match self {
+                Self::Frame { bytes, .. } => *bytes,
+                Self::Phase(_) => 0,
+            }
+        }
+    }
+
+    #[test]
+    fn outbox_evicts_oldest_on_byte_and_count_caps_and_resets_atomically_on_drain() {
+        let mut outbox = Outbox::<SizedMessage>::new(8, 3, Some(100));
+        outbox.transition(SessionPhase::Connected);
+        assert_eq!(outbox.enqueue(SizedMessage::Frame { id: 1, bytes: 40 }), (true, 0));
+        assert_eq!(outbox.enqueue(SizedMessage::Frame { id: 2, bytes: 40 }), (true, 0));
+        // Exceeding 100B evicts oldest frame (id=1), retaining id=2 (40B) + id=3 (50B) = 90B.
+        assert_eq!(outbox.enqueue(SizedMessage::Frame { id: 3, bytes: 50 }), (true, 1));
+        assert_eq!(
+            outbox.stats(),
+            OutboxStats {
+                queued_droppable: 2,
+                queued_droppable_bytes: 90,
+                dropped_droppable: 1,
+            }
+        );
+
+        // Single oversized frame (> 100B) is shed immediately without evicting valid frames.
+        assert_eq!(
+            outbox.enqueue(SizedMessage::Frame { id: 4, bytes: 101 }),
+            (false, 1)
+        );
+        assert_eq!(outbox.stats().queued_droppable, 2);
+        assert_eq!(outbox.stats().queued_droppable_bytes, 90);
+        assert_eq!(outbox.stats().dropped_droppable, 2);
+
+        let drained = outbox.drain();
+        assert_eq!(outbox.stats().queued_droppable, 0);
+        assert_eq!(outbox.stats().queued_droppable_bytes, 0);
+        assert_eq!(
+            drained,
+            vec![
+                SizedMessage::Phase(SessionPhase::Connected),
+                SizedMessage::Frame { id: 2, bytes: 40 },
+                SizedMessage::Frame { id: 3, bytes: 50 },
+            ]
+        );
     }
 
     struct TestSession {

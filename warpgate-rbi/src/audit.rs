@@ -1,6 +1,51 @@
 use crate::policy::SessionMetadata;
+use crate::protocol::TransferChannel;
 
 const MAX_LOGGED_HOST_LEN: usize = 255;
+
+/// Machine-readable reason why an active RBI session was revoked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionRevokeReason {
+    AdminRevoked,
+    TargetChangedOrDeleted,
+    MaxDurationExceeded,
+    IdleTimeoutExceeded,
+}
+
+impl SessionRevokeReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AdminRevoked => "admin_revoked",
+            Self::TargetChangedOrDeleted => "target_changed_or_deleted",
+            Self::MaxDurationExceeded => "max_duration_exceeded",
+            Self::IdleTimeoutExceeded => "idle_timeout_exceeded",
+        }
+    }
+}
+
+/// Machine-readable reason why an RBI session closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionCloseReason {
+    UserDisconnected,
+    Revoked,
+    MaxDurationExceeded,
+    IdleTimeoutExceeded,
+    BackendClosed,
+    Error,
+}
+
+impl SessionCloseReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UserDisconnected => "user_disconnected",
+            Self::Revoked => "revoked",
+            Self::MaxDurationExceeded => "max_duration_exceeded",
+            Self::IdleTimeoutExceeded => "idle_timeout_exceeded",
+            Self::BackendClosed => "backend_closed",
+            Self::Error => "error",
+        }
+    }
+}
 
 /// Machine-readable reason why an RBI egress request was blocked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,5 +157,81 @@ pub fn emit_egress_blocked(
         destination_host = %safe_host,
         reason = reason.as_str(),
         "RBI egress request blocked"
+    );
+}
+
+/// Emits a secret-free structured audit event when an RBI data transfer attempt is blocked.
+///
+/// Strictly excludes filenames, file contents, clipboard text, URLs, queries, and cookies.
+pub fn emit_transfer_blocked(
+    session: &SessionMetadata,
+    channel: TransferChannel,
+    reason: &'static str,
+) {
+    tracing::info!(
+        target: "audit",
+        _type = "rbi_transfer_blocked",
+        event = "rbi_transfer_blocked",
+        session_id = %session.session_id,
+        user_id = %session.user_id,
+        target_id = %session.target_id,
+        target_name = %session.target_name,
+        channel = channel.as_str(),
+        reason = reason,
+        "RBI transfer blocked by policy"
+    );
+}
+
+/// Emits a secret-free structured audit event when an RBI session is admitted.
+///
+/// Sanitizes `target_url` down to a destination host label only (stripping credentials, paths,
+/// query strings, and fragments).
+pub fn emit_session_admitted(session: &SessionMetadata, target_url: &str) {
+    let safe_host = sanitize_destination_host(target_url);
+    tracing::info!(
+        target: "audit",
+        _type = "rbi_session_admitted",
+        event = "rbi_session_admitted",
+        session_id = %session.session_id,
+        user_id = %session.user_id,
+        target_id = %session.target_id,
+        target_name = %session.target_name,
+        destination_host = %safe_host,
+        "RBI session admitted"
+    );
+}
+
+/// Emits a secret-free structured audit event when an active RBI session is revoked or expires.
+pub fn emit_session_revoked(session: &SessionMetadata, reason: SessionRevokeReason) {
+    tracing::info!(
+        target: "audit",
+        _type = "rbi_session_revoked",
+        event = "rbi_session_revoked",
+        session_id = %session.session_id,
+        user_id = %session.user_id,
+        target_id = %session.target_id,
+        target_name = %session.target_name,
+        reason = reason.as_str(),
+        "RBI session revoked"
+    );
+}
+
+/// Emits a secret-free structured audit event when an RBI session closes.
+pub fn emit_session_closed(
+    session: &SessionMetadata,
+    reason: SessionCloseReason,
+    duration_seconds: u64,
+) {
+    tracing::info!(
+        target: "audit",
+        _type = "rbi_session_closed",
+        event = "rbi_session_closed",
+        session_id = %session.session_id,
+        user_id = %session.user_id,
+        target_id = %session.target_id,
+        target_name = %session.target_name,
+        reason = reason.as_str(),
+        duration_seconds = duration_seconds,
+        "RBI session closed"
     );
 }

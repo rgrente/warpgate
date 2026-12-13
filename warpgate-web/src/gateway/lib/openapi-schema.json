@@ -1534,6 +1534,167 @@
         ],
         "operationId": "delete_web_desktop_session"
       }
+    },
+    "/web-rbi/sessions": {
+      "post": {
+        "requestBody": {
+          "content": {
+            "application/json; charset=utf-8": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateWebRbiSessionBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebClientSessionCreated"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": ""
+          },
+          "403": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          },
+          "429": {
+            "description": ""
+          }
+        },
+        "security": [
+          {
+            "TokenSecurityScheme": []
+          },
+          {
+            "CookieSecurityScheme": []
+          },
+          {
+            "ClusterSecurityScheme": []
+          }
+        ],
+        "operationId": "create_web_rbi_session"
+      },
+      "get": {
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/WebRbiSessionSummary"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": ""
+          }
+        },
+        "security": [
+          {
+            "TokenSecurityScheme": []
+          },
+          {
+            "CookieSecurityScheme": []
+          },
+          {
+            "ClusterSecurityScheme": []
+          }
+        ],
+        "operationId": "list_web_rbi_sessions"
+      }
+    },
+    "/web-rbi/sessions/{session_id}": {
+      "get": {
+        "parameters": [
+          {
+            "name": "session_id",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "in": "path",
+            "required": true,
+            "deprecated": false,
+            "explode": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/WebClientSessionInfo"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": ""
+          }
+        },
+        "security": [
+          {
+            "TokenSecurityScheme": []
+          },
+          {
+            "CookieSecurityScheme": []
+          },
+          {
+            "ClusterSecurityScheme": []
+          }
+        ],
+        "operationId": "get_web_rbi_session"
+      },
+      "delete": {
+        "parameters": [
+          {
+            "name": "session_id",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "in": "path",
+            "required": true,
+            "deprecated": false,
+            "explode": true
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": ""
+          },
+          "404": {
+            "description": ""
+          }
+        },
+        "security": [
+          {
+            "TokenSecurityScheme": []
+          },
+          {
+            "CookieSecurityScheme": []
+          },
+          {
+            "ClusterSecurityScheme": []
+          }
+        ],
+        "operationId": "delete_web_rbi_session"
+      }
     }
   },
   "components": {
@@ -1813,6 +1974,28 @@
             "type": "integer",
             "format": "uint16",
             "description": "Initial desktop resolution to request from the target, measured by the browser.\nBoth must be present to take effect; otherwise a default is used."
+          },
+          "height": {
+            "type": "integer",
+            "format": "uint16"
+          }
+        }
+      },
+      "CreateWebRbiSessionBody": {
+        "type": "object",
+        "title": "CreateWebRbiSessionBody",
+        "required": [
+          "target_id"
+        ],
+        "properties": {
+          "target_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "width": {
+            "type": "integer",
+            "format": "uint16",
+            "description": "Initial viewport dimensions requested by the browser; clamped to `session_limits.viewport_max`."
           },
           "height": {
             "type": "integer",
@@ -2645,7 +2828,8 @@
           "Ssh",
           "Postgres",
           "Vnc",
-          "Rdp"
+          "Rdp",
+          "RemoteBrowser"
         ]
       },
       "TargetSnapshot": {
@@ -2930,6 +3114,27 @@
           "target_kind"
         ],
         "properties": {
+          "target_name": {
+            "type": "string"
+          },
+          "target_kind": {
+            "$ref": "#/components/schemas/TargetKind"
+          }
+        }
+      },
+      "WebRbiSessionSummary": {
+        "type": "object",
+        "title": "WebRbiSessionSummary",
+        "required": [
+          "session_id",
+          "target_name",
+          "target_kind"
+        ],
+        "properties": {
+          "session_id": {
+            "type": "string",
+            "format": "uuid"
+          },
           "target_name": {
             "type": "string"
           },

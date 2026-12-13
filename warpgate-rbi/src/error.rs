@@ -1,6 +1,8 @@
 use std::net::IpAddr;
 
 use thiserror::Error;
+use warpgate_common::UserFacingReason;
+use warpgate_rbi_broker::BrokerError;
 
 use crate::ip_filter::IpBlockReason;
 use crate::tls_sni::TlsPeekError;
@@ -50,4 +52,44 @@ pub enum EgressProxyError {
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// Errors returned by the RBI session manager, broker integration, and CDP driver.
+#[derive(Debug, Error)]
+pub enum RbiError {
+    #[error("RBI broker error: {0}")]
+    Broker(#[from] BrokerError),
+
+    #[error("RBI egress proxy error: {0}")]
+    Egress(#[from] EgressProxyError),
+
+    #[error("CDP protocol error: {0}")]
+    Cdp(String),
+
+    #[error("CDP transport closed")]
+    TransportClosed,
+
+    #[error("guest handshake failed: {0}")]
+    Handshake(String),
+
+    #[error("invalid remote browser target configuration: {0}")]
+    InvalidTarget(String),
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+impl UserFacingReason for RbiError {
+    fn user_facing_reason(&self) -> String {
+        match self {
+            Self::Broker(_) => "Failed to start isolated browser sandbox.".to_owned(),
+            Self::Egress(_) => "Failed to initialize session egress proxy.".to_owned(),
+            Self::Cdp(_) | Self::TransportClosed => {
+                "Remote browser connection terminated unexpectedly.".to_owned()
+            }
+            Self::Handshake(_) => "Failed to configure isolated browser session.".to_owned(),
+            Self::InvalidTarget(_) => "Invalid remote browser target configuration.".to_owned(),
+            Self::Io(_) => "Internal I/O error in remote browser session.".to_owned(),
+        }
+    }
 }

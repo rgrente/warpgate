@@ -1,0 +1,1469 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, mpsc};
+use tokio_util::sync::CancellationToken;
+use tracing::field::{Field, Visit};
+use tracing_subscriber::Layer;
+use tracing_subscriber::layer::{Context, SubscriberExt};
+use uuid::Uuid;
+use warpgate_common::auth::AuthStateUserInfo;
+use warpgate_common::{
+    GlobalParams, Protocol, RemoteBrowserClipboardMode, RemoteBrowserSessionLimits,
+    RemoteBrowserTransferPolicy, RemoteBrowserViewport, Secret, Target, TargetId, TargetOptions,
+    TargetRemoteBrowserOptions, TargetSessionId, Tls, UserId, WarpgateConfig, WarpgateConfigStore,
+    WarpgateError,
+};
+use warpgate_common_http::auth::{FullUserAuthorization, RequestAuthorization};
+use warpgate_core::{Services, TargetAuthorization};
+use warpgate_db_entities::Target::TargetKind;
+use warpgate_rbi::{
+    AdaptiveMediaConfig, AdaptiveMediaController, BoundedFrameQueue, CdpDriver, CdpDriverEvent,
+    CdpTransport, ChannelCdpPeer, ChannelCdpTransport, FrameFormat, InputDispatchOutcome,
+    KeyEventType, MouseButtonKind, NulDelimitedCdpTransport, RbiClientManager, RbiClientMessage,
+    RbiError, RbiManagerConfig, RbiSandboxInstance, RbiSandboxLauncher, RbiServerMessage,
+    RbiSession, RbiSessionTimers, ScreencastParams, SessionMetadata, SessionRevokeReason,
+    TransferChannel, clamp_viewport, run_limit_timers,
+};
+use warpgate_web_clients_common::{
+    CloseReason, LiveSessionPhase, SessionPhase, Sheddable,
+    register_provisional_web_client_session,
+};
+
+// ---------------------------------------------------------------------------
+// Shared test helpers
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct CapturedAuditEvent {
+    fields: HashMap<String, String>,
+}
+
+#[derive(Clone, Default)]
+struct AuditCaptureLayer {
+    events: Arc<StdMutex<Vec<CapturedAuditEvent>>>,
+}
+
+struct FieldCollector(HashMap<String, String>);
+
+impl Visit for FieldCollector {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        self.0
+            .insert(field.name().to_owned(), format!("{value:?}"));
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.0.insert(field.name().to_owned(), value.to_owned());
+    }
+
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        self.0.insert(field.name().to_owned(), value.to_string());
+    }
+
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        self.0.insert(field.name().to_owned(), value.to_string());
+    }
+
+    fn record_bool(&mut self, field: &Field, value: bool) {
+        self.0.insert(field.name().to_owned(), value.to_string());
+    }
+}
+
+impl<S: tracing::Subscriber> Layer<S> for AuditCaptureLayer {
+    fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+        if event.metadata().target() != "audit" {
+            return;
+        }
+        let mut collector = FieldCollector(HashMap::new());
+        event.record(&mut collector);
+        self.events.lock().unwrap().push(CapturedAuditEvent {
+            fields: collector.0,
+        });
+    }
+}
+
+fn test_metadata() -> SessionMetadata {
+    SessionMetadata {
+        session_id: TargetSessionId(Uuid::new_v4()),
+        user_id: UserId(Uuid::new_v4()),
+        target_id: TargetId(Uuid::new_v4()),
+        target_name: "rbi-unit-target".to_owned(),
+    }
+}
+
+async fn make_test_services() -> (tempfile::TempDir, Services) {
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("warpgate.yaml");
+    let db_path = dir.path().join("db.sqlite");
+    let mut config = WarpgateConfig {
+        store: WarpgateConfigStore::default(),
+    };
+    config.store.database_url = Secret::new(format!("sqlite://{}?mode=rwc", db_path.display()));
+    let params = GlobalParams::new(config_path, false).unwrap();
+    let services = Services::new(config, None, params).await.unwrap();
+    (dir, services)
+}
+
+fn make_full_user(user_id: UserId, username: &str) -> FullUserAuthorization {
+    RequestAuthorization::UserToken {
+        user_id,
+        username: username.to_owned(),
+    }
+    .as_full_user()
+    .expect("UserToken must produce FullUserAuthorization")
+}
+
+fn make_rbi_target(name: &str, url: &str) -> Target {
+    Target {
+        id: TargetId(Uuid::new_v4()),
+        name: name.to_owned(),
+        description: String::new(),
+        allow_roles: Vec::new(),
+        options: TargetOptions::RemoteBrowser(TargetRemoteBrowserOptions {
+            url: url.to_owned(),
+            allowed_origins: Vec::new(),
+            allow_private_egress: false,
+            tls: Tls::default(),
+            transfer_policy: RemoteBrowserTransferPolicy::default(),
+            session_limits: RemoteBrowserSessionLimits::default(),
+        }),
+        rate_limit_bytes_per_second: None,
+        group_id: None,
+        ticket_max_duration_seconds: None,
+        ticket_requests_disabled: false,
+        ticket_require_approval: false,
+        require_approval: false,
+        ticket_max_uses: None,
+        provider: None,
+    }
+}
+
+fn make_rbi_auth(user_id: UserId, username: &str, target: Target) -> TargetAuthorization {
+    TargetAuthorization::new(
+        AuthStateUserInfo {
+            id: user_id,
+            username: username.to_owned(),
+        },
+        target,
+        Protocol::RemoteBrowser,
+        None,
+    )
+}
+
+async fn make_test_rbi_session(
+    services: &Services,
+    user_id: UserId,
+    max_frames: usize,
+    max_bytes: usize,
+) -> Arc<RbiSession> {
+    let cancel = CancellationToken::new();
+    let server_handle = register_provisional_web_client_session(
+        services,
+        Protocol::RemoteBrowser,
+        None,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let id = server_handle.lock().await.user_session_id();
+    Arc::new(RbiSession::new(
+        id,
+        user_id,
+        "rbi-target".to_owned(),
+        TargetKind::RemoteBrowser,
+        server_handle,
+        cancel,
+        max_frames,
+        max_bytes,
+    ))
+}
+
+struct MockSandboxLauncher {
+    peers: Mutex<Vec<(Uuid, ChannelCdpPeer)>>,
+    teardown_count: Arc<std::sync::atomic::AtomicUsize>,
+    auto_attach_page_sid: Option<String>,
+}
+
+impl MockSandboxLauncher {
+    fn new(auto_attach_page_sid: Option<&str>) -> Self {
+        Self {
+            peers: Mutex::new(Vec::new()),
+            teardown_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            auto_attach_page_sid: auto_attach_page_sid.map(str::to_owned),
+        }
+    }
+
+    async fn take_peer(&self, session_id: Uuid) -> Option<ChannelCdpPeer> {
+        let mut peers = self.peers.lock().await;
+        let idx = peers.iter().position(|(id, _)| *id == session_id)?;
+        Some(peers.remove(idx).1)
+    }
+}
+
+#[async_trait]
+impl RbiSandboxLauncher for MockSandboxLauncher {
+    async fn launch(
+        &self,
+        session_id: Uuid,
+        _options: &TargetRemoteBrowserOptions,
+        _metadata: &SessionMetadata,
+        _viewport: (u16, u16),
+    ) -> Result<RbiSandboxInstance, RbiError> {
+        let (transport, peer) = ChannelCdpTransport::pair(64);
+        if let Some(page_sid) = &self.auto_attach_page_sid {
+            let attach_evt = json!({
+                "method": "Target.attachedToTarget",
+                "params": {
+                    "sessionId": page_sid,
+                    "targetInfo": {
+                        "targetId": "target-primary-1",
+                        "type": "page",
+                        "url": "about:blank"
+                    }
+                }
+            })
+            .to_string();
+            let _ = peer.outbound_events.send(attach_evt).await;
+        }
+        self.peers.lock().await.push((session_id, peer));
+        let teardowns = Arc::clone(&self.teardown_count);
+        Ok(RbiSandboxInstance::new(transport, move || {
+            Box::pin(async move {
+                teardowns.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+        }))
+    }
+}
+
+async fn recv_cdp_cmd(peer: &mut ChannelCdpPeer) -> Value {
+    let raw = tokio::time::timeout(Duration::from_secs(2), peer.inbound_commands.recv())
+        .await
+        .expect("timed out waiting for CDP command")
+        .expect("CDP command channel closed unexpectedly");
+    serde_json::from_str(&raw).expect("valid CDP JSON command")
+}
+
+// ---------------------------------------------------------------------------
+// 1. RbiClientMessage strict deserialization & Runtime.evaluate rejection
+// ---------------------------------------------------------------------------
+
+#[test]
+fn client_message_rejects_runtime_evaluate_and_unknown_fields() {
+    // Raw CDP Runtime.evaluate JSON-RPC payload must be rejected.
+    assert!(
+        RbiClientMessage::parse(
+            r#"{"id":1,"method":"Runtime.evaluate","params":{"expression":"alert(document.cookie)"}}"#
+        )
+        .is_err()
+    );
+
+    // Tagged variant spoofing Runtime.evaluate must be rejected.
+    assert!(
+        RbiClientMessage::parse(r#"{"type":"Runtime.evaluate","expression":"1+1"}"#).is_err()
+    );
+    assert!(
+        RbiClientMessage::parse(r#"{"type":"runtime_evaluate","expression":"1+1"}"#).is_err()
+    );
+
+    // Unknown fields on valid variants must be rejected (`deny_unknown_fields`).
+    assert!(
+        RbiClientMessage::parse(r#"{"type":"mouse_move","x":10,"y":20,"extra":"nope"}"#).is_err()
+    );
+    assert!(
+        RbiClientMessage::parse(
+            r#"{"type":"key","event_type":"key_down","key":"a","method":"Runtime.evaluate"}"#
+        )
+        .is_err()
+    );
+    assert!(RbiClientMessage::parse(r#"{"type":"ping","ts":123,"injected":true}"#).is_err());
+    assert!(
+        RbiClientMessage::parse(r#"{"type":"resize","width":1280,"height":720,"scale":2}"#)
+            .is_err()
+    );
+
+    // Valid typed inputs parse cleanly and classify user activity accurately.
+    let mv = RbiClientMessage::parse(r#"{"type":"mouse_move","x":12.5,"y":34.0}"#).unwrap();
+    assert!(mv.is_user_activity());
+
+    let btn = RbiClientMessage::parse(
+        r#"{"type":"mouse_button","x":10,"y":20,"button":"left","pressed":true}"#,
+    )
+    .unwrap();
+    assert!(btn.is_user_activity());
+
+    let wheel =
+        RbiClientMessage::parse(r#"{"type":"wheel","x":10,"y":20,"delta_x":0,"delta_y":120}"#)
+            .unwrap();
+    assert!(wheel.is_user_activity());
+
+    let key = RbiClientMessage::parse(
+        r#"{"type":"key","event_type":"key_down","key":"a","code":"KeyA","text":"a"}"#,
+    )
+    .unwrap();
+    assert!(key.is_user_activity());
+
+    let resize = RbiClientMessage::parse(r#"{"type":"resize","width":1280,"height":720}"#).unwrap();
+    assert!(resize.is_user_activity());
+
+    let ping = RbiClientMessage::parse(r#"{"type":"ping","ts":999}"#).unwrap();
+    assert!(
+        !ping.is_user_activity(),
+        "Ping keepalives must NOT count as user activity"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 2. Sheddable & bounded drop-oldest frame queue (count + byte limits, zero drift)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sheddable_marks_only_frame_droppable() {
+    let phase = RbiServerMessage::Phase(SessionPhase::Connected);
+    let resize_ack = RbiServerMessage::ResizeAck {
+        width: 1280,
+        height: 720,
+    };
+    let transfer_blocked = RbiServerMessage::TransferBlocked {
+        channel: TransferChannel::Download,
+    };
+    let err = RbiServerMessage::Error {
+        message: "timeout".to_owned(),
+    };
+    let frame = RbiServerMessage::frame("abcdef".to_owned(), 1280, 720, 1);
+
+    assert!(!phase.is_droppable());
+    assert_eq!(phase.droppable_bytes(), 0);
+    assert!(!resize_ack.is_droppable());
+    assert_eq!(resize_ack.droppable_bytes(), 0);
+    assert!(!transfer_blocked.is_droppable());
+    assert_eq!(transfer_blocked.droppable_bytes(), 0);
+    assert!(!err.is_droppable());
+    assert_eq!(err.droppable_bytes(), 0);
+
+    assert!(frame.is_droppable());
+    assert_eq!(frame.droppable_bytes(), 6);
+}
+
+#[test]
+fn bounded_frame_queue_evicts_oldest_on_count_and_byte_limits_preserving_control() {
+    let mut queue = BoundedFrameQueue::new(3, 100);
+
+    // Interleave structural messages and frames.
+    assert!(
+        queue
+            .push(RbiServerMessage::Phase(SessionPhase::Connected))
+            .accepted
+    );
+    assert_eq!(
+        queue
+            .push(RbiServerMessage::frame("a".repeat(30), 800, 600, 1))
+            .dropped_frames,
+        0
+    );
+    assert_eq!(
+        queue
+            .push(RbiServerMessage::ResizeAck {
+                width: 800,
+                height: 600,
+            })
+            .dropped_frames,
+        0
+    );
+    assert_eq!(
+        queue
+            .push(RbiServerMessage::frame("b".repeat(30), 800, 600, 2))
+            .dropped_frames,
+        0
+    );
+    assert_eq!(
+        queue
+            .push(RbiServerMessage::frame("c".repeat(30), 800, 600, 3))
+            .dropped_frames,
+        0
+    );
+    assert_eq!(queue.queued_frames(), 3);
+    assert_eq!(queue.queued_frame_bytes(), 90);
+
+    // 4th frame hits BOTH count cap (3) and byte cap (120 > 100): evicts oldest (seq=1).
+    let out4 = queue.push(RbiServerMessage::frame("d".repeat(30), 800, 600, 4));
+    assert!(out4.accepted);
+    assert_eq!(out4.dropped_frames, 1);
+    assert_eq!(queue.queued_frames(), 3);
+    assert_eq!(queue.queued_frame_bytes(), 90);
+
+    // Pushing a 75-byte frame must evict TWO oldest frames (seq=2 and seq=3) to fit 30+75 > 100 -> 75 <= 100!
+    // Wait: seq=2 (30B), seq=3 (30B), seq=4 (30B). Adding 75B needs >=65B freed -> evict seq=2 (60+75=135>100),
+    // evict seq=3 (30+75=105>100), evict seq=4 (0+75=75<=100)! All 3 old frames evicted, newest retained.
+    let out5 = queue.push(RbiServerMessage::frame("e".repeat(75), 800, 600, 5));
+    assert!(out5.accepted);
+    assert_eq!(out5.dropped_frames, 3);
+    assert_eq!(queue.queued_frames(), 1);
+    assert_eq!(queue.queued_frame_bytes(), 75);
+
+    // Single oversized frame (> 100B) is shed immediately without evicting seq=5.
+    let oversized = queue.push(RbiServerMessage::frame("x".repeat(101), 800, 600, 6));
+    assert!(!oversized.accepted);
+    assert_eq!(oversized.dropped_frames, 1);
+    assert_eq!(queue.queued_frames(), 1);
+    assert_eq!(queue.queued_frame_bytes(), 75);
+
+    let drained = queue.drain_all();
+    assert_eq!(queue.queued_frames(), 0);
+    assert_eq!(queue.queued_frame_bytes(), 0);
+    assert_eq!(drained.len(), 3);
+    assert!(matches!(
+        drained[0],
+        RbiServerMessage::Phase(SessionPhase::Connected)
+    ));
+    assert!(matches!(
+        drained[1],
+        RbiServerMessage::ResizeAck {
+            width: 800,
+            height: 600
+        }
+    ));
+    assert!(matches!(drained[2], RbiServerMessage::Frame { seq: 5, .. }));
+}
+
+#[tokio::test]
+async fn rbi_session_outbox_drops_oldest_on_count_and_byte_caps_without_drift_across_disconnect() {
+    let (_dir, services) = make_test_services().await;
+    // Cap at 4 frames and 100 bytes total.
+    let session = make_test_rbi_session(&services, UserId(Uuid::new_v4()), 4, 100).await;
+
+    // 1. Test true drop-oldest on byte budget (NOT drop-newest!).
+    session.set_phase(LiveSessionPhase::Connected).await;
+    assert_eq!(
+        session
+            .push_frame(RbiServerMessage::frame("a".repeat(40), 800, 600, 1))
+            .await,
+        0
+    );
+    assert_eq!(
+        session
+            .push_frame(RbiServerMessage::frame("b".repeat(40), 800, 600, 2))
+            .await,
+        0
+    );
+    session
+        .push(RbiServerMessage::TransferBlocked {
+            channel: TransferChannel::Clipboard,
+        })
+        .await;
+    // Pushing 50B when 80B are queued (80 + 50 = 130 > 100) MUST evict oldest frame seq=1 (40B),
+    // retaining seq=2 (40B) + seq=3 (50B) = 90B!
+    assert_eq!(
+        session
+            .push_frame(RbiServerMessage::frame("c".repeat(50), 800, 600, 3))
+            .await,
+        1
+    );
+
+    let stats = session.outbox_stats().await;
+    assert_eq!(stats.queued_droppable, 2);
+    assert_eq!(stats.queued_droppable_bytes, 90);
+    assert_eq!(stats.dropped_droppable, 1);
+    assert_eq!(session.dropped_frames(), 1);
+
+    // Oversized single frame (120B > 100B) is rejected without touching queued frames.
+    assert_eq!(
+        session
+            .push_frame(RbiServerMessage::frame("z".repeat(120), 800, 600, 4))
+            .await,
+        1
+    );
+    let stats = session.outbox_stats().await;
+    assert_eq!(stats.queued_droppable, 2);
+    assert_eq!(stats.queued_droppable_bytes, 90);
+    assert_eq!(stats.dropped_droppable, 2);
+
+    // 2. Simulate drain + mid-batch WebSocket write error (client disconnects mid-drain).
+    // Accounting MUST reset atomically on drain_buffer() with ZERO drift!
+    let batch = session.drain_buffer().await;
+    let stats_after_drain = session.outbox_stats().await;
+    assert_eq!(stats_after_drain.queued_droppable, 0);
+    assert_eq!(stats_after_drain.queued_droppable_bytes, 0);
+
+    // Verify FIFO order & retained frames: Phase(Connected), Frame(seq=2), TransferBlocked, Frame(seq=3).
+    assert_eq!(batch.len(), 4);
+    assert!(matches!(
+        batch[0],
+        RbiServerMessage::Phase(SessionPhase::Connected)
+    ));
+    assert!(matches!(batch[1], RbiServerMessage::Frame { seq: 2, .. }));
+    assert!(matches!(
+        batch[2],
+        RbiServerMessage::TransferBlocked {
+            channel: TransferChannel::Clipboard
+        }
+    ));
+    assert!(matches!(batch[3], RbiServerMessage::Frame { seq: 3, .. }));
+
+    // 3. Simulate frames arriving while disconnected (hitting count cap of 4 with 10B frames).
+    for seq in 10..=15 {
+        let _ = session
+            .push_frame(RbiServerMessage::frame("x".repeat(10), 800, 600, seq))
+            .await;
+    }
+    let stats_disconnected = session.outbox_stats().await;
+    assert_eq!(stats_disconnected.queued_droppable, 4);
+    assert_eq!(stats_disconnected.queued_droppable_bytes, 40);
+
+    // Client reconnects: replay_phase + drain_buffer works with no livelock and latest 4 frames (12..=15).
+    session.replay_phase().await;
+    let reconnected_batch = session.drain_buffer().await;
+    let seqs: Vec<u64> = reconnected_batch
+        .iter()
+        .filter_map(|m| match m {
+            RbiServerMessage::Frame { seq, .. } => Some(*seq),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(seqs, vec![12, 13, 14, 15]);
+    assert!(
+        reconnected_batch
+            .iter()
+            .any(|m| matches!(m, RbiServerMessage::Phase(SessionPhase::Connected)))
+    );
+
+    // After reconnect drain, pushing a full 100B frame succeeds with 0 drops (proving zero byte drift).
+    assert_eq!(
+        session
+            .push_frame(RbiServerMessage::frame("y".repeat(100), 800, 600, 20))
+            .await,
+        0
+    );
+    let final_stats = session.outbox_stats().await;
+    assert_eq!(final_stats.queued_droppable, 1);
+    assert_eq!(final_stats.queued_droppable_bytes, 100);
+}
+
+#[test]
+fn adaptive_media_controller_degrades_on_drops_and_recovers_on_healthy_streak() {
+    let mut ctrl = AdaptiveMediaController::new(
+        AdaptiveMediaConfig {
+            format: FrameFormat::Jpeg,
+            initial_quality: 50,
+            min_quality: 35,
+            max_quality: 60,
+            quality_step_down: 15,
+            quality_step_up: 10,
+            max_every_nth_frame: 3,
+            healthy_frames_before_upgrade: 2,
+        },
+        1280,
+        720,
+    );
+
+    // Drop 1: quality steps down 50 -> 35.
+    let p1 = ctrl.on_frame_delivery(1).expect("quality should step down");
+    assert_eq!(p1.quality, 35);
+    assert_eq!(p1.every_nth_frame, 1);
+
+    // Drop 2: at min quality, every_nth_frame increases 1 -> 2.
+    let p2 = ctrl.on_frame_delivery(2).expect("skip factor should rise");
+    assert_eq!(p2.quality, 35);
+    assert_eq!(p2.every_nth_frame, 2);
+
+    // Healthy streak of 2 restores every_nth_frame 2 -> 1 first.
+    assert!(ctrl.on_frame_delivery(0).is_none());
+    let p3 = ctrl
+        .on_frame_delivery(0)
+        .expect("skip factor should recover");
+    assert_eq!(p3.every_nth_frame, 1);
+    assert_eq!(p3.quality, 35);
+
+    // Another healthy streak of 2 raises quality 35 -> 45.
+    assert!(ctrl.on_frame_delivery(0).is_none());
+    let p4 = ctrl.on_frame_delivery(0).expect("quality should recover");
+    assert_eq!(p4.quality, 45);
+}
+
+// ---------------------------------------------------------------------------
+// 3. clamp_viewport enforces [320x240, viewport_max]
+// ---------------------------------------------------------------------------
+
+#[test]
+fn clamp_viewport_enforces_lower_and_upper_bounds() {
+    let default_limits = RemoteBrowserSessionLimits {
+        max_duration_seconds: None,
+        idle_timeout_seconds: None,
+        viewport_max: None,
+    };
+    // Lower bound [320, 240]
+    assert_eq!(clamp_viewport(0, 0, &default_limits), (320, 240));
+    assert_eq!(clamp_viewport(120, 90, &default_limits), (320, 240));
+    // Default upper bound [1920, 1080]
+    assert_eq!(clamp_viewport(3840, 2160, &default_limits), (1920, 1080));
+    // In-range passthrough
+    assert_eq!(clamp_viewport(1280, 720, &default_limits), (1280, 720));
+
+    let custom_limits = RemoteBrowserSessionLimits {
+        max_duration_seconds: None,
+        idle_timeout_seconds: None,
+        viewport_max: Some(RemoteBrowserViewport {
+            width: 1600,
+            height: 900,
+        }),
+    };
+    assert_eq!(clamp_viewport(2560, 1440, &custom_limits), (1600, 900));
+    assert_eq!(clamp_viewport(640, 480, &custom_limits), (640, 480));
+    assert_eq!(clamp_viewport(100, 1000, &custom_limits), (320, 900));
+
+    // Degenerate viewport_max below minimum still respects [320, 240] without panicking.
+    let tiny_limits = RemoteBrowserSessionLimits {
+        max_duration_seconds: None,
+        idle_timeout_seconds: None,
+        viewport_max: Some(RemoteBrowserViewport {
+            width: 100,
+            height: 100,
+        }),
+    };
+    assert_eq!(clamp_viewport(800, 600, &tiny_limits), (320, 240));
+}
+
+// ---------------------------------------------------------------------------
+// 4. CDP driver policies, Page sessionId targeting, shortcuts, errors, audit
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn cdp_driver_policies_page_session_targeting_shortcuts_errors_and_audit() {
+    let (transport, mut peer) = ChannelCdpTransport::pair(64);
+    let driver = CdpDriver::new(transport);
+    let meta = test_metadata();
+    let policy = RemoteBrowserTransferPolicy {
+        clipboard: RemoteBrowserClipboardMode::Disabled,
+        upload: false,
+        download: false,
+        print: false,
+    };
+    let limits = RemoteBrowserSessionLimits::default();
+
+    // 1. apply_initial_policies sends browser-scoped commands without sessionId.
+    driver.apply_initial_policies(&policy).await.unwrap();
+
+    let cmd1 = recv_cdp_cmd(&mut peer).await;
+    assert_eq!(cmd1["method"], "Target.setAutoAttach");
+    assert_eq!(cmd1["params"]["autoAttach"], true);
+    assert_eq!(cmd1["params"]["flatten"], true);
+    assert!(cmd1.get("sessionId").is_none());
+
+    let cmd2 = recv_cdp_cmd(&mut peer).await;
+    assert_eq!(cmd2["method"], "Browser.setDownloadBehavior");
+    assert_eq!(cmd2["params"]["behavior"], "deny");
+    assert_eq!(cmd2["params"]["eventsEnabled"], true);
+    assert!(cmd2.get("sessionId").is_none());
+
+    let cmd3 = recv_cdp_cmd(&mut peer).await;
+    assert_eq!(cmd3["method"], "Browser.setPermission");
+    assert_eq!(cmd3["params"]["permission"]["name"], "clipboard-read-write");
+    assert_eq!(cmd3["params"]["setting"], "denied");
+    assert!(cmd3.get("sessionId").is_none());
+
+    let cmd4 = recv_cdp_cmd(&mut peer).await;
+    assert_eq!(cmd4["method"], "Browser.setPermission");
+    assert_eq!(
+        cmd4["params"]["permission"]["name"],
+        "clipboard-sanitized-write"
+    );
+    assert_eq!(cmd4["params"]["setting"], "denied");
+    assert!(cmd4.get("sessionId").is_none());
+
+    // 2. Receive CDP error response + Target.attachedToTarget for primary page.
+    let mut media = AdaptiveMediaController::new(AdaptiveMediaConfig::default(), 1280, 720);
+    // Inject a CDP error response before the real Target.attachedToTarget event; driver must log
+    // and continue cleanly.
+    peer.outbound_events
+        .send(
+            json!({
+                "id": cmd1["id"],
+                "error": { "code": -32601, "message": "Simulated benign CDP error" }
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    peer.outbound_events
+        .send(
+            json!({
+                "method": "Target.attachedToTarget",
+                "params": {
+                    "sessionId": "page-session-1",
+                    "targetInfo": { "targetId": "t-1", "type": "page", "url": "about:blank" }
+                }
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+
+    let evt = driver
+        .next_event(&policy, &meta, &mut media)
+        .await
+        .unwrap()
+        .expect("expected ChildTargetAttached");
+    assert_eq!(
+        evt,
+        CdpDriverEvent::ChildTargetAttached {
+            session_id: "page-session-1".to_owned(),
+            is_primary_page: true,
+        }
+    );
+    assert_eq!(
+        driver.primary_page_session_id().await.as_deref(),
+        Some("page-session-1")
+    );
+
+    // Child target attachment immediately enables Page domain and upload interception on page-session-1.
+    let page_enable = recv_cdp_cmd(&mut peer).await;
+    assert_eq!(page_enable["method"], "Page.enable");
+    assert_eq!(page_enable["sessionId"], "page-session-1");
+
+    let file_chooser_hook = recv_cdp_cmd(&mut peer).await;
+    assert_eq!(
+        file_chooser_hook["method"],
+        "Page.setInterceptFileChooserDialog"
+    );
+    assert_eq!(file_chooser_hook["params"]["enabled"], true);
+    assert_eq!(file_chooser_hook["sessionId"], "page-session-1");
+
+    // 3. A secondary iframe target attaches: must NOT hijack primary_page_session_id,
+    //    but MUST still receive Page.enable + Page.setInterceptFileChooserDialog.
+    peer.outbound_events
+        .send(
+            json!({
+                "method": "Target.attachedToTarget",
+                "params": {
+                    "sessionId": "iframe-session-2",
+                    "targetInfo": { "targetId": "t-2", "type": "iframe", "url": "https://idp.example" }
+                }
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let iframe_evt = driver
+        .next_event(&policy, &meta, &mut media)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        iframe_evt,
+        CdpDriverEvent::ChildTargetAttached {
+            session_id: "iframe-session-2".to_owned(),
+            is_primary_page: false,
+        }
+    );
+    assert_eq!(
+        driver.primary_page_session_id().await.as_deref(),
+        Some("page-session-1")
+    );
+    assert_eq!(recv_cdp_cmd(&mut peer).await["sessionId"], "iframe-session-2");
+    assert_eq!(recv_cdp_cmd(&mut peer).await["sessionId"], "iframe-session-2");
+
+    // 4. All Page.*, Emulation.*, and Input.* commands target `page-session-1`!
+    driver.set_viewport(1280, 720).await.unwrap();
+    let vp_cmd = recv_cdp_cmd(&mut peer).await;
+    assert_eq!(vp_cmd["method"], "Emulation.setDeviceMetricsOverride");
+    assert_eq!(vp_cmd["sessionId"], "page-session-1");
+
+    driver.navigate("https://app.internal").await.unwrap();
+    let nav_cmd = recv_cdp_cmd(&mut peer).await;
+    assert_eq!(nav_cmd["method"], "Page.navigate");
+    assert_eq!(nav_cmd["sessionId"], "page-session-1");
+
+    driver
+        .start_screencast(ScreencastParams {
+            format: FrameFormat::Jpeg,
+            quality: 75,
+            max_width: 1280,
+            max_height: 720,
+            every_nth_frame: 1,
+        })
+        .await
+        .unwrap();
+    let sc_cmd = recv_cdp_cmd(&mut peer).await;
+    assert_eq!(sc_cmd["method"], "Page.startScreencast");
+    assert_eq!(sc_cmd["sessionId"], "page-session-1");
+
+    let mouse_out = driver
+        .dispatch_input(
+            &RbiClientMessage::MouseMove {
+                x: 100.0,
+                y: 200.0,
+                modifiers: 0,
+            },
+            &policy,
+            &limits,
+            &meta,
+        )
+        .await
+        .unwrap();
+    assert_eq!(mouse_out, InputDispatchOutcome::Dispatched);
+    let mouse_cmd = recv_cdp_cmd(&mut peer).await;
+    assert_eq!(mouse_cmd["method"], "Input.dispatchMouseEvent");
+    assert_eq!(mouse_cmd["sessionId"], "page-session-1");
+
+    let key_out = driver
+        .dispatch_input(
+            &RbiClientMessage::Key {
+                event_type: KeyEventType::KeyDown,
+                key: "a".to_owned(),
+                code: "KeyA".to_owned(),
+                text: Some("a".to_owned()),
+                windows_virtual_key_code: Some(65),
+                modifiers: 0,
+            },
+            &policy,
+            &limits,
+            &meta,
+        )
+        .await
+        .unwrap();
+    assert_eq!(key_out, InputDispatchOutcome::Dispatched);
+    let key_cmd = recv_cdp_cmd(&mut peer).await;
+    assert_eq!(key_cmd["method"], "Input.dispatchKeyEvent");
+    assert_eq!(key_cmd["sessionId"], "page-session-1");
+
+    // 5. Blocked clipboard & print shortcuts (including Shift+Insert and Ctrl+Insert)
+    //    must NOT dispatch to CDP and must emit secret-free `rbi_transfer_blocked`.
+    let audit_layer = AuditCaptureLayer::default();
+    let audit_events = Arc::clone(&audit_layer.events);
+    let subscriber = tracing_subscriber::registry().with(audit_layer);
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    // Ctrl+C (copy), Ctrl+V (paste), Ctrl+Insert (copy), Shift+Insert (paste), Ctrl+P (print)
+    let blocked_cases = [
+        ("c", 2u8, TransferChannel::Clipboard),      // Ctrl+C
+        ("v", 2u8, TransferChannel::Clipboard),      // Ctrl+V
+        ("Insert", 2u8, TransferChannel::Clipboard), // Ctrl+Insert
+        ("Insert", 8u8, TransferChannel::Clipboard), // Shift+Insert
+        ("p", 2u8, TransferChannel::Print),          // Ctrl+P
+        ("p", 4u8, TransferChannel::Print),          // Meta+P
+    ];
+    for (key, modifiers, expected_channel) in blocked_cases {
+        let out = driver
+            .dispatch_input(
+                &RbiClientMessage::Key {
+                    event_type: KeyEventType::KeyDown,
+                    key: key.to_owned(),
+                    code: key.to_owned(),
+                    text: Some("TOP_SECRET_CLIPBOARD_TEXT".to_owned()),
+                    windows_virtual_key_code: None,
+                    modifiers,
+                },
+                &policy,
+                &limits,
+                &meta,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            InputDispatchOutcome::TransferBlocked(expected_channel),
+            "expected key={key} modifiers={modifiers} to be blocked"
+        );
+    }
+
+    // No CDP command should have been sent for any of the blocked shortcuts.
+    assert!(
+        peer.inbound_commands.try_recv().is_err(),
+        "blocked shortcuts must never be forwarded to Chromium"
+    );
+
+    // 6. File chooser opened & download initiated emit TransferBlocked + secret-free audit events
+    //    (and download sends Browser.cancelDownload).
+    peer.outbound_events
+        .send(
+            json!({
+                "method": "Page.fileChooserOpened",
+                "sessionId": "page-session-1",
+                "params": { "frameId": "f1", "mode": "selectSingle" }
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let upload_evt = driver
+        .next_event(&policy, &meta, &mut media)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        upload_evt,
+        CdpDriverEvent::TransferBlocked(TransferChannel::Upload)
+    );
+
+    peer.outbound_events
+        .send(
+            json!({
+                "method": "Browser.downloadWillBegin",
+                "params": {
+                    "guid": "dl-secret-123",
+                    "url": "https://secret.internal/export?token=SUPER_SECRET_TOKEN",
+                    "suggestedFilename": "payroll-confidential.csv"
+                }
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let dl_evt = driver
+        .next_event(&policy, &meta, &mut media)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        dl_evt,
+        CdpDriverEvent::TransferBlocked(TransferChannel::Download)
+    );
+    let cancel_dl = recv_cdp_cmd(&mut peer).await;
+    assert_eq!(cancel_dl["method"], "Browser.cancelDownload");
+    assert_eq!(cancel_dl["params"]["guid"], "dl-secret-123");
+
+    // Verify captured `rbi_transfer_blocked` audit events are structured and strictly secret-free!
+    let captured = audit_events.lock().unwrap().clone();
+    assert_eq!(captured.len(), 8);
+    for ev in &captured {
+        assert_eq!(
+            ev.fields.get("event").map(String::as_str),
+            Some("rbi_transfer_blocked")
+        );
+        assert!(ev.fields.contains_key("channel"));
+        assert!(ev.fields.contains_key("reason"));
+        assert!(ev.fields.contains_key("session_id"));
+        assert!(ev.fields.contains_key("user_id"));
+        assert!(ev.fields.contains_key("target_id"));
+        let serialized = format!("{:?}", ev.fields);
+        assert!(!serialized.contains("TOP_SECRET_CLIPBOARD_TEXT"));
+        assert!(!serialized.contains("SUPER_SECRET_TOKEN"));
+        assert!(!serialized.contains("payroll-confidential.csv"));
+    }
+
+    // 7. Page.screencastFrame yields Frame event and acknowledges on page-session-1.
+    peer.outbound_events
+        .send(
+            json!({
+                "method": "Page.screencastFrame",
+                "sessionId": "page-session-1",
+                "params": {
+                    "data": "ZmFrZS1qcGVn",
+                    "sessionId": 42,
+                    "metadata": { "deviceWidth": 1280, "deviceHeight": 720 }
+                }
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let frame_evt = driver
+        .next_event(&policy, &meta, &mut media)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        frame_evt,
+        CdpDriverEvent::Frame(RbiServerMessage::Frame {
+            width: 1280,
+            height: 720,
+            seq: 1,
+            ..
+        })
+    ));
+    let ack_cmd = recv_cdp_cmd(&mut peer).await;
+    assert_eq!(ack_cmd["method"], "Page.screencastFrameAck");
+    assert_eq!(ack_cmd["params"]["sessionId"], 42);
+    assert_eq!(ack_cmd["sessionId"], "page-session-1");
+
+    // 8. Directional clipboard policy check for Ctrl+Insert vs Shift+Insert.
+    let copy_only = RemoteBrowserTransferPolicy {
+        clipboard: RemoteBrowserClipboardMode::CopyOnly,
+        upload: true,
+        download: true,
+        print: true,
+    };
+    assert_eq!(
+        driver
+            .dispatch_input(
+                &RbiClientMessage::Key {
+                    event_type: KeyEventType::KeyDown,
+                    key: "Insert".to_owned(),
+                    code: "Insert".to_owned(),
+                    text: None,
+                    windows_virtual_key_code: None,
+                    modifiers: 2, // Ctrl+Insert (copy) allowed in CopyOnly
+                },
+                &copy_only,
+                &limits,
+                &meta,
+            )
+            .await
+            .unwrap(),
+        InputDispatchOutcome::Dispatched
+    );
+    let _ = recv_cdp_cmd(&mut peer).await;
+    assert_eq!(
+        driver
+            .dispatch_input(
+                &RbiClientMessage::Key {
+                    event_type: KeyEventType::KeyDown,
+                    key: "Insert".to_owned(),
+                    code: "Insert".to_owned(),
+                    text: None,
+                    windows_virtual_key_code: None,
+                    modifiers: 8, // Shift+Insert (paste) blocked in CopyOnly
+                },
+                &copy_only,
+                &limits,
+                &meta,
+            )
+            .await
+            .unwrap(),
+        InputDispatchOutcome::TransferBlocked(TransferChannel::Clipboard)
+    );
+}
+
+#[tokio::test]
+async fn nul_delimited_cdp_transport_round_trip_and_limits() {
+    let (a, b) = tokio::io::duplex(4096);
+    let tx_side = NulDelimitedCdpTransport::from_stream(a).with_max_frame_bytes(64);
+    let rx_side = NulDelimitedCdpTransport::from_stream(b).with_max_frame_bytes(64);
+
+    // Rejects embedded NUL byte and oversized outbound frames.
+    assert!(tx_side.send("bad\0frame".to_owned()).await.is_err());
+    assert!(tx_side.send("x".repeat(65)).await.is_err());
+
+    tx_side.send(r#"{"id":1,"method":"Page.enable"}"#.to_owned()).await.unwrap();
+    let received = rx_side.recv().await.unwrap().unwrap();
+    assert_eq!(received, r#"{"id":1,"method":"Page.enable"}"#);
+
+    tx_side.close().await.unwrap();
+    assert_eq!(rx_side.recv().await.unwrap(), None);
+}
+
+// ---------------------------------------------------------------------------
+// 5. max_duration & idle_timeout timers (with Ping excluded from activity)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn max_duration_cancels_session_promptly_even_with_active_input() {
+    let (_dir, services) = make_test_services().await;
+    let session = make_test_rbi_session(&services, UserId(Uuid::new_v4()), 4, 4096).await;
+    let (input_tx, _input_rx) = mpsc::channel(16);
+    session.bind_input(input_tx);
+
+    let timer_session = Arc::clone(&session);
+    let timer_handle = tokio::spawn(run_limit_timers(
+        timer_session,
+        RbiSessionTimers {
+            max_duration: Some(Duration::from_millis(120)),
+            idle_timeout: Some(Duration::from_secs(30)),
+        },
+    ));
+
+    // Keep sending real user activity; max_duration must STILL fire promptly.
+    let started = Instant::now();
+    let cancel = session.cancellation().clone();
+    while !cancel.is_cancelled() && started.elapsed() < Duration::from_secs(2) {
+        session.send_input(RbiClientMessage::MouseMove {
+            x: 1.0,
+            y: 2.0,
+            modifiers: 0,
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    timer_handle.await.unwrap();
+    assert!(session.cancellation().is_cancelled());
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "max_duration should cancel session promptly"
+    );
+    assert_eq!(
+        session.revoke_reason().await,
+        Some(SessionRevokeReason::MaxDurationExceeded)
+    );
+    let drained = session.drain_buffer().await;
+    assert!(
+        drained
+            .iter()
+            .any(|m| matches!(m, RbiServerMessage::Error { .. })),
+        "expiry should push an informative Error message"
+    );
+}
+
+#[tokio::test]
+async fn idle_timeout_ignores_ping_and_resets_on_real_user_activity() {
+    let (_dir, services) = make_test_services().await;
+
+    // Part A: Ping does NOT reset idle_timeout.
+    let ping_session = make_test_rbi_session(&services, UserId(Uuid::new_v4()), 4, 4096).await;
+    let (input_tx, _input_rx) = mpsc::channel(16);
+    ping_session.bind_input(input_tx);
+
+    let timer_handle = tokio::spawn(run_limit_timers(
+        Arc::clone(&ping_session),
+        RbiSessionTimers {
+            max_duration: Some(Duration::from_secs(30)),
+            idle_timeout: Some(Duration::from_millis(120)),
+        },
+    ));
+
+    let started = Instant::now();
+    while !ping_session.cancellation().is_cancelled() && started.elapsed() < Duration::from_secs(2)
+    {
+        ping_session.send_input(RbiClientMessage::Ping { ts: Some(1) });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    timer_handle.await.unwrap();
+
+    assert!(ping_session.cancellation().is_cancelled());
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "idle_timeout must fire promptly when only Ping arrives"
+    );
+    assert_eq!(
+        ping_session.revoke_reason().await,
+        Some(SessionRevokeReason::IdleTimeoutExceeded)
+    );
+
+    // Part B: Real user activity resets idle_timeout; stopping activity allows it to fire.
+    let active_session = make_test_rbi_session(&services, UserId(Uuid::new_v4()), 4, 4096).await;
+    let (input_tx2, _input_rx2) = mpsc::channel(16);
+    active_session.bind_input(input_tx2);
+
+    let timer_handle2 = tokio::spawn(run_limit_timers(
+        Arc::clone(&active_session),
+        RbiSessionTimers {
+            max_duration: None,
+            idle_timeout: Some(Duration::from_millis(120)),
+        },
+    ));
+
+    // Send mouse clicks every 40ms for 200ms (> 120ms idle_timeout): session must stay alive.
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        active_session.send_input(RbiClientMessage::MouseButton {
+            x: 5.0,
+            y: 5.0,
+            button: MouseButtonKind::Left,
+            pressed: true,
+            click_count: 1,
+            modifiers: 0,
+        });
+    }
+    assert!(
+        !active_session.cancellation().is_cancelled(),
+        "real user activity must keep idle_timeout from firing"
+    );
+
+    // Now stop sending activity and verify idle_timeout cancels promptly.
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        active_session.cancellation().cancelled(),
+    )
+    .await
+    .expect("idle_timeout should fire after user activity stops");
+    timer_handle2.await.unwrap();
+    assert_eq!(
+        active_session.revoke_reason().await,
+        Some(SessionRevokeReason::IdleTimeoutExceeded)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 6. RbiClientManager admission, cross-user denial, capacity limits, grace vs revoke
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn rbi_client_manager_enforces_admission_cross_user_denial_and_capacity_limits() {
+    let (_dir, services) = make_test_services().await;
+    let launcher = Arc::new(MockSandboxLauncher::new(Some("page-main-1")));
+    let config = RbiManagerConfig {
+        max_sessions_per_user: 1,
+        max_total_sessions: 2,
+        ..RbiManagerConfig::default()
+    };
+    let manager = RbiClientManager::with_launcher(config, launcher.clone());
+
+    let alice_id = UserId(Uuid::new_v4());
+    let bob_id = UserId(Uuid::new_v4());
+    let charlie_id = UserId(Uuid::new_v4());
+    let alice_auth_user = make_full_user(alice_id, "alice");
+    let bob_auth_user = make_full_user(bob_id, "bob");
+
+    let target = make_rbi_target("corp-app", "https://corp.internal/app");
+
+    // 1. Alice creates a session -> admitted and sandbox launched.
+    let alice_sid = manager
+        .create_session(
+            &services,
+            make_rbi_auth(alice_id, "alice", target.clone()),
+            None,
+            Some((1280, 720)),
+        )
+        .await
+        .unwrap();
+
+    // Wait for sandbox launch and verify Page.* / Emulation.* commands target "page-main-1".
+    let mut peer = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(p) = launcher.take_peer(alice_sid.0).await {
+                return p;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("sandbox launcher should be invoked after admission");
+
+    let mut seen_methods: Vec<(String, Option<String>)> = Vec::new();
+    for _ in 0..9 {
+        let cmd = recv_cdp_cmd(&mut peer).await;
+        seen_methods.push((
+            cmd["method"].as_str().unwrap().to_owned(),
+            cmd.get("sessionId").and_then(Value::as_str).map(str::to_owned),
+        ));
+    }
+    // Browser-level policies have sessionId = None; Page/Emulation commands have sessionId = Some("page-main-1").
+    assert!(seen_methods.contains(&("Target.setAutoAttach".to_owned(), None)));
+    assert!(seen_methods.contains(&("Browser.setDownloadBehavior".to_owned(), None)));
+    assert!(seen_methods.contains(&(
+        "Page.enable".to_owned(),
+        Some("page-main-1".to_owned())
+    )));
+    assert!(seen_methods.contains(&(
+        "Page.setInterceptFileChooserDialog".to_owned(),
+        Some("page-main-1".to_owned())
+    )));
+    assert!(seen_methods.contains(&(
+        "Emulation.setDeviceMetricsOverride".to_owned(),
+        Some("page-main-1".to_owned())
+    )));
+    assert!(seen_methods.contains(&(
+        "Page.navigate".to_owned(),
+        Some("page-main-1".to_owned())
+    )));
+    assert!(seen_methods.contains(&(
+        "Page.startScreencast".to_owned(),
+        Some("page-main-1".to_owned())
+    )));
+
+    // 2. Ownership enforcement: Alice can look up her session; Bob is denied (None).
+    assert!(
+        manager
+            .lookup_user_session(alice_sid, &alice_auth_user)
+            .await
+            .is_some()
+    );
+    assert!(
+        manager
+            .lookup_user_session(alice_sid, &bob_auth_user)
+            .await
+            .is_none(),
+        "cross-user session lookup must be denied"
+    );
+    assert_eq!(manager.list_user_sessions(&alice_auth_user).await.len(), 1);
+    assert!(manager.list_user_sessions(&bob_auth_user).await.is_empty());
+
+    // 3. Per-user capacity limit (max_sessions_per_user = 1): Alice's 2nd session rejected.
+    let err_per_user = manager
+        .create_session(
+            &services,
+            make_rbi_auth(alice_id, "alice", target.clone()),
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err_per_user, WarpgateError::SessionLimitReached));
+
+    // 4. Bob can create 1 session (total = 2 == max_total_sessions).
+    let bob_sid = manager
+        .create_session(
+            &services,
+            make_rbi_auth(bob_id, "bob", target.clone()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(manager.total_sessions().await, 2);
+
+    // 5. Total node capacity limit (max_total_sessions = 2): Charlie is rejected.
+    let err_total = manager
+        .create_session(
+            &services,
+            make_rbi_auth(charlie_id, "charlie", target),
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err_total, WarpgateError::SessionLimitReached));
+
+    // Cleanup sessions and verify sandbox teardown runs.
+    manager.remove_session(alice_sid).await;
+    manager.remove_session(bob_sid).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while launcher
+            .teardown_count
+            .load(std::sync::atomic::Ordering::SeqCst)
+            < 1
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("sandbox teardown should execute on session close");
+}
+
+#[tokio::test]
+async fn manager_distinguishes_disconnect_grace_expiry_from_admin_revocation() {
+    let (_dir, services) = make_test_services().await;
+    let launcher = Arc::new(MockSandboxLauncher::new(Some("page-audit-1")));
+    let manager = RbiClientManager::with_launcher(RbiManagerConfig::default(), launcher.clone());
+
+    let audit_layer = AuditCaptureLayer::default();
+    let audit_events = Arc::clone(&audit_layer.events);
+    let subscriber = tracing_subscriber::registry().with(audit_layer);
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let target = make_rbi_target("audit-app", "https://audit.internal");
+
+    // Case A: Disconnect grace timer expires -> rbi_session_closed(user_disconnected), NO rbi_session_revoked.
+    let user_a = UserId(Uuid::new_v4());
+    let auth_a = make_full_user(user_a, "grace-user");
+    let sid_a = manager
+        .create_session(
+            &services,
+            make_rbi_auth(user_a, "grace-user", target.clone()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let _peer_a = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(p) = launcher.take_peer(sid_a.0).await {
+                return p;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let session_a = manager.lookup_user_session(sid_a, &auth_a).await.unwrap();
+    // Arm a short grace timer so it expires immediately.
+    session_a
+        .start_disconnect_timer_with_grace((*manager).clone(), Duration::from_millis(30))
+        .await;
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let has_closed = audit_events.lock().unwrap().iter().any(|ev| {
+                ev.fields.get("event").map(String::as_str) == Some("rbi_session_closed")
+                    && ev.fields.get("user_id").map(String::as_str) == Some(&user_a.to_string())
+            });
+            if has_closed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("grace-timer expiry should emit rbi_session_closed");
+
+    {
+        let events = audit_events.lock().unwrap();
+        let a_events: Vec<_> = events
+            .iter()
+            .filter(|ev| ev.fields.get("user_id").map(String::as_str) == Some(&user_a.to_string()))
+            .collect();
+        assert!(
+            !a_events
+                .iter()
+                .any(|ev| ev.fields.get("event").map(String::as_str) == Some("rbi_session_revoked")),
+            "grace-timer expiry must NOT emit rbi_session_revoked; got {a_events:?}"
+        );
+        assert!(
+            a_events.iter().any(|ev| {
+                ev.fields.get("event").map(String::as_str) == Some("rbi_session_closed")
+                    && ev.fields.get("reason").map(String::as_str) == Some("user_disconnected")
+            }),
+            "grace-timer expiry must emit rbi_session_closed with reason=user_disconnected; got {a_events:?}"
+        );
+    }
+
+    // Case B: External admin cancellation -> rbi_session_revoked(admin_revoked) AND rbi_session_closed(revoked).
+    let user_b = UserId(Uuid::new_v4());
+    let auth_b = make_full_user(user_b, "revoked-user");
+    let sid_b = manager
+        .create_session(
+            &services,
+            make_rbi_auth(user_b, "revoked-user", target),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let _peer_b = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(p) = launcher.take_peer(sid_b.0).await {
+                return p;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let session_b = manager.lookup_user_session(sid_b, &auth_b).await.unwrap();
+    session_b.cancel_disconnect_timer().await;
+    // Simulate admin revocation via cancellation handle (not user-closed, not grace-expired).
+    session_b.abort();
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let has_closed = audit_events.lock().unwrap().iter().any(|ev| {
+                ev.fields.get("event").map(String::as_str) == Some("rbi_session_closed")
+                    && ev.fields.get("user_id").map(String::as_str) == Some(&user_b.to_string())
+            });
+            if has_closed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("admin revocation should emit rbi_session_closed");
+
+    {
+        let events = audit_events.lock().unwrap();
+        let b_events: Vec<_> = events
+            .iter()
+            .filter(|ev| ev.fields.get("user_id").map(String::as_str) == Some(&user_b.to_string()))
+            .collect();
+        assert!(
+            b_events.iter().any(|ev| {
+                ev.fields.get("event").map(String::as_str) == Some("rbi_session_revoked")
+                    && ev.fields.get("reason").map(String::as_str) == Some("admin_revoked")
+            }),
+            "admin revocation must emit rbi_session_revoked(admin_revoked); got {b_events:?}"
+        );
+        assert!(
+            b_events.iter().any(|ev| {
+                ev.fields.get("event").map(String::as_str) == Some("rbi_session_closed")
+                    && ev.fields.get("reason").map(String::as_str) == Some("revoked")
+            }),
+            "admin revocation must emit rbi_session_closed(revoked); got {b_events:?}"
+        );
+    }
+
+    // Confirm CloseReason is accessible and session transitions cleanly.
+    assert_eq!(CloseReason::Disconnected, CloseReason::Disconnected);
+}

@@ -44,6 +44,8 @@ use warpgate_common_http::{
 };
 use warpgate_core::{ProtocolServer, Services};
 use warpgate_db_entities::Parameters::RecordingsStorageConfig;
+use warpgate_rbi::RbiClientManager;
+use warpgate_rbi::api::ws_handler as rbi_web_client_ws_handler;
 use warpgate_tls::TlsCertificateAndPrivateKey;
 use warpgate_web::Assets;
 use warpgate_web_desktop::WebDesktopClientManager;
@@ -186,10 +188,12 @@ impl ProtocolServer for HTTPProtocolServer {
         // /@warpgate/ routes
         let web_ssh_manager = Arc::new(WebSshClientManager::new());
         let web_desktop_manager = Arc::new(WebDesktopClientManager::new());
+        let web_rbi_manager = Arc::new(RbiClientManager::from_env());
         let at_warpgate_endpoints = || {
             let services = self.services.clone();
             let web_ssh_manager = web_ssh_manager.clone();
             let web_desktop_manager = web_desktop_manager.clone();
+            let web_rbi_manager = web_rbi_manager.clone();
             let api_service = {
                 OpenApiService::new(crate::api::get(), "Warpgate user API", warpgate_version())
                     .server("/@warpgate/api")
@@ -258,6 +262,10 @@ impl ProtocolServer for HTTPProtocolServer {
                     endpoint_auth(forward_ws_to_session_owner(desktop_web_client_ws_handler)),
                 )
                 .at(
+                    "/api/web-rbi/sessions/:session_id/stream",
+                    endpoint_auth(forward_ws_to_session_owner(rbi_web_client_ws_handler)),
+                )
+                .at(
                     "",
                     EmbeddedFileEndpoint::<Assets>::new("src/gateway/index.html")
                         .with(cache_bust())
@@ -294,6 +302,7 @@ impl ProtocolServer for HTTPProtocolServer {
                 })
                 .data(web_ssh_manager)
                 .data(web_desktop_manager)
+                .data(web_rbi_manager)
                 .with(SecurityHeadersMiddleware)
         };
 

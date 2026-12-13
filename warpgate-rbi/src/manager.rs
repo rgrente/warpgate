@@ -1,0 +1,639 @@
+use std::fs;
+use std::net::SocketAddr;
+use std::ops::Deref;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use async_trait::async_trait;
+use futures::future::BoxFuture;
+use tokio::net::UnixStream;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use tracing::{Instrument, debug, info_span, warn};
+use uuid::Uuid;
+use warpgate_common::{
+    Protocol, RemoteBrowserClipboardMode, TargetRemoteBrowserOptions, UserSessionId, WarpgateError,
+};
+use warpgate_core::{AdmittedTarget, Services, TargetAuthorization};
+use warpgate_db_entities::Target::TargetKind;
+use warpgate_rbi_broker::{
+    BrokerClient, GuestClipboardMode, GuestHandshakeAck, GuestSessionConfig, GuestTransferPolicy,
+    SessionProfile, read_frame, write_frame,
+};
+use warpgate_web_clients_common::{
+    ClientManager, LiveSessionPhase, register_provisional_web_client_session,
+    run_web_client_lifecycle,
+};
+
+use crate::audit::{
+    SessionCloseReason, SessionRevokeReason, emit_session_admitted, emit_session_closed,
+    emit_session_revoked,
+};
+use crate::cdp::{
+    CdpDriver, CdpDriverEvent, CdpTransport, InputDispatchOutcome, NulDelimitedCdpTransport,
+};
+use crate::error::RbiError;
+use crate::media::{
+    AdaptiveMediaConfig, AdaptiveMediaController, DEFAULT_MAX_BUFFERED_FRAME_BYTES,
+    DEFAULT_MAX_BUFFERED_FRAMES, clamp_viewport,
+};
+use crate::policy::{EgressPolicy, SessionMetadata};
+use crate::protocol::{FrameFormat, RbiClientMessage, RbiServerMessage};
+use crate::proxy::{EgressProxy, UdsEgressListener};
+use crate::session::{INPUT_CHANNEL_CAPACITY, RbiSession, RbiSessionTimers, run_limit_timers};
+
+/// Default maximum concurrent RBI sessions per user.
+pub const DEFAULT_MAX_SESSIONS_PER_USER: usize = 4;
+/// Default maximum concurrent RBI sessions across all users on one Warpgate node.
+pub const DEFAULT_MAX_TOTAL_SESSIONS: usize = 32;
+/// Default Unix domain socket path for `warpgate-rbi-broker`.
+pub const DEFAULT_BROKER_SOCKET_PATH: &str = "/run/warpgate-rbi-broker/broker.sock";
+/// Default directory for per-session host egress Unix domain sockets.
+pub const DEFAULT_EGRESS_SOCKET_DIR: &str = "/run/warpgate-rbi/egress";
+/// Environment variable overriding `DEFAULT_BROKER_SOCKET_PATH`.
+pub const ENV_BROKER_SOCKET_PATH: &str = "WARPGATE_RBI_BROKER_SOCKET";
+/// Environment variable overriding `DEFAULT_EGRESS_SOCKET_DIR`.
+pub const ENV_EGRESS_SOCKET_DIR: &str = "WARPGATE_RBI_EGRESS_DIR";
+
+/// Configuration for [`RbiClientManager`].
+#[derive(Debug, Clone)]
+pub struct RbiManagerConfig {
+    pub broker_socket_path: PathBuf,
+    pub egress_socket_dir: PathBuf,
+    pub profile: SessionProfile,
+    pub max_sessions_per_user: usize,
+    pub max_total_sessions: usize,
+    pub max_buffered_frames: usize,
+    pub max_buffered_frame_bytes: usize,
+    pub frame_format: FrameFormat,
+    /// Optional override for `max_duration` / `idle_timeout` timers (primarily for tests).
+    pub timer_override: Option<RbiSessionTimers>,
+}
+
+impl Default for RbiManagerConfig {
+    fn default() -> Self {
+        Self {
+            broker_socket_path: PathBuf::from(DEFAULT_BROKER_SOCKET_PATH),
+            egress_socket_dir: PathBuf::from(DEFAULT_EGRESS_SOCKET_DIR),
+            profile: SessionProfile::Standard,
+            max_sessions_per_user: DEFAULT_MAX_SESSIONS_PER_USER,
+            max_total_sessions: DEFAULT_MAX_TOTAL_SESSIONS,
+            max_buffered_frames: DEFAULT_MAX_BUFFERED_FRAMES,
+            max_buffered_frame_bytes: DEFAULT_MAX_BUFFERED_FRAME_BYTES,
+            frame_format: FrameFormat::Jpeg,
+            timer_override: None,
+        }
+    }
+}
+
+impl RbiManagerConfig {
+    /// Builds configuration reading optional `WARPGATE_RBI_BROKER_SOCKET` and
+    /// `WARPGATE_RBI_EGRESS_DIR` environment variables.
+    pub fn from_env() -> Self {
+        let mut cfg = Self::default();
+        if let Ok(path) = std::env::var(ENV_BROKER_SOCKET_PATH)
+            && !path.trim().is_empty()
+        {
+            cfg.broker_socket_path = PathBuf::from(path);
+        }
+        if let Ok(dir) = std::env::var(ENV_EGRESS_SOCKET_DIR)
+            && !dir.trim().is_empty()
+        {
+            cfg.egress_socket_dir = PathBuf::from(dir);
+        }
+        cfg
+    }
+}
+
+/// Converts Warpgate's `TargetRemoteBrowserOptions` into the guest supervisor's
+/// `GuestSessionConfig` sent once during the single-shot control handshake.
+pub fn build_guest_session_config(
+    session_id: Uuid,
+    options: &TargetRemoteBrowserOptions,
+    viewport: (u16, u16),
+    custom_ca_pem: Option<String>,
+) -> GuestSessionConfig {
+    let clipboard = match options.transfer_policy.clipboard {
+        RemoteBrowserClipboardMode::Disabled => GuestClipboardMode::Disabled,
+        RemoteBrowserClipboardMode::CopyOnly => GuestClipboardMode::CopyOnly,
+        RemoteBrowserClipboardMode::PasteOnly => GuestClipboardMode::PasteOnly,
+        RemoteBrowserClipboardMode::Bidirectional => GuestClipboardMode::Bidirectional,
+    };
+
+    GuestSessionConfig {
+        session_id,
+        target_url: options.url.clone(),
+        transfer_policy: GuestTransferPolicy {
+            clipboard,
+            upload: options.transfer_policy.upload,
+            download: options.transfer_policy.download,
+            print: options.transfer_policy.print,
+        },
+        custom_ca_pem,
+        viewport_width: Some(viewport.0),
+        viewport_height: Some(viewport.1),
+    }
+}
+
+/// Running isolated sandbox instance returned by [`RbiSandboxLauncher`].
+pub struct RbiSandboxInstance {
+    pub cdp_transport: Arc<dyn CdpTransport>,
+    teardown: Option<Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send>>,
+}
+
+impl RbiSandboxInstance {
+    pub fn new(
+        cdp_transport: Arc<dyn CdpTransport>,
+        teardown: impl FnOnce() -> BoxFuture<'static, ()> + Send + 'static,
+    ) -> Self {
+        Self {
+            cdp_transport,
+            teardown: Some(Box::new(teardown)),
+        }
+    }
+
+    pub fn without_teardown(cdp_transport: Arc<dyn CdpTransport>) -> Self {
+        Self {
+            cdp_transport,
+            teardown: None,
+        }
+    }
+
+    /// Tears down the sandbox (egress proxy + broker `DestroySession`) unconditionally.
+    pub async fn shutdown(mut self) {
+        let _ = self.cdp_transport.close().await;
+        if let Some(teardown) = self.teardown.take() {
+            teardown().await;
+        }
+    }
+}
+
+/// Strategy for spawning and tearing down an isolated RBI sandbox.
+///
+/// Production uses [`BrokerSandboxLauncher`] backed by `warpgate-rbi-broker`'s [`BrokerClient`],
+/// per-session [`EgressProxy`], single-shot [`GuestSessionConfig`] handshake, and NUL-delimited
+/// CDP pipe. Tests can supply an in-memory launcher.
+#[async_trait]
+pub trait RbiSandboxLauncher: Send + Sync {
+    async fn launch(
+        &self,
+        session_id: Uuid,
+        options: &TargetRemoteBrowserOptions,
+        metadata: &SessionMetadata,
+        viewport: (u16, u16),
+    ) -> Result<RbiSandboxInstance, RbiError>;
+}
+
+/// Default production sandbox launcher backed by `warpgate-rbi-broker` and host `EgressProxy`.
+#[derive(Debug, Clone)]
+pub struct BrokerSandboxLauncher {
+    broker: BrokerClient,
+    egress_socket_dir: PathBuf,
+    profile: SessionProfile,
+}
+
+impl BrokerSandboxLauncher {
+    pub fn new(
+        broker_socket_path: impl Into<PathBuf>,
+        egress_socket_dir: impl Into<PathBuf>,
+        profile: SessionProfile,
+    ) -> Self {
+        Self {
+            broker: BrokerClient::new(broker_socket_path),
+            egress_socket_dir: egress_socket_dir.into(),
+            profile,
+        }
+    }
+}
+
+#[async_trait]
+impl RbiSandboxLauncher for BrokerSandboxLauncher {
+    async fn launch(
+        &self,
+        session_id: Uuid,
+        options: &TargetRemoteBrowserOptions,
+        metadata: &SessionMetadata,
+        viewport: (u16, u16),
+    ) -> Result<RbiSandboxInstance, RbiError> {
+        let policy = EgressPolicy::from_target_options(options, metadata.clone())?;
+        let proxy = EgressProxy::new(policy)?;
+
+        let mut custom_ca_parts: Vec<String> = Vec::new();
+        if let Some(target_ca) = &options.tls.ca
+            && !target_ca.trim().is_empty()
+        {
+            custom_ca_parts.push(target_ca.trim().to_owned());
+        }
+        if let Some(ephemeral_ca_pem) = proxy.ca_cert_pem() {
+            custom_ca_parts.push(ephemeral_ca_pem.to_owned());
+        }
+
+        let custom_ca_pem = if custom_ca_parts.is_empty() {
+            None
+        } else {
+            Some(custom_ca_parts.join("\n"))
+        };
+
+        fs::create_dir_all(&self.egress_socket_dir)?;
+        #[cfg(unix)]
+        fs::set_permissions(&self.egress_socket_dir, fs::Permissions::from_mode(0o700))?;
+
+        let egress_socket_path = self
+            .egress_socket_dir
+            .join(format!("rbi-egress-{session_id}.sock"));
+        let egress_handle = UdsEgressListener::bind(&egress_socket_path, Arc::new(proxy))?.spawn();
+
+        let broker = self.broker.clone();
+        let spawned = match broker.spawn_session(session_id, self.profile).await {
+            Ok(info) => info,
+            Err(err) => {
+                egress_handle.shutdown().await;
+                return Err(RbiError::Broker(err));
+            }
+        };
+
+        // Single-shot host-to-guest control handshake over the broker's vsock UDS channel.
+        let guest_cfg = build_guest_session_config(session_id, options, viewport, custom_ca_pem);
+        let cdp_stream = match perform_guest_handshake(&spawned.vsock_uds_path, &guest_cfg).await {
+            Ok(stream) => stream,
+            Err(err) => {
+                let _ = broker.destroy_session(session_id).await;
+                egress_handle.shutdown().await;
+                return Err(err);
+            }
+        };
+
+        let transport: Arc<dyn CdpTransport> =
+            Arc::new(NulDelimitedCdpTransport::from_stream(cdp_stream));
+
+        Ok(RbiSandboxInstance::new(transport, move || {
+            Box::pin(async move {
+                if let Err(err) = broker.destroy_session(session_id).await {
+                    warn!(
+                        session_id = %session_id,
+                        error = %err,
+                        "Failed to destroy RBI sandbox via broker"
+                    );
+                }
+                egress_handle.shutdown().await;
+            })
+        }))
+    }
+}
+
+async fn perform_guest_handshake(
+    vsock_uds_path: &std::path::Path,
+    guest_cfg: &GuestSessionConfig,
+) -> Result<UnixStream, RbiError> {
+    let mut stream = UnixStream::connect(vsock_uds_path)
+        .await
+        .map_err(|e| RbiError::Handshake(format!("failed to connect to guest control socket: {e}")))?;
+    write_frame(&mut stream, guest_cfg)
+        .await
+        .map_err(|e| RbiError::Handshake(format!("failed to send guest session config: {e}")))?;
+    let ack: GuestHandshakeAck = read_frame(&mut stream)
+        .await
+        .map_err(|e| RbiError::Handshake(format!("failed to read guest handshake ack: {e}")))?
+        .ok_or_else(|| {
+            RbiError::Handshake("guest closed control socket before handshake ack".to_owned())
+        })?;
+    if ack.session_id != guest_cfg.session_id {
+        return Err(RbiError::Handshake(format!(
+            "guest handshake ack session_id mismatch: expected {}, got {}",
+            guest_cfg.session_id, ack.session_id
+        )));
+    }
+    Ok(stream)
+}
+
+/// Manages active Remote Browser Isolation (RBI) sessions across users, enforcing capacity limits,
+/// `user_id` ownership, `warpgate-web-clients-common` admission/lifecycle, timers, and broker teardown.
+pub struct RbiClientManager {
+    registry: ClientManager<RbiSession>,
+    config: RbiManagerConfig,
+    launcher: Arc<dyn RbiSandboxLauncher>,
+}
+
+impl Default for RbiClientManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Deref for RbiClientManager {
+    type Target = ClientManager<RbiSession>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.registry
+    }
+}
+
+impl RbiClientManager {
+    pub fn new() -> Self {
+        Self::with_config(RbiManagerConfig::default())
+    }
+
+    pub fn from_env() -> Self {
+        Self::with_config(RbiManagerConfig::from_env())
+    }
+
+    pub fn with_config(config: RbiManagerConfig) -> Self {
+        let launcher = Arc::new(BrokerSandboxLauncher::new(
+            config.broker_socket_path.clone(),
+            config.egress_socket_dir.clone(),
+            config.profile,
+        ));
+        Self::with_launcher(config, launcher)
+    }
+
+    pub fn with_launcher(config: RbiManagerConfig, launcher: Arc<dyn RbiSandboxLauncher>) -> Self {
+        Self {
+            registry: ClientManager::new(),
+            config,
+            launcher,
+        }
+    }
+
+    pub const fn config(&self) -> &RbiManagerConfig {
+        &self.config
+    }
+
+    /// Creates, registers, and launches an RBI session for an authorized `RemoteBrowser` target.
+    pub async fn create_session(
+        &self,
+        services: &Services,
+        authorization: TargetAuthorization,
+        remote_address: Option<SocketAddr>,
+        viewport: Option<(u16, u16)>,
+    ) -> Result<UserSessionId, WarpgateError> {
+        let authorization = authorization.narrow::<TargetRemoteBrowserOptions>()?;
+        let user_id = authorization.user_info().id;
+        let username = authorization.user_info().username.clone();
+        let target_name = authorization.target().name.clone();
+        let target_kind = TargetKind::RemoteBrowser;
+
+        let cancel = CancellationToken::new();
+        let server_handle = register_provisional_web_client_session(
+            services,
+            Protocol::RemoteBrowser,
+            remote_address,
+            &cancel,
+        )
+        .await?;
+        let session_id = server_handle.lock().await.user_session_id();
+
+        let session = Arc::new(RbiSession::new(
+            session_id,
+            user_id,
+            target_name.clone(),
+            target_kind,
+            server_handle,
+            cancel,
+            self.config.max_buffered_frames,
+            self.config.max_buffered_frame_bytes,
+        ));
+
+        if let Err(err) = self
+            .registry
+            .try_insert_with_limits(
+                session.clone(),
+                self.config.max_sessions_per_user,
+                Some(self.config.max_total_sessions),
+            )
+            .await
+        {
+            session.abort();
+            return Err(err);
+        }
+
+        // Reaped unless a client attaches; attaching cancels the disconnect timer.
+        session.start_disconnect_timer(self.registry.clone()).await;
+
+        let config = self.config.clone();
+        let launcher = Arc::clone(&self.launcher);
+        let registry = self.registry.clone();
+        let services = services.clone();
+
+        tokio::spawn(
+            run_session(
+                session,
+                authorization,
+                remote_address,
+                viewport,
+                config,
+                launcher,
+                registry,
+                services,
+            )
+            .instrument(info_span!("web-rbi", session = %session_id)),
+        );
+
+        debug!(session = %session_id, user = %username, target = %target_name, "Web-RBI session created");
+        Ok(session_id)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_session(
+    session: Arc<RbiSession>,
+    authorization: TargetAuthorization<TargetRemoteBrowserOptions>,
+    remote_address: Option<SocketAddr>,
+    requested_viewport: Option<(u16, u16)>,
+    config: RbiManagerConfig,
+    launcher: Arc<dyn RbiSandboxLauncher>,
+    registry: ClientManager<RbiSession>,
+    services: Services,
+) {
+    let session_for_connect = Arc::clone(&session);
+    run_web_client_lifecycle(
+        &session,
+        registry,
+        &services,
+        authorization,
+        remote_address,
+        |admitted| async move {
+            drive_admitted_session(
+                &session_for_connect,
+                admitted,
+                requested_viewport,
+                &config,
+                &launcher,
+            )
+            .await
+        },
+    )
+    .await;
+}
+
+async fn drive_admitted_session(
+    session: &Arc<RbiSession>,
+    admitted: AdmittedTarget<TargetRemoteBrowserOptions>,
+    requested_viewport: Option<(u16, u16)>,
+    config: &RbiManagerConfig,
+    launcher: &Arc<dyn RbiSandboxLauncher>,
+) -> Result<(), RbiError> {
+    let started_at = Instant::now();
+    let target_session_id = admitted.id();
+    let options = admitted.options().clone();
+    let metadata = SessionMetadata {
+        session_id: target_session_id,
+        user_id: admitted.user_info().id,
+        target_id: admitted.target().id,
+        target_name: admitted.target().name.clone(),
+    };
+
+    emit_session_admitted(&metadata, &options.url);
+    session.set_phase(LiveSessionPhase::Connecting).await;
+
+    let initial_req = requested_viewport.unwrap_or((1280, 720));
+    let initial_viewport = clamp_viewport(initial_req.0, initial_req.1, &options.session_limits);
+
+    let sandbox = match launcher
+        .launch(session.id().0, &options, &metadata, initial_viewport)
+        .await
+    {
+        Ok(s) => s,
+        Err(err) => {
+            emit_session_closed(
+                &metadata,
+                SessionCloseReason::Error,
+                started_at.elapsed().as_secs(),
+            );
+            return Err(err);
+        }
+    };
+
+    let timers = config
+        .timer_override
+        .unwrap_or_else(|| RbiSessionTimers::from_limits(&options.session_limits));
+    let timer_handle = tokio::spawn(run_limit_timers(Arc::clone(session), timers));
+
+    let driver = CdpDriver::new(Arc::clone(&sandbox.cdp_transport));
+    let (input_tx, mut input_rx) = mpsc::channel::<RbiClientMessage>(INPUT_CHANNEL_CAPACITY);
+    session.bind_input(input_tx);
+
+    let mut media = AdaptiveMediaController::new(
+        AdaptiveMediaConfig {
+            format: config.frame_format,
+            ..AdaptiveMediaConfig::default()
+        },
+        initial_viewport.0,
+        initial_viewport.1,
+    );
+
+    let run_result: Result<(), RbiError> = async {
+        driver.apply_initial_policies(&options.transfer_policy).await?;
+
+        let mut current_viewport = initial_viewport;
+        let mut page_navigated = false;
+
+        if driver.primary_page_session_id().await.is_some() {
+            driver
+                .set_viewport(current_viewport.0, current_viewport.1)
+                .await?;
+            driver.navigate(&options.url).await?;
+            driver.start_screencast(media.current_params()).await?;
+            page_navigated = true;
+        }
+
+        session
+            .push(RbiServerMessage::ResizeAck {
+                width: current_viewport.0,
+                height: current_viewport.1,
+            })
+            .await;
+        session.set_phase(LiveSessionPhase::Connected).await;
+
+        let cancel = session.cancellation();
+        loop {
+            tokio::select! {
+                biased;
+
+                () = cancel.cancelled() => break,
+
+                maybe_input = input_rx.recv() => {
+                    let Some(input) = maybe_input else {
+                        break;
+                    };
+                    match driver
+                        .dispatch_input(&input, &options.transfer_policy, &options.session_limits, &metadata)
+                        .await?
+                    {
+                        InputDispatchOutcome::Resized { width, height } => {
+                            current_viewport = (width, height);
+                            let new_params = media.set_viewport(width, height);
+                            if driver.primary_page_session_id().await.is_some() {
+                                driver.start_screencast(new_params).await?;
+                            }
+                            session.push(RbiServerMessage::ResizeAck { width, height }).await;
+                        }
+                        InputDispatchOutcome::TransferBlocked(channel) => {
+                            session.push(RbiServerMessage::TransferBlocked { channel }).await;
+                        }
+                        InputDispatchOutcome::Dispatched | InputDispatchOutcome::Ignored => {}
+                    }
+                }
+
+                cdp_event = driver.next_event(&options.transfer_policy, &metadata, &mut media) => {
+                    match cdp_event? {
+                        Some(CdpDriverEvent::Frame(frame)) => {
+                            let dropped_delta = session.push_frame(frame).await;
+                            if let Some(updated_params) = media.on_frame_delivery(dropped_delta)
+                                && driver.primary_page_session_id().await.is_some()
+                            {
+                                driver.start_screencast(updated_params).await?;
+                            }
+                        }
+                        Some(CdpDriverEvent::TransferBlocked(channel)) => {
+                            session.push(RbiServerMessage::TransferBlocked { channel }).await;
+                        }
+                        Some(CdpDriverEvent::ChildTargetAttached { is_primary_page: true, .. }) => {
+                            driver
+                                .set_viewport(current_viewport.0, current_viewport.1)
+                                .await?;
+                            if !page_navigated {
+                                driver.navigate(&options.url).await?;
+                                page_navigated = true;
+                            }
+                            driver.start_screencast(media.current_params()).await?;
+                        }
+                        Some(CdpDriverEvent::ChildTargetAttached { is_primary_page: false, .. }) => {}
+                        None => break,
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    timer_handle.abort();
+    let _ = driver.stop_screencast().await;
+    sandbox.shutdown().await;
+
+    let close_reason = if let Some(revoke_reason) = session.revoke_reason().await {
+        emit_session_revoked(&metadata, revoke_reason);
+        match revoke_reason {
+            SessionRevokeReason::MaxDurationExceeded => SessionCloseReason::MaxDurationExceeded,
+            SessionRevokeReason::IdleTimeoutExceeded => SessionCloseReason::IdleTimeoutExceeded,
+            SessionRevokeReason::AdminRevoked | SessionRevokeReason::TargetChangedOrDeleted => {
+                SessionCloseReason::Revoked
+            }
+        }
+    } else if session.is_user_closed() || session.is_disconnect_grace_expired() {
+        SessionCloseReason::UserDisconnected
+    } else if session.cancellation().is_cancelled() {
+        emit_session_revoked(&metadata, SessionRevokeReason::AdminRevoked);
+        SessionCloseReason::Revoked
+    } else if run_result.is_err() {
+        SessionCloseReason::Error
+    } else {
+        SessionCloseReason::BackendClosed
+    };
+
+    emit_session_closed(&metadata, close_reason, started_at.elapsed().as_secs());
+    run_result
+}

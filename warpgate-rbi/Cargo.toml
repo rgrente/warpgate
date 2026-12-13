@@ -12,6 +12,7 @@ futures.workspace = true
 http.workspace = true
 httparse = { version = "1.10", default-features = false, features = ["std"] }
 ipnet.workspace = true
+poem.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
@@ -25,8 +26,19 @@ tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
 warpgate-common = { path = "../warpgate-common" }
+warpgate-common-http = { path = "../warpgate-common-http" }
+warpgate-core = { path = "../warpgate-core" }
+warpgate-db-entities = { path = "../warpgate-db-entities", default-features = false }
+warpgate-rbi-broker = { path = "../warpgate-rbi-broker" }
 warpgate-tls = { path = "../warpgate-tls" }
+warpgate-web-clients-common = { path = "../warpgate-web-clients-common" }
 
 [dev-dependencies]
+poem = { workspace = true, features = ["test"] }
+sea-orm = { workspace = true, features = ["sqlx-sqlite"] }
 tempfile = "3"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+tokio-tungstenite.workspace = true
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "registry"] }
+warpgate-core = { path = "../warpgate-core", features = ["sqlite"] }
+warpgate-db-migrations = { path = "../warpgate-db-migrations", features = ["sqlite"] }
