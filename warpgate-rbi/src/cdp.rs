@@ -38,22 +38,23 @@ pub const CURSOR_BINDING_NAME: &str = "__warpgateCursor";
 /// so untrusted page JavaScript in the main world cannot see or invoke the binding.
 pub const CURSOR_EXECUTION_WORLD_NAME: &str = "warpgate_rbi_cursor";
 
-/// Small passive mousemove/mouseover script injected via `Page.addScriptToEvaluateOnNewDocument`
+/// Small passive mousemove/mouseover/scroll script injected via `Page.addScriptToEvaluateOnNewDocument`
 /// to report computed CSS cursor changes (throttled and only on change) via
 /// `window.__warpgateCursor(cursor)`.
-const CURSOR_OBSERVER_SCRIPT: &str = r"(() => {
+const CURSOR_OBSERVER_SCRIPT: &str = r#"(() => {
   const key = Symbol.for('__warpgateCursorObserver');
   if (window[key]) return;
   window[key] = true;
+  const POINTER_SELECTOR = 'a[href], area[href], button, [role="button"], [role="link"], [role="menuitem"], [role="tab"], [role="option"], summary, select, label[for], input[type="button"], input[type="submit"], input[type="reset"], input[type="checkbox"], input[type="radio"], input[type="file"]';
   let last = '';
   let lastRun = 0;
-  const report = (e) => {
+  let lastScrollRun = 0;
+  let lastX = -1;
+  let lastY = -1;
+  const inspect = (target) => {
     const fn = window.__warpgateCursor;
     if (typeof fn !== 'function') return;
-    const now = Date.now();
-    if (e.type === 'mousemove' && now - lastRun < 50) return;
-    lastRun = now;
-    let el = e.target;
+    let el = target;
     if (el && el.nodeType !== 1) el = el.parentElement;
     let cur = 'default';
     if (el && typeof window.getComputedStyle === 'function') {
@@ -68,6 +69,8 @@ const CURSOR_OBSERVER_SCRIPT: &str = r"(() => {
             (tag === 'INPUT' && !/^(button|submit|reset|checkbox|radio|range|color|image|file)$/i.test(el.type || ''))
           ) {
             cur = 'text';
+          } else if (typeof el.closest === 'function' && el.closest(POINTER_SELECTOR)) {
+            cur = 'pointer';
           } else {
             cur = 'default';
           }
@@ -83,9 +86,37 @@ const CURSOR_OBSERVER_SCRIPT: &str = r"(() => {
       try { fn(cur); } catch (_) {}
     }
   };
+  const report = (e) => {
+    if (typeof e.clientX === 'number' && typeof e.clientY === 'number') {
+      lastX = e.clientX;
+      lastY = e.clientY;
+    }
+    const now = Date.now();
+    if (e.type === 'mousemove' && now - lastRun < 50) return;
+    lastRun = now;
+    const target = (typeof e.composedPath === 'function' && e.composedPath()[0]) || e.target;
+    inspect(target);
+  };
+  const onScroll = () => {
+    if (lastX < 0 || lastY < 0) return;
+    const now = Date.now();
+    if (now - lastScrollRun < 80) return;
+    lastScrollRun = now;
+    if (typeof document.elementFromPoint !== 'function') return;
+    try {
+      let hit = document.elementFromPoint(lastX, lastY);
+      while (hit && hit.shadowRoot && typeof hit.shadowRoot.elementFromPoint === 'function') {
+        const inner = hit.shadowRoot.elementFromPoint(lastX, lastY);
+        if (!inner || inner === hit) break;
+        hit = inner;
+      }
+      inspect(hit);
+    } catch (_) {}
+  };
   window.addEventListener('mousemove', report, { passive: true, capture: true });
   window.addEventListener('mouseover', report, { passive: true, capture: true });
-})();";
+  window.addEventListener('scroll', onScroll, { passive: true, capture: true });
+})();"#;
 
 /// Abstract bidirectional transport carrying Chrome DevTools Protocol JSON-RPC messages.
 #[async_trait]

@@ -106,6 +106,13 @@
     let renderingFrame = false
     let pendingPointer: { x: number; y: number; modifiers: number } | null =
         null
+    let pendingWheel: {
+        x: number
+        y: number
+        delta_x: number
+        delta_y: number
+        modifiers: number
+    } | null = null
     let rafHandle: number | null = null
     let pingTimer: ReturnType<typeof setInterval> | null = null
 
@@ -290,6 +297,8 @@
                     }
                 }
                 if (msg.phase === 'closed') {
+                    pendingPointer = null
+                    pendingWheel = null
                     ws.close()
                 }
                 break
@@ -401,6 +410,10 @@
             send({ type: 'mouse_move', ...pendingPointer })
             pendingPointer = null
         }
+        if (pendingWheel) {
+            send({ type: 'wheel', ...pendingWheel })
+            pendingWheel = null
+        }
         rafHandle = requestAnimationFrame(tick)
     }
 
@@ -483,14 +496,22 @@
         }
         e.preventDefault()
         const { x, y } = canvasCoords(e)
-        send({
-            type: 'wheel',
-            x,
-            y,
-            delta_x: e.deltaX,
-            delta_y: e.deltaY,
-            modifiers: cdpModifiers(e),
-        })
+        const modifiers = cdpModifiers(e)
+        if (pendingWheel) {
+            pendingWheel.x = x
+            pendingWheel.y = y
+            pendingWheel.delta_x += e.deltaX
+            pendingWheel.delta_y += e.deltaY
+            pendingWheel.modifiers = modifiers
+        } else {
+            pendingWheel = {
+                x,
+                y,
+                delta_x: e.deltaX,
+                delta_y: e.deltaY,
+                modifiers,
+            }
+        }
     }
 
     function isLocalControlElement(el: EventTarget | null): boolean {
@@ -606,6 +627,8 @@
     }
 
     async function disconnect() {
+        pendingPointer = null
+        pendingWheel = null
         ws?.close()
         if (sessionId) {
             try {
@@ -687,6 +710,8 @@
     })
 
     onDestroy(() => {
+        pendingPointer = null
+        pendingWheel = null
         ws?.close()
         resizeObserver?.disconnect()
         resizeSubscription.unsubscribe()
