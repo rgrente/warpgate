@@ -434,7 +434,11 @@ pub(crate) mod tests {
                     "url": "https://app.example.com:8443/start",
                     "allowed_origins": [
                         "https://app.example.com:8443",
-                        "http://sso.internal.example"
+                        "http://sso.internal.example",
+                        "https://*.orange.com",
+                        "https://*.s.woopic.com",
+                        "https://*.orange.com:8443",
+                        "http://*.myorg.co.uk"
                     ]
                 }
             }),
@@ -475,6 +479,23 @@ pub(crate) mod tests {
             "https://example.com?a=1",
             "https://example.com#frag",
             "https://user:pass@example.com",
+            "https://*",
+            "https://*.",
+            "https://foo.*.com",
+            "https://*foo.com",
+            "https://a*b.com",
+            "https://*.*.orange.com",
+            "https://*.com",
+            "https://*.localhost",
+            "https://*.orange.com.",
+            "https://*..orange.com",
+            "https://*.orange..com",
+            "https://*.1.2.3.4",
+            "https://*.co.uk",
+            "https://*.github.io",
+            "https://*.s3.amazonaws.com",
+            "https://*.amazonaws.com",
+            "https://*.orange.com:0",
         ] {
             let req = target(
                 "rbi-bad-origin",

@@ -40,6 +40,112 @@ fn serialize_options_for_storage(
     Ok(serde_json::to_value(options)?)
 }
 
+/// Multi-tenant hosting platforms and well-known multi-label public suffixes that
+/// must never be permitted as wildcard `allowed_origins` roots. Kept in sync with
+/// `warpgate-rbi/src/origin.rs`.
+const FORBIDDEN_WILDCARD_SUFFIXES: &[&str] = &[
+    "co.uk",
+    "com.au",
+    "org.uk",
+    "gov.uk",
+    "ac.uk",
+    "github.io",
+    "gitlab.io",
+    "herokuapp.com",
+    "cloudfront.net",
+    "s3.amazonaws.com",
+    "amazonaws.com",
+    "azurewebsites.net",
+    "pages.dev",
+    "workers.dev",
+    "vercel.app",
+    "netlify.app",
+    "appspot.com",
+    "blogspot.com",
+    "firebaseapp.com",
+    "web.app",
+    "fly.dev",
+    "onrender.com",
+    "r2.dev",
+    "ngrok.io",
+    "ngrok-free.app",
+];
+
+fn validate_wildcard_allowed_origin_host(origin: &str, domain: &str) -> Result<(), ResourceError> {
+    let host = domain.to_ascii_lowercase();
+    let Some(suffix) = host.strip_prefix("*.") else {
+        return Err(ResourceError::InvalidAllowedOrigin(format!(
+            "{origin:?}: wildcard '*' is only allowed as a single leading '*.' label"
+        )));
+    };
+
+    if suffix.contains('*') {
+        return Err(ResourceError::InvalidAllowedOrigin(format!(
+            "{origin:?}: wildcard '*' is only allowed as a single leading '*.' label"
+        )));
+    }
+
+    if suffix.is_empty()
+        || suffix.starts_with('.')
+        || suffix.ends_with('.')
+        || !suffix.contains('.')
+        || suffix.split('.').any(str::is_empty)
+    {
+        return Err(ResourceError::InvalidAllowedOrigin(format!(
+            "{origin:?}: wildcard domain suffix must have at least two non-empty labels"
+        )));
+    }
+
+    if suffix.parse::<std::net::IpAddr>().is_ok()
+        || suffix.contains(':')
+        || suffix.contains('[')
+        || suffix.contains(']')
+    {
+        return Err(ResourceError::InvalidAllowedOrigin(format!(
+            "{origin:?}: wildcard origin must not target an IP literal"
+        )));
+    }
+
+    let parsed_suffix = url::Url::parse(&format!("https://{suffix}")).map_err(|_| {
+        ResourceError::InvalidAllowedOrigin(format!(
+            "{origin:?}: wildcard domain suffix is invalid"
+        ))
+    })?;
+
+    let canonical_suffix = match parsed_suffix.host() {
+        Some(url::Host::Domain(canonical)) => canonical.to_ascii_lowercase(),
+        Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)) => {
+            return Err(ResourceError::InvalidAllowedOrigin(format!(
+                "{origin:?}: wildcard origin must not target an IP literal"
+            )));
+        }
+        None => {
+            return Err(ResourceError::InvalidAllowedOrigin(format!(
+                "{origin:?}: wildcard domain suffix is invalid"
+            )));
+        }
+    };
+
+    if canonical_suffix.contains('*')
+        || canonical_suffix.starts_with('.')
+        || canonical_suffix.ends_with('.')
+        || !canonical_suffix.contains('.')
+        || canonical_suffix.split('.').any(str::is_empty)
+    {
+        return Err(ResourceError::InvalidAllowedOrigin(format!(
+            "{origin:?}: wildcard domain suffix must have at least two non-empty labels"
+        )));
+    }
+
+    if FORBIDDEN_WILDCARD_SUFFIXES.contains(&canonical_suffix.as_str()) {
+        return Err(ResourceError::InvalidAllowedOrigin(format!(
+            "{origin:?}: wildcard origin is not allowed for public-suffix or multi-tenant domain '{canonical_suffix}'"
+        )));
+    }
+
+    Ok(())
+}
+
 fn validate_remote_browser_options(
     options: &TargetRemoteBrowserOptions,
 ) -> Result<(), ResourceError> {
@@ -69,6 +175,11 @@ fn validate_remote_browser_options(
                 "{origin:?}: origin must include a host"
             )));
         }
+        if parsed.port() == Some(0) {
+            return Err(ResourceError::InvalidAllowedOrigin(format!(
+                "{origin:?}: port must be non-zero"
+            )));
+        }
         if !parsed.username().is_empty() || parsed.password().is_some() {
             return Err(ResourceError::InvalidAllowedOrigin(format!(
                 "{origin:?}: origin must not contain credentials"
@@ -82,6 +193,11 @@ fn validate_remote_browser_options(
             return Err(ResourceError::InvalidAllowedOrigin(format!(
                 "{origin:?}: origin must not include a path, query, or fragment"
             )));
+        }
+        if let Some(url::Host::Domain(domain)) = parsed.host()
+            && domain.contains('*')
+        {
+            validate_wildcard_allowed_origin_host(origin, domain)?;
         }
     }
 

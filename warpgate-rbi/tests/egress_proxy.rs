@@ -1832,3 +1832,271 @@ async fn ip_filter_blocks_additional_reserved_ranges_and_tls_mode_required_rejec
         "expected 403 when tls.mode is Required on HTTP, got {resp_str}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Wildcard subdomain origin allowlist unit & end-to-end tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wildcard_origin_allowlist_matching_and_validation() {
+    // 1. Exact non-wildcard origin preserves strict exact matching (no implicit subdomains).
+    let exact_only = OriginAllowlist::from_strings(["https://orange.com"]).unwrap();
+    assert_eq!(exact_only.len(), 1);
+    assert!(!exact_only.is_empty());
+    assert!(exact_only.is_allowed(&NormalizedOrigin::parse_origin("https://orange.com").unwrap()));
+    assert!(
+        !exact_only.is_allowed(&NormalizedOrigin::parse_origin("https://tutu.orange.com").unwrap())
+    );
+    assert!(
+        !exact_only.is_allowed(&NormalizedOrigin::parse_origin("https://a.b.orange.com").unwrap())
+    );
+
+    // 2. Wildcard origin matches subdomains only (same scheme & port), not apex, suffix-spoofed,
+    //    different scheme, or different port.
+    let wildcard_only = OriginAllowlist::from_strings([
+        "https://*.ORANGE.com",
+        "https://*.s.woopic.com",
+        "https://*.myorg.co.uk:8443",
+    ])
+    .unwrap();
+    assert_eq!(wildcard_only.len(), 3);
+    assert!(!wildcard_only.is_empty());
+
+    assert!(
+        wildcard_only
+            .is_allowed(&NormalizedOrigin::parse_origin("https://tutu.orange.com").unwrap())
+    );
+    assert!(
+        wildcard_only
+            .is_allowed(&NormalizedOrigin::parse_origin("https://a.b.orange.com").unwrap())
+    );
+    assert!(
+        wildcard_only
+            .is_allowed(&NormalizedOrigin::parse_origin("https://cdn.s.woopic.com").unwrap())
+    );
+    assert!(
+        wildcard_only
+            .is_allowed(&NormalizedOrigin::parse_origin("https://app.myorg.co.uk:8443").unwrap())
+    );
+
+    assert!(
+        !wildcard_only.is_allowed(&NormalizedOrigin::parse_origin("https://orange.com").unwrap())
+    );
+    assert!(
+        !wildcard_only
+            .is_allowed(&NormalizedOrigin::parse_origin("https://evilorange.com").unwrap())
+    );
+    assert!(
+        !wildcard_only
+            .is_allowed(&NormalizedOrigin::parse_origin("http://tutu.orange.com").unwrap())
+    );
+    assert!(
+        !wildcard_only
+            .is_allowed(&NormalizedOrigin::parse_origin("https://tutu.orange.com:8443").unwrap())
+    );
+    assert!(
+        !wildcard_only
+            .is_allowed(&NormalizedOrigin::parse_origin("https://s.woopic.com").unwrap())
+    );
+    assert!(
+        !wildcard_only
+            .is_allowed(&NormalizedOrigin::parse_origin("https://app.myorg.co.uk").unwrap())
+    );
+
+    // Combining exact apex + wildcard allows both apex and subdomains, and len() counts both.
+    let combined =
+        OriginAllowlist::from_strings(["https://orange.com", "https://*.orange.com"]).unwrap();
+    assert_eq!(combined.len(), 2);
+    assert!(combined.is_allowed(&NormalizedOrigin::parse_origin("https://orange.com").unwrap()));
+    assert!(
+        combined.is_allowed(&NormalizedOrigin::parse_origin("https://tutu.orange.com").unwrap())
+    );
+
+    // Empty allowlist check.
+    let empty = OriginAllowlist::new();
+    assert!(empty.is_empty());
+    assert_eq!(empty.len(), 0);
+
+    // 3. Invalid wildcards, single-label TLDs, IP literals, and multi-tenant/public-suffix
+    //    domains must all fail closed with EgressProxyError::InvalidOrigin.
+    let rejected = [
+        "https://*",
+        "https://*.",
+        "https://foo.*.com",
+        "https://*foo.com",
+        "https://a*b.com",
+        "https://*.*.orange.com",
+        "https://*.com",
+        "https://*.localhost",
+        "https://*.orange.com.",
+        "https://*..orange.com",
+        "https://*.orange..com",
+        "https://*.1.2.3.4",
+        "https://*.127.0.0.1",
+        "https://*.[2001:db8::1]",
+        "https://*.co.uk",
+        "https://*.CO.UK",
+        "https://*.com.au",
+        "https://*.org.uk",
+        "https://*.gov.uk",
+        "https://*.ac.uk",
+        "https://*.github.io",
+        "https://*.gitlab.io",
+        "https://*.herokuapp.com",
+        "https://*.cloudfront.net",
+        "https://*.s3.amazonaws.com",
+        "https://*.amazonaws.com",
+        "https://*.azurewebsites.net",
+        "https://*.pages.dev",
+        "https://*.workers.dev",
+        "https://*.vercel.app",
+        "https://*.netlify.app",
+        "https://*.appspot.com",
+        "https://*.blogspot.com",
+        "https://*.firebaseapp.com",
+        "https://*.web.app",
+        "https://*.fly.dev",
+        "https://*.onrender.com",
+        "https://*.r2.dev",
+        "https://*.ngrok.io",
+        "https://*.ngrok-free.app",
+        "https://user:pass@*.orange.com",
+        "https://*.orange.com/path",
+        "https://*.orange.com?q=1",
+        "https://*.orange.com#frag",
+        "https://*.orange.com:0",
+        "ftp://*.orange.com",
+    ];
+
+    for bad in rejected {
+        let res = OriginAllowlist::from_strings([bad]);
+        assert!(
+            matches!(res, Err(EgressProxyError::InvalidOrigin { .. })),
+            "expected InvalidOrigin for {bad:?}, got {res:?}"
+        );
+    }
+
+    // NormalizedOrigin::parse_origin itself must reject any '*' in host.
+    assert!(matches!(
+        NormalizedOrigin::parse_origin("https://*.orange.com"),
+        Err(EgressProxyError::InvalidOrigin { .. })
+    ));
+}
+
+#[tokio::test]
+async fn egress_proxy_enforces_wildcard_origins_for_http_and_connect() {
+    let (http_addr, _seen) = spawn_mock_http_server("wildcard-http-ok").await;
+
+    let sub_bundle = TestCertBundle::generate("Wildcard Test CA", "tutu.orange.com");
+    let https_addr =
+        spawn_mock_https_server(sub_bundle.server_config(), "wildcard-connect-ok").await;
+
+    let public_ip = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 55));
+    let dns = Arc::new(MockDnsResolver::new());
+    dns.add_host("portal.example.com", vec![public_ip]);
+    dns.add_host("tutu.orange.com", vec![public_ip]);
+    dns.add_host("a.b.orange.com", vec![public_ip]);
+    dns.add_host("orange.com", vec![public_ip]);
+    dns.add_host("evilorange.com", vec![public_ip]);
+
+    let connector = Arc::new(RedirectConnector::new());
+    connector.map_addr(SocketAddr::new(public_ip, 80), http_addr);
+    connector.map_addr(SocketAddr::new(public_ip, 443), https_addr);
+
+    let options = TargetRemoteBrowserOptions {
+        url: "https://portal.example.com/start".to_owned(),
+        allowed_origins: vec![
+            "http://*.orange.com".to_owned(),
+            "https://*.orange.com".to_owned(),
+        ],
+        allow_private_egress: false,
+        tls: Tls {
+            verify: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let policy = EgressPolicy::from_target_options(&options, test_session()).unwrap();
+    let proxy = Arc::new(
+        EgressProxy::with_resolver_and_connector(policy, dns.clone(), connector.clone()).unwrap(),
+    );
+
+    // 1. HTTP GET to nested wildcard subdomain -> 200 OK.
+    let (mut c_http, s_http) = tokio::io::duplex(8192);
+    let p = Arc::clone(&proxy);
+    let t = tokio::spawn(async move { p.handle_stream(s_http).await });
+    c_http
+        .write_all(b"GET http://a.b.orange.com/asset HTTP/1.1\r\nHost: a.b.orange.com\r\n\r\n")
+        .await
+        .unwrap();
+    let mut http_resp = Vec::new();
+    c_http.read_to_end(&mut http_resp).await.unwrap();
+    t.await.unwrap().unwrap();
+    let http_resp_str = String::from_utf8(http_resp).unwrap();
+    assert!(http_resp_str.starts_with("HTTP/1.1 200 OK\r\n"), "{http_resp_str}");
+    assert!(http_resp_str.ends_with("wildcard-http-ok"));
+
+    // 2. HTTPS CONNECT to wildcard subdomain with matching SNI -> 200 OK end-to-end TLS tunnel.
+    let (mut c_tls, s_tls) = tokio::io::duplex(32_768);
+    let p = Arc::clone(&proxy);
+    let t = tokio::spawn(async move { p.handle_stream(s_tls).await });
+    c_tls
+        .write_all(b"CONNECT tutu.orange.com:443 HTTP/1.1\r\nHost: tutu.orange.com:443\r\n\r\n")
+        .await
+        .unwrap();
+    let mut established = [0u8; 39];
+    c_tls.read_exact(&mut established).await.unwrap();
+    assert_eq!(&established, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+
+    let tls_client_cfg = TestCertBundle::client_config_trusting_ca(sub_bundle.ca_der.clone());
+    let server_name = ServerName::try_from("tutu.orange.com".to_owned()).unwrap();
+    let mut tls_stream = TlsConnector::from(tls_client_cfg)
+        .connect(server_name, c_tls)
+        .await
+        .unwrap();
+    tls_stream
+        .write_all(b"GET /ok HTTP/1.1\r\nHost: tutu.orange.com\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut tls_body = Vec::new();
+    tls_stream.read_to_end(&mut tls_body).await.unwrap();
+    drop(tls_stream);
+    let _ = t.await.unwrap();
+    assert!(
+        String::from_utf8(tls_body)
+            .unwrap()
+            .ends_with("wildcard-connect-ok")
+    );
+
+    // 3. Denied requests (apex domain, suffix-spoofed domain, wrong port) -> 403 BEFORE DNS/connect.
+    let lookups_before = dns.lookup_count();
+    let connects_before = connector.connect_calls().len();
+
+    for raw_req in [
+        "GET http://orange.com/ HTTP/1.1\r\nHost: orange.com\r\n\r\n",
+        "GET http://evilorange.com/ HTTP/1.1\r\nHost: evilorange.com\r\n\r\n",
+        "CONNECT orange.com:443 HTTP/1.1\r\nHost: orange.com:443\r\n\r\n",
+        "CONNECT evilorange.com:443 HTTP/1.1\r\nHost: evilorange.com:443\r\n\r\n",
+        "CONNECT tutu.orange.com:8443 HTTP/1.1\r\nHost: tutu.orange.com:8443\r\n\r\n",
+    ] {
+        let (mut c_deny, s_deny) = tokio::io::duplex(4096);
+        let p = Arc::clone(&proxy);
+        let t = tokio::spawn(async move { p.handle_stream(s_deny).await });
+        c_deny.write_all(raw_req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        c_deny.read_to_end(&mut resp).await.unwrap();
+        assert!(
+            matches!(t.await.unwrap(), Err(EgressProxyError::OriginNotAllowed(_))),
+            "expected OriginNotAllowed for {raw_req:?}"
+        );
+        assert!(
+            String::from_utf8(resp)
+                .unwrap()
+                .starts_with("HTTP/1.1 403 Forbidden\r\n"),
+            "expected 403 for {raw_req:?}"
+        );
+    }
+
+    assert_eq!(dns.lookup_count(), lookups_before);
+    assert_eq!(connector.connect_calls().len(), connects_before);
+}
