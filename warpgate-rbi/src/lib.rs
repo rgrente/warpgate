@@ -32,8 +32,9 @@ pub use audit::{
     sanitize_destination_host,
 };
 pub use cdp::{
-    CdpDriver, CdpDriverEvent, CdpTransport, ChannelCdpPeer, ChannelCdpTransport,
-    InputDispatchOutcome, MAX_CDP_FRAME_BYTES, NulDelimitedCdpTransport,
+    CURSOR_BINDING_NAME, CURSOR_EXECUTION_WORLD_NAME, CdpDriver, CdpDriverEvent, CdpTransport,
+    ChannelCdpPeer, ChannelCdpTransport, InputDispatchOutcome, MAX_CDP_FRAME_BYTES,
+    NulDelimitedCdpTransport, sanitize_css_cursor, strip_url_credentials,
 };
 pub use dns::{DEFAULT_DNS_TIMEOUT, DnsResolver, TokioDnsResolver, resolve_and_pin};
 pub use error::{EgressProxyError, RbiError};

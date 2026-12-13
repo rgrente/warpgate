@@ -30,8 +30,8 @@ use warpgate_web_clients_common::{
 };
 
 use crate::audit::{
-    SessionCloseReason, SessionRevokeReason, emit_session_admitted, emit_session_closed,
-    emit_session_revoked,
+    EgressBlockReason, SessionCloseReason, SessionRevokeReason, emit_egress_blocked,
+    emit_session_admitted, emit_session_closed, emit_session_revoked,
 };
 use crate::cdp::{
     CdpDriver, CdpDriverEvent, CdpTransport, InputDispatchOutcome, NulDelimitedCdpTransport,
@@ -41,6 +41,7 @@ use crate::media::{
     AdaptiveMediaConfig, AdaptiveMediaController, DEFAULT_MAX_BUFFERED_FRAME_BYTES,
     DEFAULT_MAX_BUFFERED_FRAMES, clamp_viewport,
 };
+use crate::origin::NormalizedOrigin;
 use crate::policy::{EgressPolicy, SessionMetadata};
 use crate::protocol::{FrameFormat, RbiClientMessage, RbiServerMessage};
 use crate::proxy::{EgressProxy, UdsEgressListener};
@@ -66,6 +67,10 @@ pub const SANDBOX_LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
 pub const TARGET_POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// Maximum number of fallback `Target.getTargets` poll attempts (40 x 500ms = 20s).
 pub const TARGET_POLL_MAX_ATTEMPTS: usize = 40;
+/// Minimum interval between consecutive `NavigationState` messages pushed to the viewer client.
+/// Rapid bursts (e.g., `history.pushState` loops) are coalesced and the latest state is flushed
+/// once the interval elapses.
+const NAVIGATION_STATE_MIN_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Configuration for [`RbiClientManager`].
 #[derive(Debug, Clone)]
@@ -767,6 +772,9 @@ async fn drive_admitted_session(
     );
 
     let run_result: Result<(), RbiError> = async {
+        let egress_policy = EgressPolicy::from_target_options(&options, metadata.clone())?
+            .with_host_management_ips(config.host_management_ips.clone());
+
         driver.apply_initial_policies(&options.transfer_policy).await?;
 
         let mut current_viewport = initial_viewport;
@@ -799,11 +807,30 @@ async fn drive_admitted_session(
             interval
         });
         let mut target_poll_attempts: usize = 0;
+        let mut last_nav_pushed_at: Option<tokio::time::Instant> = None;
+        let mut pending_nav_state: Option<(String, bool, bool)> = None;
+        let nav_flush_sleep = tokio::time::sleep(Duration::ZERO);
+        tokio::pin!(nav_flush_sleep);
+        let mut nav_flush_armed = false;
         loop {
             tokio::select! {
                 biased;
 
                 () = cancel.cancelled() => break,
+
+                () = &mut nav_flush_sleep, if nav_flush_armed => {
+                    nav_flush_armed = false;
+                    if let Some((url, can_go_back, can_go_forward)) = pending_nav_state.take() {
+                        session
+                            .push(RbiServerMessage::NavigationState {
+                                url,
+                                can_go_back,
+                                can_go_forward,
+                            })
+                            .await;
+                        last_nav_pushed_at = Some(tokio::time::Instant::now());
+                    }
+                }
 
                 _ = async {
                     if let Some(interval) = target_poll_interval.as_mut() {
@@ -835,22 +862,53 @@ async fn drive_admitted_session(
                     let Some(input) = maybe_input else {
                         break;
                     };
-                    match driver
-                        .dispatch_input(&input, &options.transfer_policy, &options.session_limits, &metadata)
-                        .await?
-                    {
-                        InputDispatchOutcome::Resized { width, height } => {
-                            current_viewport = (width, height);
-                            let new_params = media.set_viewport(width, height);
-                            if driver.primary_page_session_id().await.is_some() {
-                                driver.start_screencast(new_params).await?;
+                    match input {
+                        RbiClientMessage::Navigate { url } => {
+                            match validate_navigation_url(&url, &egress_policy) {
+                                Ok(validated_url) => {
+                                    if driver.primary_page_session_id().await.is_some() {
+                                        driver.navigate(&validated_url).await?;
+                                    }
+                                }
+                                Err((reason, audit_host)) => {
+                                    emit_egress_blocked(&metadata, &audit_host, reason);
+                                    session
+                                        .push(RbiServerMessage::Error {
+                                            message: "Navigation blocked: origin not allowed by target policy"
+                                                .to_owned(),
+                                        })
+                                        .await;
+                                }
                             }
-                            session.push(RbiServerMessage::ResizeAck { width, height }).await;
                         }
-                        InputDispatchOutcome::TransferBlocked(channel) => {
-                            session.push(RbiServerMessage::TransferBlocked { channel }).await;
+                        other => {
+                            match driver
+                                .dispatch_input(
+                                    &other,
+                                    &options.transfer_policy,
+                                    &options.session_limits,
+                                    &metadata,
+                                )
+                                .await?
+                            {
+                                InputDispatchOutcome::Resized { width, height } => {
+                                    current_viewport = (width, height);
+                                    let new_params = media.set_viewport(width, height);
+                                    if driver.primary_page_session_id().await.is_some() {
+                                        driver.start_screencast(new_params).await?;
+                                    }
+                                    session
+                                        .push(RbiServerMessage::ResizeAck { width, height })
+                                        .await;
+                                }
+                                InputDispatchOutcome::TransferBlocked(channel) => {
+                                    session
+                                        .push(RbiServerMessage::TransferBlocked { channel })
+                                        .await;
+                                }
+                                InputDispatchOutcome::Dispatched | InputDispatchOutcome::Ignored => {}
+                            }
                         }
-                        InputDispatchOutcome::Dispatched | InputDispatchOutcome::Ignored => {}
                     }
                 }
 
@@ -866,6 +924,48 @@ async fn drive_admitted_session(
                         }
                         Some(CdpDriverEvent::TransferBlocked(channel)) => {
                             session.push(RbiServerMessage::TransferBlocked { channel }).await;
+                        }
+                        Some(CdpDriverEvent::NavigationState {
+                            url,
+                            can_go_back,
+                            can_go_forward,
+                        }) => {
+                            session
+                                .set_latest_navigation_state(
+                                    url.clone(),
+                                    can_go_back,
+                                    can_go_forward,
+                                )
+                                .await;
+                            let now = tokio::time::Instant::now();
+                            let can_emit_now = last_nav_pushed_at.is_none_or(|prev| {
+                                now.saturating_duration_since(prev) >= NAVIGATION_STATE_MIN_INTERVAL
+                            });
+                            if can_emit_now {
+                                session
+                                    .push(RbiServerMessage::NavigationState {
+                                        url,
+                                        can_go_back,
+                                        can_go_forward,
+                                    })
+                                    .await;
+                                last_nav_pushed_at = Some(now);
+                                pending_nav_state = None;
+                                nav_flush_armed = false;
+                            } else {
+                                pending_nav_state = Some((url, can_go_back, can_go_forward));
+                                if !nav_flush_armed && let Some(prev) = last_nav_pushed_at {
+                                    nav_flush_sleep
+                                        .as_mut()
+                                        .reset(prev + NAVIGATION_STATE_MIN_INTERVAL);
+                                    nav_flush_armed = true;
+                                }
+                            }
+                        }
+                        Some(CdpDriverEvent::CursorChanged { cursor }) => {
+                            session
+                                .push(RbiServerMessage::CursorChanged { cursor })
+                                .await;
                         }
                         Some(CdpDriverEvent::ChildTargetAttached { is_primary_page: true, .. }) => {
                             driver
@@ -914,4 +1014,34 @@ async fn drive_admitted_session(
 
     emit_session_closed(&metadata, close_reason, started_at.elapsed().as_secs());
     run_result
+}
+
+/// Validates a client-requested navigation URL against `egress_policy`.
+///
+/// Requires `http` or `https`, rejects embedded username/password credentials, normalizes the
+/// origin with [`NormalizedOrigin::from_url`], and enforces `egress_policy.is_origin_allowed`.
+///
+/// Returns `Err((reason, audit_host))` when blocked so callers can emit a secret-free audit event.
+fn validate_navigation_url(
+    raw_url: &str,
+    egress_policy: &EgressPolicy,
+) -> Result<String, (EgressBlockReason, String)> {
+    let trimmed = raw_url.trim();
+    let Ok(parsed) = url::Url::parse(trimmed) else {
+        return Err((EgressBlockReason::InvalidRequest, String::new()));
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err((EgressBlockReason::InvalidRequest, String::new()));
+    }
+    let audit_host = parsed.host_str().unwrap_or_default().to_owned();
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err((EgressBlockReason::InvalidRequest, audit_host));
+    }
+    let Ok(origin) = NormalizedOrigin::from_url(&parsed, trimmed) else {
+        return Err((EgressBlockReason::InvalidRequest, audit_host));
+    };
+    if !egress_policy.is_origin_allowed(&origin) {
+        return Err((EgressBlockReason::OriginNotAllowed, audit_host));
+    }
+    Ok(parsed.into())
 }

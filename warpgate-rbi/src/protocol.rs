@@ -153,6 +153,12 @@ pub enum RbiClientMessage {
     ClipboardPaste {
         text: String,
     },
+    Navigate {
+        url: String,
+    },
+    GoBack,
+    GoForward,
+    Reload,
     Ping {
         #[serde(default)]
         ts: Option<u64>,
@@ -164,7 +170,18 @@ impl RbiClientMessage {
     ///
     /// Rejects unknown variants, unknown fields, and any raw CDP / `Runtime.evaluate` payload.
     pub fn parse(raw: &str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str(raw)
+        let msg: Self = serde_json::from_str(raw)?;
+        if matches!(msg, Self::GoBack | Self::GoForward | Self::Reload) {
+            // Serde's internally-tagged `deny_unknown_fields` does not reject extra fields on
+            // unit variants, so explicitly require that only `"type"` is present.
+            let obj: serde_json::Map<String, serde_json::Value> = serde_json::from_str(raw)?;
+            if obj.len() != 1 {
+                return Err(serde::de::Error::custom(
+                    "unknown field on navigation control message",
+                ));
+            }
+        }
+        Ok(msg)
     }
 
     /// Returns `true` if this message represents real user activity that resets `idle_timeout`.
@@ -194,6 +211,14 @@ pub enum RbiServerMessage {
     },
     TransferBlocked {
         channel: TransferChannel,
+    },
+    NavigationState {
+        url: String,
+        can_go_back: bool,
+        can_go_forward: bool,
+    },
+    CursorChanged {
+        cursor: String,
     },
     Error {
         message: String,
@@ -233,6 +258,8 @@ impl RbiServerMessage {
     pub const fn payload_bytes(&self) -> usize {
         match self {
             Self::Frame { data, .. } => data.len(),
+            Self::NavigationState { url, .. } => url.len(),
+            Self::CursorChanged { cursor } => cursor.len(),
             Self::Error { message } => message.len(),
             Self::Phase(_) | Self::ResizeAck { .. } | Self::TransferBlocked { .. } => 0,
         }
@@ -253,12 +280,13 @@ impl From<SessionPhase> for RbiServerMessage {
 }
 
 impl Sheddable for RbiServerMessage {
-    /// Only `Frame` messages may be shed under slow-client backpressure.
+    /// `Frame` and `CursorChanged` messages may be shed under slow-client backpressure so
+    /// high-frequency visual/pointer updates cannot grow the outbox unboundedly.
     ///
-    /// Structural/control messages (`Phase`, `ResizeAck`, `TransferBlocked`, `Error`) must NEVER
-    /// be dropped so client state and security notifications remain accurate.
+    /// Structural/control messages (`Phase`, `ResizeAck`, `TransferBlocked`, `NavigationState`,
+    /// `Error`) must NEVER be dropped so client state and security notifications remain accurate.
     fn is_droppable(&self) -> bool {
-        matches!(self, Self::Frame { .. })
+        matches!(self, Self::Frame { .. } | Self::CursorChanged { .. })
     }
 
     fn droppable_bytes(&self) -> usize {

@@ -21,12 +21,13 @@ use warpgate_common_http::auth::{FullUserAuthorization, RequestAuthorization};
 use warpgate_core::{Services, TargetAuthorization};
 use warpgate_db_entities::Target::TargetKind;
 use warpgate_rbi::{
-    AdaptiveMediaConfig, AdaptiveMediaController, BoundedFrameQueue, CdpDriver, CdpDriverEvent,
-    CdpTransport, ChannelCdpPeer, ChannelCdpTransport, FrameFormat, InputDispatchOutcome,
-    KeyEventType, MouseButtonKind, NulDelimitedCdpTransport, RbiClientManager, RbiClientMessage,
-    RbiError, RbiManagerConfig, RbiSandboxInstance, RbiSandboxLauncher, RbiServerMessage,
-    RbiSession, RbiSessionTimers, ScreencastParams, SessionMetadata, SessionRevokeReason,
-    TransferChannel, clamp_viewport, run_limit_timers,
+    AdaptiveMediaConfig, AdaptiveMediaController, BoundedFrameQueue, CURSOR_EXECUTION_WORLD_NAME,
+    CdpDriver, CdpDriverEvent, CdpTransport, ChannelCdpPeer, ChannelCdpTransport, FrameFormat,
+    InputDispatchOutcome, KeyEventType, MouseButtonKind, NulDelimitedCdpTransport,
+    RbiClientManager, RbiClientMessage, RbiError, RbiManagerConfig, RbiSandboxInstance,
+    RbiSandboxLauncher, RbiServerMessage, RbiSession, RbiSessionTimers, ScreencastParams,
+    SessionMetadata, SessionRevokeReason, TransferChannel, clamp_viewport, run_limit_timers,
+    sanitize_css_cursor,
 };
 use warpgate_web_clients_common::{
     CloseReason, LiveSessionPhase, SessionPhase, Sheddable,
@@ -717,7 +718,7 @@ async fn cdp_driver_policies_page_session_targeting_shortcuts_errors_and_audit()
         Some("page-session-1")
     );
 
-    // Child target attachment immediately enables Page domain and upload interception on page-session-1.
+    // Child target attachment immediately enables Page domain, upload interception, and cursor binding on page-session-1.
     let page_enable = recv_cdp_cmd(&mut peer).await;
     assert_eq!(page_enable["method"], "Page.enable");
     assert_eq!(page_enable["sessionId"], "page-session-1");
@@ -730,8 +731,38 @@ async fn cdp_driver_policies_page_session_targeting_shortcuts_errors_and_audit()
     assert_eq!(file_chooser_hook["params"]["enabled"], true);
     assert_eq!(file_chooser_hook["sessionId"], "page-session-1");
 
+    let runtime_enable = recv_cdp_cmd(&mut peer).await;
+    assert_eq!(runtime_enable["method"], "Runtime.enable");
+    assert_eq!(runtime_enable["sessionId"], "page-session-1");
+
+    let cursor_binding = recv_cdp_cmd(&mut peer).await;
+    assert_eq!(cursor_binding["method"], "Runtime.addBinding");
+    assert_eq!(cursor_binding["params"]["name"], "__warpgateCursor");
+    assert_eq!(
+        cursor_binding["params"]["executionContextName"],
+        CURSOR_EXECUTION_WORLD_NAME
+    );
+    assert_eq!(cursor_binding["sessionId"], "page-session-1");
+
+    let cursor_script = recv_cdp_cmd(&mut peer).await;
+    assert_eq!(
+        cursor_script["method"],
+        "Page.addScriptToEvaluateOnNewDocument"
+    );
+    assert!(
+        cursor_script["params"]["source"]
+            .as_str()
+            .unwrap()
+            .contains("__warpgateCursor")
+    );
+    assert_eq!(
+        cursor_script["params"]["worldName"],
+        CURSOR_EXECUTION_WORLD_NAME
+    );
+    assert_eq!(cursor_script["sessionId"], "page-session-1");
+
     // 3. A secondary iframe target attaches: must NOT hijack primary_page_session_id,
-    //    but MUST still receive Page.enable + Page.setInterceptFileChooserDialog.
+    //    but MUST still receive Page.enable + Page.setInterceptFileChooserDialog + cursor hooks.
     peer.outbound_events
         .send(
             json!({
@@ -761,8 +792,9 @@ async fn cdp_driver_policies_page_session_targeting_shortcuts_errors_and_audit()
         driver.primary_page_session_id().await.as_deref(),
         Some("page-session-1")
     );
-    assert_eq!(recv_cdp_cmd(&mut peer).await["sessionId"], "iframe-session-2");
-    assert_eq!(recv_cdp_cmd(&mut peer).await["sessionId"], "iframe-session-2");
+    for _ in 0..5 {
+        assert_eq!(recv_cdp_cmd(&mut peer).await["sessionId"], "iframe-session-2");
+    }
 
     // 4. All Page.*, Emulation.*, and Input.* commands target `page-session-1`!
     driver.set_viewport(1280, 720).await.unwrap();
@@ -1221,14 +1253,14 @@ async fn rbi_client_manager_enforces_admission_cross_user_denial_and_capacity_li
     .expect("sandbox launcher should be invoked after admission");
 
     let mut seen_methods: Vec<(String, Option<String>)> = Vec::new();
-    for _ in 0..9 {
+    for _ in 0..12 {
         let cmd = recv_cdp_cmd(&mut peer).await;
         seen_methods.push((
             cmd["method"].as_str().unwrap().to_owned(),
             cmd.get("sessionId").and_then(Value::as_str).map(str::to_owned),
         ));
     }
-    // Browser-level policies have sessionId = None; Page/Emulation commands have sessionId = Some("page-main-1").
+    // Browser-level policies have sessionId = None; Page/Emulation/Runtime commands have sessionId = Some("page-main-1").
     assert!(seen_methods.contains(&("Target.setAutoAttach".to_owned(), None)));
     assert!(seen_methods.contains(&("Browser.setDownloadBehavior".to_owned(), None)));
     assert!(seen_methods.contains(&(
@@ -1237,6 +1269,14 @@ async fn rbi_client_manager_enforces_admission_cross_user_denial_and_capacity_li
     )));
     assert!(seen_methods.contains(&(
         "Page.setInterceptFileChooserDialog".to_owned(),
+        Some("page-main-1".to_owned())
+    )));
+    assert!(seen_methods.contains(&(
+        "Runtime.addBinding".to_owned(),
+        Some("page-main-1".to_owned())
+    )));
+    assert!(seen_methods.contains(&(
+        "Page.addScriptToEvaluateOnNewDocument".to_owned(),
         Some("page-main-1".to_owned())
     )));
     assert!(seen_methods.contains(&(
@@ -1511,12 +1551,14 @@ async fn clipboard_paste_and_non_page_worker_target_and_fallback_page_session() 
 
     let mut media = AdaptiveMediaController::new(AdaptiveMediaConfig::default(), 1280, 720);
     let _ = driver.next_event(&paste_only, &meta, &mut media).await.unwrap();
-    let _ = recv_cdp_cmd(&mut peer).await; // Page.enable page-1
-    let _ = recv_cdp_cmd(&mut peer).await; // Page.setInterceptFileChooserDialog page-1
+    for _ in 0..5 {
+        let _ = recv_cdp_cmd(&mut peer).await; // page-1 hooks
+    }
 
     let _ = driver.next_event(&paste_only, &meta, &mut media).await.unwrap();
-    let _ = recv_cdp_cmd(&mut peer).await; // Page.enable page-2
-    let _ = recv_cdp_cmd(&mut peer).await; // Page.setInterceptFileChooserDialog page-2
+    for _ in 0..5 {
+        let _ = recv_cdp_cmd(&mut peer).await; // page-2 hooks
+    }
 
     let _ = driver.next_event(&paste_only, &meta, &mut media).await.unwrap();
     // P2-5: worker-1 must NOT receive Page.enable; primary_page_session_id stays page-1.
@@ -1843,7 +1885,7 @@ async fn manager_polls_target_get_targets_repeatedly_until_delayed_page_attaches
         .unwrap();
 
     let mut page_methods = Vec::new();
-    for _ in 0..5 {
+    for _ in 0..8 {
         let cmd = recv_cdp_cmd(&mut peer).await;
         if cmd.get("sessionId").and_then(Value::as_str) == Some("delayed-page-sid-1") {
             page_methods.push(cmd["method"].as_str().unwrap().to_owned());
@@ -1866,4 +1908,849 @@ async fn manager_polls_target_get_targets_repeatedly_until_delayed_page_attaches
     );
 
     manager.remove_session(sid).await;
+}
+
+// ---------------------------------------------------------------------------
+// 7. Navigation messages, cursor sanitization, credential stripping & F12 blocking
+// ---------------------------------------------------------------------------
+
+#[test]
+fn client_message_parses_navigation_variants_and_rejects_unknown_fields() {
+    let nav =
+        RbiClientMessage::parse(r#"{"type":"navigate","url":"https://app.internal/dashboard"}"#)
+            .unwrap();
+    assert_eq!(
+        nav,
+        RbiClientMessage::Navigate {
+            url: "https://app.internal/dashboard".to_owned(),
+        }
+    );
+    assert!(nav.is_user_activity());
+
+    let back = RbiClientMessage::parse(r#"{"type":"go_back"}"#).unwrap();
+    assert_eq!(back, RbiClientMessage::GoBack);
+    assert!(back.is_user_activity());
+
+    let forward = RbiClientMessage::parse(r#"{"type":"go_forward"}"#).unwrap();
+    assert_eq!(forward, RbiClientMessage::GoForward);
+    assert!(forward.is_user_activity());
+
+    let reload = RbiClientMessage::parse(r#"{"type":"reload"}"#).unwrap();
+    assert_eq!(reload, RbiClientMessage::Reload);
+    assert!(reload.is_user_activity());
+
+    // Strict deny_unknown_fields on every navigation variant.
+    assert!(
+        RbiClientMessage::parse(r#"{"type":"navigate","url":"https://a.test","extra":1}"#)
+            .is_err()
+    );
+    assert!(RbiClientMessage::parse(r#"{"type":"navigate"}"#).is_err());
+    assert!(RbiClientMessage::parse(r#"{"type":"go_back","steps":2}"#).is_err());
+    assert!(RbiClientMessage::parse(r#"{"type":"go_forward","steps":2}"#).is_err());
+    assert!(RbiClientMessage::parse(r#"{"type":"reload","ignoreCache":true}"#).is_err());
+
+    // NavigationState is non-droppable; CursorChanged is droppable to bound outbox growth.
+    let nav_state = RbiServerMessage::NavigationState {
+        url: "https://app.internal/home".to_owned(),
+        can_go_back: true,
+        can_go_forward: false,
+    };
+    assert!(!nav_state.is_droppable());
+    let nav_json: Value = serde_json::from_str(&nav_state.to_json_string()).unwrap();
+    assert_eq!(nav_json["type"], "navigation_state");
+    assert_eq!(nav_json["url"], "https://app.internal/home");
+    assert_eq!(nav_json["can_go_back"], true);
+    assert_eq!(nav_json["can_go_forward"], false);
+
+    let cursor_msg = RbiServerMessage::CursorChanged {
+        cursor: "pointer".to_owned(),
+    };
+    assert!(cursor_msg.is_droppable());
+    assert_eq!(cursor_msg.droppable_bytes(), "pointer".len());
+    let cursor_json: Value = serde_json::from_str(&cursor_msg.to_json_string()).unwrap();
+    assert_eq!(cursor_json["type"], "cursor_changed");
+    assert_eq!(cursor_json["cursor"], "pointer");
+}
+
+#[tokio::test]
+async fn cdp_driver_sanitizes_cursor_binding_and_strips_navigation_credentials() {
+    let (transport, mut peer) = ChannelCdpTransport::pair(64);
+    let driver = CdpDriver::new(transport);
+    driver
+        .set_primary_page_session_id(Some("page-ux-1".to_owned()))
+        .await;
+
+    let meta = test_metadata();
+    let policy = RemoteBrowserTransferPolicy::default();
+    let limits = RemoteBrowserSessionLimits::default();
+    let mut media = AdaptiveMediaController::new(AdaptiveMediaConfig::default(), 1280, 720);
+
+    // 1. Valid CSS cursor passes allowlist.
+    peer.outbound_events
+        .send(
+            json!({
+                "method": "Runtime.bindingCalled",
+                "sessionId": "page-ux-1",
+                "params": {
+                    "name": "__warpgateCursor",
+                    "payload": "pointer",
+                    "executionContextId": 1
+                }
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let evt = driver
+        .next_event(&policy, &meta, &mut media)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        evt,
+        CdpDriverEvent::CursorChanged {
+            cursor: "pointer".to_owned(),
+        }
+    );
+
+    // 2. Invalid / XSS / CSS-injection cursor payloads fall back to "default" and deduplicate.
+    for untrusted in [
+        "url(https://evil.example/track.png), pointer",
+        "pointer; background:url(javascript:alert(1))",
+        "<script>alert(1)</script>",
+        "auto",
+        "",
+    ] {
+        assert_eq!(
+            sanitize_css_cursor(untrusted),
+            "default",
+            "untrusted cursor payload {untrusted:?} must sanitize to \"default\""
+        );
+        peer.outbound_events
+            .send(
+                json!({
+                    "method": "Runtime.bindingCalled",
+                    "sessionId": "page-ux-1",
+                    "params": {
+                        "name": "__warpgateCursor",
+                        "payload": untrusted,
+                        "executionContextId": 1
+                    }
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+    }
+    // Only the first transition ("pointer" -> "default") is emitted; the remaining 4 are deduplicated.
+    let evt = driver
+        .next_event(&policy, &meta, &mut media)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        evt,
+        CdpDriverEvent::CursorChanged {
+            cursor: "default".to_owned(),
+        }
+    );
+
+    // 3. Top-level Page.frameNavigated strips username/password credentials; subframes are ignored.
+    peer.outbound_events
+        .send(
+            json!({
+                "method": "Page.frameNavigated",
+                "sessionId": "page-ux-1",
+                "params": {
+                    "frame": {
+                        "id": "subframe-1",
+                        "parentId": "main-frame-1",
+                        "url": "https://sub.internal/embed"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    peer.outbound_events
+        .send(
+            json!({
+                "method": "Page.frameNavigated",
+                "sessionId": "page-ux-1",
+                "params": {
+                    "frame": {
+                        "id": "main-frame-1",
+                        "url": "https://alice:topsecret@app.internal:8443/home?x=1#top"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+
+    let nav_evt = driver
+        .next_event(&policy, &meta, &mut media)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        nav_evt,
+        CdpDriverEvent::NavigationState {
+            url: "https://app.internal:8443/home?x=1#top".to_owned(),
+            can_go_back: false,
+            can_go_forward: false,
+        }
+    );
+    // Drain the automatic Page.getNavigationHistory sync sent on Page.frameNavigated.
+    let hist_sync_cmd = recv_cdp_cmd(&mut peer).await;
+    assert_eq!(hist_sync_cmd["method"], "Page.getNavigationHistory");
+    assert_eq!(hist_sync_cmd["sessionId"], "page-ux-1");
+
+    // 4. GoBack -> Page.getNavigationHistory -> Page.navigateToHistoryEntry & credential stripping.
+    let back_out = driver
+        .dispatch_input(&RbiClientMessage::GoBack, &policy, &limits, &meta)
+        .await
+        .unwrap();
+    assert_eq!(back_out, InputDispatchOutcome::Dispatched);
+    let hist_back_cmd = recv_cdp_cmd(&mut peer).await;
+    assert_eq!(hist_back_cmd["method"], "Page.getNavigationHistory");
+    assert_eq!(hist_back_cmd["sessionId"], "page-ux-1");
+
+    peer.outbound_events
+        .send(
+            json!({
+                "id": hist_back_cmd["id"],
+                "result": {
+                    "currentIndex": 1,
+                    "entries": [
+                        { "id": 10, "url": "https://app.internal/page1" },
+                        { "id": 11, "url": "https://user:pw@app.internal/page2" },
+                        { "id": 12, "url": "https://app.internal/page3" }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+
+    let hist_evt = driver
+        .next_event(&policy, &meta, &mut media)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        hist_evt,
+        CdpDriverEvent::NavigationState {
+            url: "https://app.internal/page2".to_owned(),
+            can_go_back: true,
+            can_go_forward: true,
+        }
+    );
+    let nav_entry_cmd = recv_cdp_cmd(&mut peer).await;
+    assert_eq!(nav_entry_cmd["method"], "Page.navigateToHistoryEntry");
+    assert_eq!(nav_entry_cmd["params"]["entryId"], 10);
+    assert_eq!(nav_entry_cmd["sessionId"], "page-ux-1");
+
+    // 5. Reload -> Page.reload.
+    let reload_out = driver
+        .dispatch_input(&RbiClientMessage::Reload, &policy, &limits, &meta)
+        .await
+        .unwrap();
+    assert_eq!(reload_out, InputDispatchOutcome::Dispatched);
+    let reload_cmd = recv_cdp_cmd(&mut peer).await;
+    assert_eq!(reload_cmd["method"], "Page.reload");
+    assert_eq!(reload_cmd["sessionId"], "page-ux-1");
+}
+
+#[tokio::test]
+async fn cdp_driver_blocks_f12_via_code_and_windows_virtual_key_code() {
+    let (transport, mut peer) = ChannelCdpTransport::pair(64);
+    let driver = CdpDriver::new(transport);
+    driver
+        .set_primary_page_session_id(Some("page-f12-1".to_owned()))
+        .await;
+
+    let meta = test_metadata();
+    let limits = RemoteBrowserSessionLimits::default();
+    let permissive_policy = RemoteBrowserTransferPolicy {
+        clipboard: RemoteBrowserClipboardMode::Bidirectional,
+        upload: true,
+        download: true,
+        print: true,
+    };
+
+    // Blocked via `code == "F12"` (case-insensitive) even when `key` is Unidentified.
+    let by_code = driver
+        .dispatch_input(
+            &RbiClientMessage::Key {
+                event_type: KeyEventType::KeyDown,
+                key: "Unidentified".to_owned(),
+                code: "f12".to_owned(),
+                text: None,
+                windows_virtual_key_code: None,
+                modifiers: 0,
+            },
+            &permissive_policy,
+            &limits,
+            &meta,
+        )
+        .await
+        .unwrap();
+    assert_eq!(by_code, InputDispatchOutcome::Ignored);
+    assert!(peer.inbound_commands.try_recv().is_err());
+
+    // Blocked via `windows_virtual_key_code == Some(123)` even when `key` and `code` are empty.
+    let by_vk = driver
+        .dispatch_input(
+            &RbiClientMessage::Key {
+                event_type: KeyEventType::RawKeyDown,
+                key: String::new(),
+                code: String::new(),
+                text: None,
+                windows_virtual_key_code: Some(123),
+                modifiers: 0,
+            },
+            &permissive_policy,
+            &limits,
+            &meta,
+        )
+        .await
+        .unwrap();
+    assert_eq!(by_vk, InputDispatchOutcome::Ignored);
+    assert!(peer.inbound_commands.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn manager_enforces_allowed_origins_on_navigate_and_forwards_nav_and_cursor_events() {
+    let (_dir, services) = make_test_services().await;
+    let launcher = Arc::new(MockSandboxLauncher::new(Some("page-nav-1")));
+    let manager = RbiClientManager::with_launcher(RbiManagerConfig::default(), launcher.clone());
+
+    let user_id = UserId(Uuid::new_v4());
+    let auth_user = make_full_user(user_id, "nav-user");
+    let mut target = make_rbi_target("nav-app", "https://corp.internal/start");
+    if let TargetOptions::RemoteBrowser(ref mut opts) = target.options {
+        opts.allowed_origins = vec!["https://sso.internal".to_owned()];
+    }
+
+    let sid = manager
+        .create_session(
+            &services,
+            make_rbi_auth(user_id, "nav-user", target),
+            None,
+            Some((1280, 720)),
+        )
+        .await
+        .unwrap();
+
+    let mut peer = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(p) = launcher.take_peer(sid.0).await {
+                return p;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Drain initial setup commands (12 commands including Page.navigate to start URL).
+    for _ in 0..12 {
+        let _ = recv_cdp_cmd(&mut peer).await;
+    }
+
+    let session = manager.lookup_user_session(sid, &auth_user).await.unwrap();
+    let _ = session.drain_buffer().await;
+
+    let audit_layer = AuditCaptureLayer::default();
+    let audit_events = Arc::clone(&audit_layer.events);
+    let subscriber = tracing_subscriber::registry().with(audit_layer);
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    // 1. Disallowed origin, embedded credentials, and non-http scheme must be blocked without CDP navigate
+    //    and emit secret-free `rbi_egress_blocked` audit events.
+    for blocked_url in [
+        "https://evil.example/phish",
+        "https://user:pass@corp.internal/secret",
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+    ] {
+        session.send_input(RbiClientMessage::Navigate {
+            url: blocked_url.to_owned(),
+        });
+    }
+
+    // 2. Allowed secondary origin must dispatch Page.navigate.
+    session.send_input(RbiClientMessage::Navigate {
+        url: "https://sso.internal/login".to_owned(),
+    });
+    let nav_cmd = recv_cdp_cmd(&mut peer).await;
+    assert_eq!(nav_cmd["method"], "Page.navigate");
+    assert_eq!(nav_cmd["params"]["url"], "https://sso.internal/login");
+    assert_eq!(nav_cmd["sessionId"], "page-nav-1");
+
+    let drained = session.drain_buffer().await;
+    let blocked_errors: Vec<_> = drained
+        .iter()
+        .filter(|m| {
+            matches!(
+                m,
+                RbiServerMessage::Error { message }
+                    if message == "Navigation blocked: origin not allowed by target policy"
+            )
+        })
+        .collect();
+    assert_eq!(blocked_errors.len(), 4);
+
+    // Verify all 4 blocked navigations emitted secret-free `rbi_egress_blocked` audit events.
+    let egress_blocked_events: Vec<_> = audit_events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|ev| ev.fields.get("event").map(String::as_str) == Some("rbi_egress_blocked"))
+        .cloned()
+        .collect();
+    assert_eq!(egress_blocked_events.len(), 4);
+    assert!(egress_blocked_events.iter().any(|ev| {
+        ev.fields.get("destination_host").map(String::as_str) == Some("evil.example")
+            && ev.fields.get("reason").map(String::as_str) == Some("origin_not_allowed")
+    }));
+    for ev in &egress_blocked_events {
+        let serialized = format!("{:?}", ev.fields);
+        assert!(!serialized.contains("user:pass"));
+        assert!(!serialized.contains("/secret"));
+        assert!(!serialized.contains("/phish"));
+        assert!(!serialized.contains("alert(1)"));
+        assert!(!serialized.contains("/etc/passwd"));
+    }
+
+    // 3. CursorChanged & NavigationState CDP events forward to client outbox.
+    peer.outbound_events
+        .send(
+            json!({
+                "method": "Runtime.bindingCalled",
+                "sessionId": "page-nav-1",
+                "params": {
+                    "name": "__warpgateCursor",
+                    "payload": "grab",
+                    "executionContextId": 1
+                }
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    peer.outbound_events
+        .send(
+            json!({
+                "method": "Page.frameNavigated",
+                "sessionId": "page-nav-1",
+                "params": {
+                    "frame": {
+                        "id": "main-1",
+                        "url": "https://sso.internal/login"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+
+    let mut saw_cursor = false;
+    let mut saw_nav = false;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !(saw_cursor && saw_nav) {
+            for msg in session.drain_buffer().await {
+                match msg {
+                    RbiServerMessage::CursorChanged { cursor } if cursor == "grab" => {
+                        saw_cursor = true;
+                    }
+                    RbiServerMessage::NavigationState { url, .. }
+                        if url == "https://sso.internal/login" =>
+                    {
+                        saw_nav = true;
+                    }
+                    _ => {}
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expected CursorChanged and NavigationState messages to be forwarded");
+
+    // 4. Reconnecting viewer replays cached latest NavigationState.
+    let _ = session.drain_buffer().await;
+    session.replay_navigation_state().await;
+    let replayed = session.drain_buffer().await;
+    assert_eq!(
+        replayed,
+        vec![RbiServerMessage::NavigationState {
+            url: "https://sso.internal/login".to_owned(),
+            can_go_back: false,
+            can_go_forward: false,
+        }]
+    );
+
+    manager.remove_session(sid).await;
+}
+
+#[tokio::test]
+async fn cdp_driver_go_forward_about_blank_guard_and_navigated_within_document() {
+    let (transport, mut peer) = ChannelCdpTransport::pair(64);
+    let driver = CdpDriver::new(transport);
+    driver
+        .set_primary_page_session_id(Some("page-nav-2".to_owned()))
+        .await;
+
+    let meta = test_metadata();
+    let policy = RemoteBrowserTransferPolicy::default();
+    let limits = RemoteBrowserSessionLimits::default();
+    let mut media = AdaptiveMediaController::new(AdaptiveMediaConfig::default(), 1280, 720);
+
+    // 1. Initial Page.frameNavigated establishes primary_frame_id ("main-frame-2").
+    peer.outbound_events
+        .send(
+            json!({
+                "method": "Page.frameNavigated",
+                "sessionId": "page-nav-2",
+                "params": {
+                    "frame": {
+                        "id": "main-frame-2",
+                        "url": "https://app.internal/start"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let evt = driver
+        .next_event(&policy, &meta, &mut media)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        evt,
+        CdpDriverEvent::NavigationState {
+            url: "https://app.internal/start".to_owned(),
+            can_go_back: false,
+            can_go_forward: false,
+        }
+    );
+    let sync_cmd = recv_cdp_cmd(&mut peer).await;
+    assert_eq!(sync_cmd["method"], "Page.getNavigationHistory");
+
+    // 2. History with initial about:blank at index 0 and current page at index 1:
+    //    can_go_back MUST be false, and GoBack MUST NOT navigate back to about:blank.
+    let back_out = driver
+        .dispatch_input(&RbiClientMessage::GoBack, &policy, &limits, &meta)
+        .await
+        .unwrap();
+    assert_eq!(back_out, InputDispatchOutcome::Dispatched);
+    let hist_back_cmd = recv_cdp_cmd(&mut peer).await;
+    assert_eq!(hist_back_cmd["method"], "Page.getNavigationHistory");
+
+    peer.outbound_events
+        .send(
+            json!({
+                "id": hist_back_cmd["id"],
+                "result": {
+                    "currentIndex": 1,
+                    "entries": [
+                        { "id": 1, "url": "about:blank" },
+                        { "id": 2, "url": "https://app.internal/start" },
+                        { "id": 3, "url": "https://app.internal/next" }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    let hist_evt = driver
+        .next_event(&policy, &meta, &mut media)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        hist_evt,
+        CdpDriverEvent::NavigationState {
+            url: "https://app.internal/start".to_owned(),
+            can_go_back: false,
+            can_go_forward: true,
+        }
+    );
+    assert!(
+        peer.inbound_commands.try_recv().is_err(),
+        "GoBack must not issue Page.navigateToHistoryEntry when previous entry is initial about:blank"
+    );
+
+    // 3. GoForward steps from index 1 -> index 2 (entryId 3).
+    let fwd_out = driver
+        .dispatch_input(&RbiClientMessage::GoForward, &policy, &limits, &meta)
+        .await
+        .unwrap();
+    assert_eq!(fwd_out, InputDispatchOutcome::Dispatched);
+    let hist_fwd_cmd = recv_cdp_cmd(&mut peer).await;
+    assert_eq!(hist_fwd_cmd["method"], "Page.getNavigationHistory");
+
+    peer.outbound_events
+        .send(
+            json!({
+                "id": hist_fwd_cmd["id"],
+                "result": {
+                    "currentIndex": 1,
+                    "entries": [
+                        { "id": 1, "url": "about:blank" },
+                        { "id": 2, "url": "https://app.internal/start" },
+                        { "id": 3, "url": "https://app.internal/next" }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    // Same NavigationState (start, false, true) is deduplicated while Page.navigateToHistoryEntry
+    // is still sent! Send a subsequent navigatedWithinDocument so next_event returns cleanly.
+    peer.outbound_events
+        .send(
+            json!({
+                "method": "Page.navigatedWithinDocument",
+                "sessionId": "page-nav-2",
+                "params": {
+                    "frameId": "subframe-ignored",
+                    "url": "https://app.internal/subframe#ignored"
+                }
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+    peer.outbound_events
+        .send(
+            json!({
+                "method": "Page.navigatedWithinDocument",
+                "sessionId": "page-nav-2",
+                "params": {
+                    "frameId": "main-frame-2",
+                    "url": "https://alice:secret@app.internal/next#section-2"
+                }
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+
+    let spa_evt = driver
+        .next_event(&policy, &meta, &mut media)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        spa_evt,
+        CdpDriverEvent::NavigationState {
+            url: "https://app.internal/next#section-2".to_owned(),
+            can_go_back: false,
+            can_go_forward: true,
+        }
+    );
+
+    let nav_entry_cmd = recv_cdp_cmd(&mut peer).await;
+    assert_eq!(nav_entry_cmd["method"], "Page.navigateToHistoryEntry");
+    assert_eq!(nav_entry_cmd["params"]["entryId"], 3);
+    assert_eq!(nav_entry_cmd["sessionId"], "page-nav-2");
+
+    let spa_hist_cmd = recv_cdp_cmd(&mut peer).await;
+    assert_eq!(spa_hist_cmd["method"], "Page.getNavigationHistory");
+    assert_eq!(spa_hist_cmd["sessionId"], "page-nav-2");
+}
+
+#[tokio::test]
+async fn cdp_driver_blocks_shortcuts_uniformly_via_code_and_windows_vk() {
+    let (transport, mut peer) = ChannelCdpTransport::pair(64);
+    let driver = CdpDriver::new(transport);
+    driver
+        .set_primary_page_session_id(Some("page-vk-1".to_owned()))
+        .await;
+
+    let meta = test_metadata();
+    let limits = RemoteBrowserSessionLimits::default();
+    let restrictive_policy = RemoteBrowserTransferPolicy {
+        clipboard: RemoteBrowserClipboardMode::Disabled,
+        upload: false,
+        download: false,
+        print: false,
+    };
+
+    // DevTools shortcuts blocked via `code` or `windows_virtual_key_code` even with obfuscated `key`.
+    let devtools_cases: [(&str, Option<i32>, u8); 10] = [
+        ("KeyI", None, 2 | 8),    // Ctrl+Shift+KeyI
+        ("", Some(73), 2 | 8),    // Ctrl+Shift+VK 73 (I)
+        ("KeyJ", None, 4 | 8),    // Meta+Shift+KeyJ
+        ("", Some(74), 4 | 8),    // Meta+Shift+VK 74 (J)
+        ("KeyC", None, 2 | 8),    // Ctrl+Shift+KeyC
+        ("", Some(67), 2 | 8),    // Ctrl+Shift+VK 67 (C)
+        ("KeyI", None, 4 | 1),    // Meta+Alt+KeyI (macOS Option produces non-ASCII `key`)
+        ("", Some(73), 4 | 1),    // Meta+Alt+VK 73
+        ("KeyJ", None, 4 | 1),    // Meta+Alt+KeyJ
+        ("", Some(67), 4 | 1),    // Meta+Alt+VK 67
+    ];
+    for (code, vk, modifiers) in devtools_cases {
+        let out = driver
+            .dispatch_input(
+                &RbiClientMessage::Key {
+                    event_type: KeyEventType::KeyDown,
+                    key: "Unidentified".to_owned(),
+                    code: code.to_owned(),
+                    text: None,
+                    windows_virtual_key_code: vk,
+                    modifiers,
+                },
+                &restrictive_policy,
+                &limits,
+                &meta,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            InputDispatchOutcome::Ignored,
+            "DevTools shortcut code={code:?} vk={vk:?} modifiers={modifiers} must be blocked"
+        );
+    }
+
+    // Print & Clipboard shortcuts blocked via `code` or `windows_virtual_key_code`.
+    let transfer_cases: [(&str, Option<i32>, u8, TransferChannel); 12] = [
+        ("KeyP", None, 2, TransferChannel::Print),        // Ctrl+KeyP
+        ("", Some(80), 4, TransferChannel::Print),        // Meta+VK 80 (P)
+        ("KeyC", None, 2, TransferChannel::Clipboard),    // Ctrl+KeyC
+        ("", Some(67), 4, TransferChannel::Clipboard),    // Meta+VK 67 (C)
+        ("KeyX", None, 2, TransferChannel::Clipboard),    // Ctrl+KeyX
+        ("", Some(88), 4, TransferChannel::Clipboard),    // Meta+VK 88 (X)
+        ("KeyV", None, 2, TransferChannel::Clipboard),    // Ctrl+KeyV
+        ("", Some(86), 4, TransferChannel::Clipboard),    // Meta+VK 86 (V)
+        ("Insert", None, 2, TransferChannel::Clipboard),  // Ctrl+Insert (code)
+        ("", Some(45), 2, TransferChannel::Clipboard),    // Ctrl+VK 45 (Insert)
+        ("Insert", None, 8, TransferChannel::Clipboard),  // Shift+Insert (code)
+        ("", Some(45), 8, TransferChannel::Clipboard),    // Shift+VK 45 (Insert)
+    ];
+    for (code, vk, modifiers, expected) in transfer_cases {
+        let out = driver
+            .dispatch_input(
+                &RbiClientMessage::Key {
+                    event_type: KeyEventType::RawKeyDown,
+                    key: "Unidentified".to_owned(),
+                    code: code.to_owned(),
+                    text: None,
+                    windows_virtual_key_code: vk,
+                    modifiers,
+                },
+                &restrictive_policy,
+                &limits,
+                &meta,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            InputDispatchOutcome::TransferBlocked(expected),
+            "transfer shortcut code={code:?} vk={vk:?} modifiers={modifiers} must be blocked"
+        );
+    }
+
+    assert!(
+        peer.inbound_commands.try_recv().is_err(),
+        "no blocked shortcut may reach CDP"
+    );
+}
+
+#[tokio::test]
+async fn cdp_driver_deduplicates_cursor_and_navigation_state_events() {
+    let (transport, peer) = ChannelCdpTransport::pair(64);
+    let driver = CdpDriver::new(transport);
+    driver
+        .set_primary_page_session_id(Some("page-dedup-1".to_owned()))
+        .await;
+
+    let meta = test_metadata();
+    let policy = RemoteBrowserTransferPolicy::default();
+    let mut media = AdaptiveMediaController::new(AdaptiveMediaConfig::default(), 1280, 720);
+
+    // Send duplicate cursor events ("pointer", "pointer", "text"): only "pointer" and "text" emit.
+    for payload in ["pointer", "pointer", "text", "text"] {
+        peer.outbound_events
+            .send(
+                json!({
+                    "method": "Runtime.bindingCalled",
+                    "sessionId": "page-dedup-1",
+                    "params": {
+                        "name": "__warpgateCursor",
+                        "payload": payload,
+                        "executionContextId": 2
+                    }
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        driver.next_event(&policy, &meta, &mut media).await.unwrap(),
+        Some(CdpDriverEvent::CursorChanged {
+            cursor: "pointer".to_owned(),
+        })
+    );
+    assert_eq!(
+        driver.next_event(&policy, &meta, &mut media).await.unwrap(),
+        Some(CdpDriverEvent::CursorChanged {
+            cursor: "text".to_owned(),
+        })
+    );
+
+    // Send duplicate NavigationState events (same url/flags), followed by a changed url.
+    for url in [
+        "https://app.internal/a",
+        "https://app.internal/a",
+        "https://app.internal/b",
+    ] {
+        peer.outbound_events
+            .send(
+                json!({
+                    "method": "Page.frameNavigated",
+                    "sessionId": "page-dedup-1",
+                    "params": {
+                        "frame": {
+                            "id": "main-dedup",
+                            "url": url
+                        }
+                    }
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+    }
+
+    assert_eq!(
+        driver.next_event(&policy, &meta, &mut media).await.unwrap(),
+        Some(CdpDriverEvent::NavigationState {
+            url: "https://app.internal/a".to_owned(),
+            can_go_back: false,
+            can_go_forward: false,
+        })
+    );
+    assert_eq!(
+        driver.next_event(&policy, &meta, &mut media).await.unwrap(),
+        Some(CdpDriverEvent::NavigationState {
+            url: "https://app.internal/b".to_owned(),
+            can_go_back: false,
+            can_go_forward: false,
+        })
+    );
 }

@@ -29,6 +29,62 @@ const MODIFIER_CTRL: u8 = 2;
 const MODIFIER_META: u8 = 4;
 const MODIFIER_SHIFT: u8 = 8;
 
+/// CDP `Runtime.addBinding` name used to report computed CSS cursor changes from the guest page.
+pub const CURSOR_BINDING_NAME: &str = "__warpgateCursor";
+
+/// Isolated CDP execution world name for [`CURSOR_BINDING_NAME`] and the cursor observer script
+/// so untrusted page JavaScript in the main world cannot see or invoke the binding.
+pub const CURSOR_EXECUTION_WORLD_NAME: &str = "warpgate_rbi_cursor";
+
+/// Small passive mousemove/mouseover script injected via `Page.addScriptToEvaluateOnNewDocument`
+/// to report computed CSS cursor changes (throttled and only on change) via
+/// `window.__warpgateCursor(cursor)`.
+const CURSOR_OBSERVER_SCRIPT: &str = r"(() => {
+  const key = Symbol.for('__warpgateCursorObserver');
+  if (window[key]) return;
+  window[key] = true;
+  let last = '';
+  let lastRun = 0;
+  const report = (e) => {
+    const fn = window.__warpgateCursor;
+    if (typeof fn !== 'function') return;
+    const now = Date.now();
+    if (e.type === 'mousemove' && now - lastRun < 50) return;
+    lastRun = now;
+    let el = e.target;
+    if (el && el.nodeType !== 1) el = el.parentElement;
+    let cur = 'default';
+    if (el && typeof window.getComputedStyle === 'function') {
+      try {
+        const raw = window.getComputedStyle(el).cursor || 'default';
+        const part = raw.includes(',') ? raw.split(',').pop().trim() : raw.trim();
+        if (part === 'auto') {
+          const tag = el.tagName;
+          if (
+            el.isContentEditable ||
+            tag === 'TEXTAREA' ||
+            (tag === 'INPUT' && !/^(button|submit|reset|checkbox|radio|range|color|image|file)$/i.test(el.type || ''))
+          ) {
+            cur = 'text';
+          } else {
+            cur = 'default';
+          }
+        } else {
+          cur = part || 'default';
+        }
+      } catch (_) {
+        cur = 'default';
+      }
+    }
+    if (cur !== last) {
+      last = cur;
+      try { fn(cur); } catch (_) {}
+    }
+  };
+  window.addEventListener('mousemove', report, { passive: true, capture: true });
+  window.addEventListener('mouseover', report, { passive: true, capture: true });
+})();";
+
 /// Abstract bidirectional transport carrying Chrome DevTools Protocol JSON-RPC messages.
 #[async_trait]
 pub trait CdpTransport: Send + Sync {
@@ -219,11 +275,33 @@ pub enum InputDispatchOutcome {
 pub enum CdpDriverEvent {
     Frame(RbiServerMessage),
     TransferBlocked(TransferChannel),
+    NavigationState {
+        url: String,
+        can_go_back: bool,
+        can_go_forward: bool,
+    },
+    CursorChanged {
+        cursor: String,
+    },
     ChildTargetAttached {
         session_id: String,
         /// `true` when this target was recorded as the primary attached Page target.
         is_primary_page: bool,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistoryNavigationAction {
+    SyncOnly,
+    GoBack,
+    GoForward,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingCdpCommand {
+    id: u64,
+    method: &'static str,
+    history_action: Option<HistoryNavigationAction>,
 }
 
 /// Strictly-typed Chrome DevTools Protocol JSON-RPC driver for an isolated RBI Chromium instance.
@@ -235,8 +313,12 @@ pub struct CdpDriver {
     transport: Arc<dyn CdpTransport>,
     next_id: AtomicU64,
     primary_page_session_id: Mutex<Option<String>>,
+    primary_frame_id: Mutex<Option<String>>,
+    nav_state_flags: Mutex<(bool, bool)>,
+    last_navigation_state: Mutex<Option<(String, bool, bool)>>,
+    last_cursor: Mutex<Option<&'static str>>,
     page_sessions: Mutex<Vec<String>>,
-    pending_commands: Mutex<VecDeque<(u64, &'static str)>>,
+    pending_commands: Mutex<VecDeque<PendingCdpCommand>>,
 }
 
 impl CdpDriver {
@@ -245,9 +327,35 @@ impl CdpDriver {
             transport,
             next_id: AtomicU64::new(1),
             primary_page_session_id: Mutex::new(None),
+            primary_frame_id: Mutex::new(None),
+            nav_state_flags: Mutex::new((false, false)),
+            last_navigation_state: Mutex::new(None),
+            last_cursor: Mutex::new(None),
             page_sessions: Mutex::new(Vec::new()),
             pending_commands: Mutex::new(VecDeque::with_capacity(32)),
         }
+    }
+
+    async fn emit_navigation_state_if_changed(
+        &self,
+        url: String,
+        can_go_back: bool,
+        can_go_forward: bool,
+    ) -> Option<CdpDriverEvent> {
+        let mut last = self.last_navigation_state.lock().await;
+        if let Some((prev_url, prev_back, prev_forward)) = last.as_ref()
+            && prev_url == &url
+            && *prev_back == can_go_back
+            && *prev_forward == can_go_forward
+        {
+            return None;
+        }
+        *last = Some((url.clone(), can_go_back, can_go_forward));
+        Some(CdpDriverEvent::NavigationState {
+            url,
+            can_go_back,
+            can_go_forward,
+        })
     }
 
     /// Returns the currently tracked primary Page target `sessionId`, if attached.
@@ -268,18 +376,27 @@ impl CdpDriver {
         })
     }
 
-    async fn record_pending_command(&self, id: u64, method: &'static str) {
+    async fn record_pending_command(
+        &self,
+        id: u64,
+        method: &'static str,
+        history_action: Option<HistoryNavigationAction>,
+    ) {
         let mut pending = self.pending_commands.lock().await;
         if pending.len() >= MAX_PENDING_CDP_COMMANDS {
             pending.pop_front();
         }
-        pending.push_back((id, method));
+        pending.push_back(PendingCdpCommand {
+            id,
+            method,
+            history_action,
+        });
     }
 
-    async fn take_pending_command(&self, id: u64) -> Option<&'static str> {
+    async fn take_pending_command(&self, id: u64) -> Option<PendingCdpCommand> {
         let mut pending = self.pending_commands.lock().await;
-        let idx = pending.iter().position(|(cmd_id, _)| *cmd_id == id)?;
-        pending.remove(idx).map(|(_, method)| method)
+        let idx = pending.iter().position(|cmd| cmd.id == id)?;
+        pending.remove(idx)
     }
 
     /// Sends a typed CDP command over the underlying transport.
@@ -288,6 +405,17 @@ impl CdpDriver {
         method: &'static str,
         params: Value,
         cdp_session_id: Option<&str>,
+    ) -> Result<u64, RbiError> {
+        self.send_command_with_history_action(method, params, cdp_session_id, None)
+            .await
+    }
+
+    async fn send_command_with_history_action(
+        &self,
+        method: &'static str,
+        params: Value,
+        cdp_session_id: Option<&str>,
+        history_action: Option<HistoryNavigationAction>,
     ) -> Result<u64, RbiError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let payload = if let Some(sid) = cdp_session_id {
@@ -306,7 +434,8 @@ impl CdpDriver {
         };
         let encoded = serde_json::to_string(&payload)
             .map_err(|e| RbiError::Cdp(format!("failed to encode CDP command {method}: {e}")))?;
-        self.record_pending_command(id, method).await;
+        self.record_pending_command(id, method, history_action)
+            .await;
         self.transport.send(encoded).await?;
         Ok(id)
     }
@@ -364,7 +493,7 @@ impl CdpDriver {
         Ok(())
     }
 
-    /// Applies page-scoped transfer hooks on an attached target (`Target.attachedToTarget`).
+    /// Applies page-scoped transfer and UX hooks on an attached target (`Target.attachedToTarget`).
     pub async fn apply_child_target_policies(
         &self,
         child_session_id: &str,
@@ -381,6 +510,29 @@ impl CdpDriver {
             )
             .await?;
         }
+
+        self.send_command("Runtime.enable", json!({}), Some(child_session_id))
+            .await?;
+
+        self.send_command(
+            "Runtime.addBinding",
+            json!({
+                "name": CURSOR_BINDING_NAME,
+                "executionContextName": CURSOR_EXECUTION_WORLD_NAME,
+            }),
+            Some(child_session_id),
+        )
+        .await?;
+
+        self.send_command(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({
+                "source": CURSOR_OBSERVER_SCRIPT,
+                "worldName": CURSOR_EXECUTION_WORLD_NAME,
+            }),
+            Some(child_session_id),
+        )
+        .await?;
 
         Ok(())
     }
@@ -424,6 +576,59 @@ impl CdpDriver {
         let page_sid = self.require_page_session_id("Page.navigate").await?;
         self.send_command("Page.navigate", json!({ "url": url }), Some(&page_sid))
             .await?;
+        Ok(())
+    }
+
+    /// Requests navigation history to step backward one entry via `Page.navigateToHistoryEntry`.
+    pub async fn go_back(&self) -> Result<(), RbiError> {
+        let page_sid = self
+            .require_page_session_id("Page.getNavigationHistory")
+            .await?;
+        self.send_command_with_history_action(
+            "Page.getNavigationHistory",
+            json!({}),
+            Some(&page_sid),
+            Some(HistoryNavigationAction::GoBack),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Requests navigation history to step forward one entry via `Page.navigateToHistoryEntry`.
+    pub async fn go_forward(&self) -> Result<(), RbiError> {
+        let page_sid = self
+            .require_page_session_id("Page.getNavigationHistory")
+            .await?;
+        self.send_command_with_history_action(
+            "Page.getNavigationHistory",
+            json!({}),
+            Some(&page_sid),
+            Some(HistoryNavigationAction::GoForward),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Reloads the active primary Page target via `Page.reload`.
+    pub async fn reload(&self) -> Result<(), RbiError> {
+        let page_sid = self.require_page_session_id("Page.reload").await?;
+        self.send_command("Page.reload", json!({}), Some(&page_sid))
+            .await?;
+        Ok(())
+    }
+
+    /// Requests navigation history on `page_sid` to refresh `can_go_back` / `can_go_forward`.
+    pub async fn request_navigation_history(&self) -> Result<(), RbiError> {
+        let page_sid = self
+            .require_page_session_id("Page.getNavigationHistory")
+            .await?;
+        self.send_command_with_history_action(
+            "Page.getNavigationHistory",
+            json!({}),
+            Some(&page_sid),
+            Some(HistoryNavigationAction::SyncOnly),
+        )
+        .await?;
         Ok(())
     }
 
@@ -618,7 +823,14 @@ impl CdpDriver {
                 windows_virtual_key_code,
                 modifiers,
             } => {
-                match blocked_key_shortcut(*event_type, key, *modifiers, policy) {
+                match blocked_key_shortcut(
+                    *event_type,
+                    key,
+                    code,
+                    *windows_virtual_key_code,
+                    *modifiers,
+                    policy,
+                ) {
                     Some(BlockedKeyShortcut::Transfer(channel, reason)) => {
                         emit_transfer_blocked(session_meta, channel, reason);
                         return Ok(InputDispatchOutcome::TransferBlocked(channel));
@@ -708,6 +920,32 @@ impl CdpDriver {
                 .await?;
                 Ok(InputDispatchOutcome::Dispatched)
             }
+            RbiClientMessage::Navigate { .. } => {
+                // Navigation must be validated against the session's `EgressPolicy` by the manager
+                // before invoking `CdpDriver::navigate`.
+                Ok(InputDispatchOutcome::Ignored)
+            }
+            RbiClientMessage::GoBack => {
+                if self.primary_page_session_id().await.is_none() {
+                    return Ok(InputDispatchOutcome::Ignored);
+                }
+                self.go_back().await?;
+                Ok(InputDispatchOutcome::Dispatched)
+            }
+            RbiClientMessage::GoForward => {
+                if self.primary_page_session_id().await.is_none() {
+                    return Ok(InputDispatchOutcome::Ignored);
+                }
+                self.go_forward().await?;
+                Ok(InputDispatchOutcome::Dispatched)
+            }
+            RbiClientMessage::Reload => {
+                if self.primary_page_session_id().await.is_none() {
+                    return Ok(InputDispatchOutcome::Ignored);
+                }
+                self.reload().await?;
+                Ok(InputDispatchOutcome::Dispatched)
+            }
             RbiClientMessage::Ping { .. } => Ok(InputDispatchOutcome::Ignored),
         }
     }
@@ -734,10 +972,11 @@ impl CdpDriver {
 
             let Some(method) = parsed.get("method").and_then(Value::as_str) else {
                 let cmd_id = parsed.get("id").and_then(Value::as_u64);
-                let cmd_method = match cmd_id {
+                let pending_cmd = match cmd_id {
                     Some(id) => self.take_pending_command(id).await,
                     None => None,
                 };
+                let cmd_method = pending_cmd.map(|cmd| cmd.method);
                 if let Some(err) = parsed.get("error") {
                     let error_code = err.get("code").and_then(Value::as_i64);
                     let error_message = err
@@ -753,7 +992,7 @@ impl CdpDriver {
                         "CDP command returned error response"
                     );
                 }
-                if cmd_method.as_deref() == Some("Target.getTargets")
+                if cmd_method == Some("Target.getTargets")
                     && let Some(infos) = parsed
                         .get("result")
                         .and_then(|r| r.get("targetInfos"))
@@ -786,6 +1025,70 @@ impl CdpDriver {
                                 "Failed to send CDP Target.attachToTarget"
                             );
                         }
+                    }
+                }
+                if cmd_method == Some("Page.getNavigationHistory")
+                    && let Some(result) = parsed.get("result")
+                    && let (Some(current_index), Some(entries)) = (
+                        result
+                            .get("currentIndex")
+                            .and_then(Value::as_u64)
+                            .and_then(|v| usize::try_from(v).ok()),
+                        result.get("entries").and_then(Value::as_array),
+                    )
+                {
+                    let min_back_index = usize::from(
+                        entries
+                            .first()
+                            .and_then(|entry| entry.get("url"))
+                            .and_then(Value::as_str)
+                            .is_some_and(|u| u.eq_ignore_ascii_case("about:blank")),
+                    );
+                    let can_go_back =
+                        current_index > min_back_index && current_index < entries.len();
+                    let can_go_forward = current_index.saturating_add(1) < entries.len();
+                    *self.nav_state_flags.lock().await = (can_go_back, can_go_forward);
+
+                    let target_index = match pending_cmd.and_then(|c| c.history_action) {
+                        Some(HistoryNavigationAction::GoBack) if can_go_back => {
+                            Some(current_index - 1)
+                        }
+                        Some(HistoryNavigationAction::GoForward) if can_go_forward => {
+                            Some(current_index + 1)
+                        }
+                        _ => None,
+                    };
+                    if let Some(target_idx) = target_index
+                        && let Some(entry_id) = entries
+                            .get(target_idx)
+                            .and_then(|entry| entry.get("id"))
+                            .and_then(Value::as_i64)
+                        && let Some(page_sid) = self.primary_page_session_id().await
+                    {
+                        self.send_command(
+                            "Page.navigateToHistoryEntry",
+                            json!({ "entryId": entry_id }),
+                            Some(&page_sid),
+                        )
+                        .await?;
+                    }
+
+                    let current_url = entries
+                        .get(current_index)
+                        .and_then(|entry| entry.get("url"))
+                        .and_then(Value::as_str)
+                        .map(strip_url_credentials)
+                        .unwrap_or_default();
+
+                    if let Some(evt) = self
+                        .emit_navigation_state_if_changed(
+                            current_url,
+                            can_go_back,
+                            can_go_forward,
+                        )
+                        .await
+                    {
+                        return Ok(Some(evt));
                     }
                 }
                 continue;
@@ -828,6 +1131,114 @@ impl CdpDriver {
                             media.format(),
                         ),
                     )));
+                }
+                "Page.frameNavigated" => {
+                    let primary_sid = self.primary_page_session_id().await;
+                    let is_primary_session = match (cdp_session_id, primary_sid.as_deref()) {
+                        (Some(sid), Some(primary)) => sid == primary,
+                        _ => true,
+                    };
+                    if !is_primary_session {
+                        continue;
+                    }
+                    let Some(frame) = params.and_then(|p| p.get("frame")) else {
+                        continue;
+                    };
+                    let is_top_level = frame.get("parentId").is_none_or(Value::is_null);
+                    if !is_top_level {
+                        continue;
+                    }
+                    if let Some(frame_id) = frame.get("id").and_then(Value::as_str) {
+                        *self.primary_frame_id.lock().await = Some(frame_id.to_owned());
+                    }
+                    let Some(raw_url) = frame.get("url").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if let Some(page_sid) = primary_sid.as_deref() {
+                        let _ = self
+                            .send_command_with_history_action(
+                                "Page.getNavigationHistory",
+                                json!({}),
+                                Some(page_sid),
+                                Some(HistoryNavigationAction::SyncOnly),
+                            )
+                            .await;
+                    }
+                    let (can_go_back, can_go_forward) = *self.nav_state_flags.lock().await;
+                    if let Some(evt) = self
+                        .emit_navigation_state_if_changed(
+                            strip_url_credentials(raw_url),
+                            can_go_back,
+                            can_go_forward,
+                        )
+                        .await
+                    {
+                        return Ok(Some(evt));
+                    }
+                }
+                "Page.navigatedWithinDocument" => {
+                    let primary_sid = self.primary_page_session_id().await;
+                    let is_primary_session = match (cdp_session_id, primary_sid.as_deref()) {
+                        (Some(sid), Some(primary)) => sid == primary,
+                        _ => true,
+                    };
+                    if !is_primary_session {
+                        continue;
+                    }
+                    let Some(params) = params else {
+                        continue;
+                    };
+                    if let Some(frame_id) = params.get("frameId").and_then(Value::as_str) {
+                        let primary_frame = self.primary_frame_id.lock().await.clone();
+                        if let Some(expected_id) = primary_frame
+                            && expected_id != frame_id
+                        {
+                            continue;
+                        }
+                    }
+                    let Some(raw_url) = params.get("url").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if let Some(page_sid) = primary_sid.as_deref() {
+                        let _ = self
+                            .send_command_with_history_action(
+                                "Page.getNavigationHistory",
+                                json!({}),
+                                Some(page_sid),
+                                Some(HistoryNavigationAction::SyncOnly),
+                            )
+                            .await;
+                    }
+                    let (can_go_back, can_go_forward) = *self.nav_state_flags.lock().await;
+                    if let Some(evt) = self
+                        .emit_navigation_state_if_changed(
+                            strip_url_credentials(raw_url),
+                            can_go_back,
+                            can_go_forward,
+                        )
+                        .await
+                    {
+                        return Ok(Some(evt));
+                    }
+                }
+                "Runtime.bindingCalled" => {
+                    if let Some(params) = params
+                        && params.get("name").and_then(Value::as_str) == Some(CURSOR_BINDING_NAME)
+                    {
+                        let raw_cursor = params
+                            .get("payload")
+                            .and_then(Value::as_str)
+                            .unwrap_or("default");
+                        let cursor = sanitize_css_cursor(raw_cursor);
+                        let mut last = self.last_cursor.lock().await;
+                        if *last == Some(cursor) {
+                            continue;
+                        }
+                        *last = Some(cursor);
+                        return Ok(Some(CdpDriverEvent::CursorChanged {
+                            cursor: cursor.to_owned(),
+                        }));
+                    }
                 }
                 "Page.fileChooserOpened" => {
                     if !policy.upload {
@@ -922,17 +1333,76 @@ impl CdpDriver {
     }
 }
 
+/// Sanitizes a CSS cursor value reported by the guest page against a strict allowlist,
+/// defaulting to `"default"` for any unrecognized or untrusted value.
+pub fn sanitize_css_cursor(raw: &str) -> &'static str {
+    match raw.trim() {
+        "default" => "default",
+        "pointer" => "pointer",
+        "text" => "text",
+        "crosshair" => "crosshair",
+        "move" => "move",
+        "not-allowed" => "not-allowed",
+        "wait" => "wait",
+        "progress" => "progress",
+        "help" => "help",
+        "grab" => "grab",
+        "grabbing" => "grabbing",
+        "zoom-in" => "zoom-in",
+        "zoom-out" => "zoom-out",
+        "ew-resize" => "ew-resize",
+        "ns-resize" => "ns-resize",
+        "nesw-resize" => "nesw-resize",
+        "nwse-resize" => "nwse-resize",
+        "col-resize" => "col-resize",
+        "row-resize" => "row-resize",
+        "all-scroll" => "all-scroll",
+        "none" => "none",
+        _ => "default",
+    }
+}
+
+/// Strips any embedded username/password credentials from a URL before forwarding it to clients.
+pub fn strip_url_credentials(raw: &str) -> String {
+    match url::Url::parse(raw) {
+        Ok(mut parsed) => {
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                let _ = parsed.set_username("");
+                let _ = parsed.set_password(None);
+            }
+            parsed.into()
+        }
+        Err(_) => raw.to_owned(),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BlockedKeyShortcut {
     Transfer(TransferChannel, &'static str),
     DevTools(&'static str),
 }
 
+fn matches_key_code_vk(
+    key: &str,
+    code: &str,
+    windows_virtual_key_code: Option<i32>,
+    expected_key: &str,
+    expected_code: &str,
+    expected_vk: i32,
+) -> bool {
+    key.eq_ignore_ascii_case(expected_key)
+        || code.eq_ignore_ascii_case(expected_code)
+        || windows_virtual_key_code == Some(expected_vk)
+}
+
 /// Checks whether a keyboard event invokes a blocked DevTools or transfer shortcut
-/// (DevTools / print / clipboard).
+/// (DevTools / print / clipboard), checking `key`, `code`, and `windows_virtual_key_code`
+/// uniformly so non-US layouts or stripped `key` fields cannot bypass enforcement.
 fn blocked_key_shortcut(
     event_type: KeyEventType,
     key: &str,
+    code: &str,
+    windows_virtual_key_code: Option<i32>,
     modifiers: u8,
     policy: &RemoteBrowserTransferPolicy,
 ) -> Option<BlockedKeyShortcut> {
@@ -946,13 +1416,16 @@ fn blocked_key_shortcut(
     let has_shift = (modifiers & MODIFIER_SHIFT) != 0;
     let has_primary_modifier = has_ctrl || has_meta;
 
+    let is_f12 = matches_key_code_vk(key, code, windows_virtual_key_code, "F12", "F12", 123);
+    let is_i = matches_key_code_vk(key, code, windows_virtual_key_code, "i", "KeyI", 73);
+    let is_j = matches_key_code_vk(key, code, windows_virtual_key_code, "j", "KeyJ", 74);
+    let is_c = matches_key_code_vk(key, code, windows_virtual_key_code, "c", "KeyC", 67);
+    let is_devtools_letter = is_i || is_j || is_c;
+
     // Unconditionally block DevTools shortcuts (F12, Ctrl/Meta+Shift+I/J/C, Meta+Alt+I/J/C).
     // Checked before clipboard shortcuts so Ctrl/Meta+Shift+C (Inspect Element) is blocked
     // even when clipboard copy is allowed.
-    let is_devtools_letter = key.eq_ignore_ascii_case("i")
-        || key.eq_ignore_ascii_case("j")
-        || key.eq_ignore_ascii_case("c");
-    if key.eq_ignore_ascii_case("f12")
+    if is_f12
         || (has_primary_modifier && has_shift && is_devtools_letter)
         || (has_meta && has_alt && is_devtools_letter)
     {
@@ -960,7 +1433,7 @@ fn blocked_key_shortcut(
     }
 
     // Legacy X11 / Windows clipboard shortcuts: Ctrl+Insert (copy), Shift+Insert (paste).
-    if key.eq_ignore_ascii_case("insert") {
+    if matches_key_code_vk(key, code, windows_virtual_key_code, "insert", "Insert", 45) {
         if has_ctrl
             && matches!(
                 policy.clipboard,
@@ -989,14 +1462,15 @@ fn blocked_key_shortcut(
         return None;
     }
 
-    if key.eq_ignore_ascii_case("p") && !policy.print {
+    if matches_key_code_vk(key, code, windows_virtual_key_code, "p", "KeyP", 80) && !policy.print {
         return Some(BlockedKeyShortcut::Transfer(
             TransferChannel::Print,
             "print_shortcut_blocked",
         ));
     }
 
-    if (key.eq_ignore_ascii_case("c") || key.eq_ignore_ascii_case("x"))
+    let is_x = matches_key_code_vk(key, code, windows_virtual_key_code, "x", "KeyX", 88);
+    if (is_c || is_x)
         && matches!(
             policy.clipboard,
             RemoteBrowserClipboardMode::Disabled | RemoteBrowserClipboardMode::PasteOnly
@@ -1008,7 +1482,7 @@ fn blocked_key_shortcut(
         ));
     }
 
-    if key.eq_ignore_ascii_case("v")
+    if matches_key_code_vk(key, code, windows_virtual_key_code, "v", "KeyV", 86)
         && matches!(
             policy.clipboard,
             RemoteBrowserClipboardMode::Disabled | RemoteBrowserClipboardMode::CopyOnly

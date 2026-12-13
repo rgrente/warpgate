@@ -44,6 +44,7 @@ pub struct RbiSession {
     input_tx: OnceLock<mpsc::Sender<RbiClientMessage>>,
     activity_tx: watch::Sender<Instant>,
     revoke_reason: Mutex<Option<SessionRevokeReason>>,
+    latest_navigation_state: Mutex<Option<(String, bool, bool)>>,
     user_closed: AtomicBool,
     dropped_frames: AtomicU64,
 }
@@ -78,6 +79,7 @@ impl RbiSession {
             input_tx: OnceLock::new(),
             activity_tx,
             revoke_reason: Mutex::new(None),
+            latest_navigation_state: Mutex::new(None),
             user_closed: AtomicBool::new(false),
             dropped_frames: AtomicU64::new(0),
         }
@@ -172,6 +174,31 @@ impl RbiSession {
     /// Returns the recorded revocation reason, if any.
     pub async fn revoke_reason(&self) -> Option<SessionRevokeReason> {
         *self.revoke_reason.lock().await
+    }
+
+    /// Caches the latest top-level navigation state for replay on WebSocket attach/reconnect.
+    pub async fn set_latest_navigation_state(
+        &self,
+        url: String,
+        can_go_back: bool,
+        can_go_forward: bool,
+    ) {
+        *self.latest_navigation_state.lock().await = Some((url, can_go_back, can_go_forward));
+    }
+
+    /// Replays the latest cached [`RbiServerMessage::NavigationState`], if any, to a newly
+    /// attached or reconnected viewer WebSocket.
+    pub async fn replay_navigation_state(&self) {
+        let state = self.latest_navigation_state.lock().await.clone();
+        if let Some((url, can_go_back, can_go_forward)) = state {
+            self.core
+                .push(RbiServerMessage::NavigationState {
+                    url,
+                    can_go_back,
+                    can_go_forward,
+                })
+                .await;
+        }
     }
 }
 

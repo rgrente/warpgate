@@ -1,9 +1,13 @@
 <script lang="ts">
     import {
+        faArrowLeft,
+        faArrowRight,
         faCompress,
         faExpand,
+        faRotateRight,
         faShieldHalved,
         faTimes,
+        faWarning,
     } from '@fortawesome/free-solid-svg-icons'
     import { Alert, Button } from '@sveltestrap/sveltestrap'
     import { stringifyError } from 'common/errors'
@@ -39,11 +43,23 @@
           }
         | { type: 'resize_ack'; width: number; height: number }
         | { type: 'transfer_blocked'; channel: TransferChannel }
+        | {
+              type: 'navigation_state'
+              url: string
+              can_go_back: boolean
+              can_go_forward: boolean
+          }
+        | { type: 'cursor_changed'; cursor: string }
         | { type: 'error'; message: string }
 
     interface TransferToast {
         id: number
         channel: TransferChannel
+        text: string
+    }
+
+    interface ErrorToast {
+        id: number
         text: string
     }
 
@@ -53,6 +69,7 @@
     let rootElement: HTMLDivElement | undefined = $state()
     let viewportArea: HTMLDivElement | undefined = $state()
     let canvas: HTMLCanvasElement | undefined = $state()
+    let urlInputElement: HTMLInputElement | undefined = $state()
     let ctx: CanvasRenderingContext2D | null = null
 
     let painted = $state(false)
@@ -64,9 +81,18 @@
     let sessionInfo = $state<WebClientSessionInfo | null>(null)
     let viewportWidth = $state(1280)
     let viewportHeight = $state(720)
+    let currentUrl = $state('')
+    let urlInput = $state('')
+    let urlInputFocused = $state(false)
+    let canGoBack = $state(false)
+    let canGoForward = $state(false)
+    let remoteCursor = $state('default')
     let transferToast: TransferToast | null = $state(null)
     let toastTimer: ReturnType<typeof setTimeout> | null = null
+    let errorToast: ErrorToast | null = $state(null)
+    let errorToastTimer: ReturnType<typeof setTimeout> | null = null
     let nextToastId = 1
+    const suppressedKeys = new Set<string>()
 
     let ws = $state<ReconnectingWebSocket | undefined>()
     let latestFrame: {
@@ -130,6 +156,28 @@
             toastTimer = null
         }
         transferToast = null
+    }
+
+    function showErrorToast(message: string) {
+        if (errorToastTimer) {
+            clearTimeout(errorToastTimer)
+        }
+        errorToast = {
+            id: nextToastId++,
+            text: message,
+        }
+        errorToastTimer = setTimeout(() => {
+            errorToast = null
+            errorToastTimer = null
+        }, 6000)
+    }
+
+    function dismissErrorToast() {
+        if (errorToastTimer) {
+            clearTimeout(errorToastTimer)
+            errorToastTimer = null
+        }
+        errorToast = null
     }
 
     function viewportSize(): { width: number; height: number } | null {
@@ -231,8 +279,20 @@
             case 'transfer_blocked':
                 showTransferBlockedToast(msg.channel)
                 break
+            case 'navigation_state':
+                currentUrl = msg.url
+                if (!urlInputFocused) {
+                    urlInput = msg.url
+                }
+                canGoBack = msg.can_go_back
+                canGoForward = msg.can_go_forward
+                dismissErrorToast()
+                break
+            case 'cursor_changed':
+                remoteCursor = msg.cursor || 'default'
+                break
             case 'error':
-                notice = msg.message
+                showErrorToast(msg.message)
                 break
         }
     }
@@ -365,13 +425,79 @@
         })
     }
 
-    function onKey(e: KeyboardEvent, down: boolean) {
-        if (!connected) {
+    function isLocalControlElement(el: EventTarget | null): boolean {
+        if (
+            el instanceof HTMLInputElement ||
+            el instanceof HTMLTextAreaElement ||
+            el instanceof HTMLButtonElement
+        ) {
+            return true
+        }
+        if (el instanceof Element) {
+            return el.closest('input, textarea, button') !== null
+        }
+        return false
+    }
+
+    function isLocalControlFocused(target: EventTarget | null): boolean {
+        return (
+            isLocalControlElement(target) ||
+            isLocalControlElement(document.activeElement)
+        )
+    }
+
+    function goBack() {
+        send({ type: 'go_back' })
+    }
+
+    function goForward() {
+        send({ type: 'go_forward' })
+    }
+
+    function reloadPage() {
+        send({ type: 'reload' })
+    }
+
+    function submitUrl(e: SubmitEvent) {
+        e.preventDefault()
+        const trimmed = urlInput.trim()
+        if (!trimmed) {
             return
         }
-        // Let Ctrl+V / Cmd+V trigger the browser's native paste event so onPaste can send clipboard_paste.
-        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
+        dismissErrorToast()
+        send({ type: 'navigate', url: trimmed })
+        urlInputElement?.blur()
+        canvas?.focus()
+    }
+
+    function onKey(e: KeyboardEvent, down: boolean) {
+        const keyId = e.code || e.key
+        if (!connected) {
+            if (!down) {
+                suppressedKeys.delete(keyId)
+            }
             return
+        }
+        if (down) {
+            if (isLocalControlFocused(e.target)) {
+                suppressedKeys.add(keyId)
+                return
+            }
+            // Let Ctrl+V / Cmd+V trigger the browser's native paste event so onPaste can send clipboard_paste.
+            if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
+                suppressedKeys.add(keyId)
+                return
+            }
+        } else {
+            if (
+                suppressedKeys.delete(keyId) ||
+                isLocalControlFocused(e.target)
+            ) {
+                return
+            }
+            if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
+                return
+            }
         }
         e.preventDefault()
         const text = down && e.key.length === 1 && !e.ctrlKey && !e.metaKey
@@ -389,7 +515,7 @@
     }
 
     function onPaste(e: ClipboardEvent) {
-        if (!connected) {
+        if (!connected || isLocalControlFocused(e.target)) {
             return
         }
         const text = e.clipboardData?.getData('text/plain')
@@ -503,6 +629,9 @@
         if (toastTimer !== null) {
             clearTimeout(toastTimer)
         }
+        if (errorToastTimer !== null) {
+            clearTimeout(errorToastTimer)
+        }
     })
 
     loadTheme('dark')
@@ -511,6 +640,7 @@
 <svelte:window
     onkeydown={e => onKey(e, true)}
     onkeyup={e => onKey(e, false)}
+    onblur={() => suppressedKeys.clear()}
     onpaste={onPaste}
 />
 <svelte:document
@@ -523,9 +653,66 @@
             <Fa icon={faShieldHalved} fw />
             Isolated Browser
         </span>
-        <span class="me-auto text-muted small">
+        <span class="text-muted small text-truncate target-name">
             {sessionInfo?.targetName ?? ''}
         </span>
+        <div class="nav-controls d-flex align-items-center gap-1">
+            <button
+                type="button"
+                class="btn btn-sm btn-link nav-btn"
+                title="Back"
+                aria-label="Back"
+                disabled={!connected || !canGoBack}
+                onclick={goBack}
+            >
+                <Fa icon={faArrowLeft} fw />
+            </button>
+            <button
+                type="button"
+                class="btn btn-sm btn-link nav-btn"
+                title="Forward"
+                aria-label="Forward"
+                disabled={!connected || !canGoForward}
+                onclick={goForward}
+            >
+                <Fa icon={faArrowRight} fw />
+            </button>
+            <button
+                type="button"
+                class="btn btn-sm btn-link nav-btn"
+                title="Reload"
+                aria-label="Reload"
+                disabled={!connected}
+                onclick={reloadPage}
+            >
+                <Fa icon={faRotateRight} fw />
+            </button>
+        </div>
+        <form class="url-bar-form flex-grow-1 me-auto" onsubmit={submitUrl}>
+            <input
+                bind:this={urlInputElement}
+                bind:value={urlInput}
+                type="url"
+                class="form-control form-control-sm url-input"
+                placeholder="https://..."
+                aria-label="URL"
+                disabled={!connected}
+                onfocus={() => {
+                    urlInputFocused = true
+                }}
+                onblur={() => {
+                    urlInputFocused = false
+                    urlInput = currentUrl
+                }}
+                onkeydown={e => {
+                    if (e.key === 'Escape') {
+                        urlInput = currentUrl
+                        urlInputElement?.blur()
+                        canvas?.focus()
+                    }
+                }}
+            >
+        </form>
         {#if !opening}
             <div class="me-3">
                 <WebClientStatus
@@ -549,23 +736,46 @@
         </Button>
     </div>
 
-    {#if transferToast}
-        <div class="transfer-toast-container" role="status" aria-live="polite">
-            <Alert
-                color="warning"
-                class="d-flex align-items-center gap-2 mb-0 shadow"
-            >
-                <Fa icon={faShieldHalved} fw />
-                <span class="flex-grow-1">{transferToast.text}</span>
-                <button
-                    type="button"
-                    class="btn btn-sm btn-link text-reset p-0"
-                    aria-label="Dismiss notification"
-                    onclick={dismissToast}
-                >
-                    <Fa icon={faTimes} fw />
-                </button>
-            </Alert>
+    {#if errorToast || transferToast}
+        <div class="transfer-toast-container d-flex flex-column gap-2">
+            {#if errorToast}
+                <div role="alert" aria-live="assertive">
+                    <Alert
+                        color="danger"
+                        class="d-flex align-items-center gap-2 mb-0 shadow"
+                    >
+                        <Fa icon={faWarning} fw />
+                        <span class="flex-grow-1">{errorToast.text}</span>
+                        <button
+                            type="button"
+                            class="btn btn-sm btn-link text-reset p-0"
+                            aria-label="Dismiss error"
+                            onclick={dismissErrorToast}
+                        >
+                            <Fa icon={faTimes} fw />
+                        </button>
+                    </Alert>
+                </div>
+            {/if}
+            {#if transferToast}
+                <div role="status" aria-live="polite">
+                    <Alert
+                        color="warning"
+                        class="d-flex align-items-center gap-2 mb-0 shadow"
+                    >
+                        <Fa icon={faShieldHalved} fw />
+                        <span class="flex-grow-1">{transferToast.text}</span>
+                        <button
+                            type="button"
+                            class="btn btn-sm btn-link text-reset p-0"
+                            aria-label="Dismiss notification"
+                            onclick={dismissToast}
+                        >
+                            <Fa icon={faTimes} fw />
+                        </button>
+                    </Alert>
+                </div>
+            {/if}
         </div>
     {/if}
 
@@ -593,6 +803,7 @@
             <canvas
                 bind:this={canvas}
                 class:painted
+                style:cursor={remoteCursor}
                 tabindex="0"
                 onmousemove={onMouseMove}
                 onmousedown={e => onMouseButton(e, true)}
@@ -621,6 +832,41 @@
         margin: 10px;
         background: black;
         border-radius: 10px;
+    }
+
+    .target-name {
+        max-width: 180px;
+    }
+
+    .nav-btn {
+        color: #dee2e6;
+        padding: 0.2rem 0.4rem;
+
+        &:disabled {
+            opacity: 0.35;
+        }
+    }
+
+    .url-bar-form {
+        min-width: 180px;
+        max-width: 640px;
+    }
+
+    .url-input {
+        background: rgba(255, 255, 255, 0.08);
+        border-color: rgba(255, 255, 255, 0.18);
+        color: #f8f9fa;
+
+        &:focus {
+            background: rgba(255, 255, 255, 0.14);
+            border-color: rgba(255, 255, 255, 0.4);
+            color: #ffffff;
+            box-shadow: none;
+        }
+
+        &::placeholder {
+            color: rgba(255, 255, 255, 0.4);
+        }
     }
 
     .transfer-toast-container {
