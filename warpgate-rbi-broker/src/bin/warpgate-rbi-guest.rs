@@ -2,14 +2,19 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::time::Duration;
 
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 use warpgate_rbi_broker::{
-    ChromiumLaunchConfig, DEFAULT_CA_CERT_PATH, DEFAULT_CHROMIUM_GID, DEFAULT_CHROMIUM_UID,
-    DEFAULT_GUEST_PROXY_ADDR, DEFAULT_POLICY_DIR, GuestFsPaths, LoopbackProxyForwarder,
-    UdsEgressDialer, accept_single_shot_handshake_uds, build_chromium_launch_spec,
+    CdpBridgeOutcome, ChromiumLaunchConfig, DEFAULT_CA_CERT_PATH, DEFAULT_CHROMIUM_GID,
+    DEFAULT_CHROMIUM_UID, DEFAULT_GUEST_PROXY_ADDR, DEFAULT_POLICY_DIR, GuestFsPaths,
+    LoopbackProxyForwarder, UdsEgressDialer, accept_single_shot_handshake_uds_with_stream,
+    bridge_stream_to_cdp_pipe, build_chromium_launch_spec, terminate_child_gracefully,
 };
+
+const CHILD_TERMINATE_GRACE: Duration = Duration::from_secs(2);
+const BRIDGE_DRAIN_AFTER_CHILD_EXIT: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -69,14 +74,28 @@ async fn main() -> ExitCode {
         ca_cert_path: cli.ca_cert_path,
     };
 
-    // 1. Single-shot control-plane handshake as UID 0 (writes 0755/0644 policy + trust store).
-    let (session_cfg, ack) = match accept_single_shot_handshake_uds(
-        &cli.control_socket,
-        &fs_paths,
-        cli.proxy_addr,
-    )
-    .await
-    {
+    // 1. Single-shot control-plane handshake as UID 0 (writes 0755/0644 policy + trust store),
+    //    keeping the accepted control stream open for the Chromium `--remote-debugging-pipe` bridge.
+    let handshake_res = tokio::select! {
+        res = accept_single_shot_handshake_uds_with_stream(
+            &cli.control_socket,
+            &fs_paths,
+            cli.proxy_addr,
+        ) => res,
+        sig_res = wait_for_termination_signal() => {
+            match sig_res {
+                Ok(()) => {
+                    tracing::info!("Received shutdown signal during guest control handshake");
+                    return ExitCode::SUCCESS;
+                }
+                Err(err) => {
+                    tracing::error!(error = %err, "Failed to listen for termination signal");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+    };
+    let (session_cfg, ack, control_stream) = match handshake_res {
         Ok(res) => res,
         Err(err) => {
             tracing::error!(error = %err, "Single-shot guest control handshake failed");
@@ -137,31 +156,112 @@ async fn main() -> ExitCode {
         }
     };
 
-    let std_cmd = launch_spec.to_std_command();
-    let mut child = match tokio::process::Command::from(std_cmd).spawn() {
+    let spawned = match launch_spec.spawn_with_cdp_pipe() {
         Ok(child) => child,
         Err(err) => {
-            tracing::error!(error = %err, "Failed to spawn Chromium");
+            tracing::error!(error = %err, "Failed to spawn Chromium with CDP pipe FDs 3/4");
             proxy_handle.shutdown().await;
             return ExitCode::FAILURE;
         }
     };
 
-    let exit_code = match child.wait().await {
-        Ok(status) => {
-            tracing::info!(status = %status, "Chromium exited");
-            if status.success() {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
+    let mut child = spawned.child;
+    let to_chromium = spawned.to_chromium;
+    let from_chromium = spawned.from_chromium;
+
+    // 4. Bridge the open host control/vsock stream bidirectionally to Chromium's
+    //    `--remote-debugging-pipe` FDs 3 and 4 until Chromium exits, the control stream closes,
+    //    or the guest supervisor receives SIGTERM/SIGINT.
+    let mut bridge_task = tokio::spawn(async move {
+        bridge_stream_to_cdp_pipe(control_stream, to_chromium, from_chromium).await
+    });
+
+    let exit_code = tokio::select! {
+        status_res = child.wait() => {
+            // Allow any buffered FD 4 bytes to finish draining before tearing down the bridge.
+            if tokio::time::timeout(BRIDGE_DRAIN_AFTER_CHILD_EXIT, &mut bridge_task)
+                .await
+                .is_err()
+            {
+                bridge_task.abort();
+            }
+            match status_res {
+                Ok(status) => {
+                    tracing::info!(status = %status, "Chromium exited");
+                    if status.success() {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    }
+                }
+                Err(err) => {
+                    tracing::error!(error = %err, "Error waiting for Chromium child process");
+                    ExitCode::FAILURE
+                }
             }
         }
-        Err(err) => {
-            tracing::error!(error = %err, "Error waiting for Chromium child process");
-            ExitCode::FAILURE
+        bridge_join = &mut bridge_task => {
+            let outcome = match bridge_join {
+                Ok(Ok(outcome)) => {
+                    tracing::info!(?outcome, "CDP pipe bridge closed");
+                    Some(outcome)
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(error = %err, "CDP pipe bridge terminated with error");
+                    None
+                }
+                Err(err) => {
+                    tracing::error!(error = %err, "CDP pipe bridge task panicked");
+                    None
+                }
+            };
+            // Give a child that just closed FD 4 a brief moment to exit cleanly on its own
+            // before sending SIGTERM -> SIGKILL.
+            let status_res = match tokio::time::timeout(BRIDGE_DRAIN_AFTER_CHILD_EXIT, child.wait())
+                .await
+            {
+                Ok(res) => res,
+                Err(_) => terminate_child_gracefully(&mut child, CHILD_TERMINATE_GRACE).await,
+            };
+            match status_res {
+                Ok(status) => {
+                    tracing::info!(status = %status, "Chromium terminated after bridge close");
+                    if matches!(outcome, Some(CdpBridgeOutcome::ControlStreamClosed))
+                        || status.success()
+                    {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    }
+                }
+                Err(err) => {
+                    tracing::error!(error = %err, "Failed to reap Chromium child after bridge close");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        sig_res = wait_for_termination_signal() => {
+            match sig_res {
+                Ok(()) => tracing::info!("Received termination signal; shutting down Chromium"),
+                Err(err) => tracing::warn!(error = %err, "Signal handler error; shutting down Chromium"),
+            }
+            bridge_task.abort();
+            if let Err(err) = terminate_child_gracefully(&mut child, CHILD_TERMINATE_GRACE).await {
+                tracing::error!(error = %err, "Failed to reap Chromium child on shutdown signal");
+            }
+            ExitCode::SUCCESS
         }
     };
 
     proxy_handle.shutdown().await;
     exit_code
+}
+
+async fn wait_for_termination_signal() -> std::io::Result<()> {
+    let mut sigterm =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        res = tokio::signal::ctrl_c() => res,
+        _ = sigterm.recv() => Ok(()),
+    }
 }

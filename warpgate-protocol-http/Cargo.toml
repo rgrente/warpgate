@@ -50,10 +50,19 @@ warpgate-web-desktop = { path = "../warpgate-web-desktop", default-features = fa
 warpgate-web-ssh = { path = "../warpgate-web-ssh", default-features = false }
 
 [dev-dependencies]
+nix = { version = "0.31", default-features = false, features = ["user"] }
 poem = { workspace = true, features = ["test"] }
 rustls = { workspace = true, features = ["aws_lc_rs"] }
 sea-orm = { workspace = true, features = ["sqlx-sqlite"] }
+tempfile = "3"
 tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = [
+    "registry",
+    "std",
+] }
+warpgate-core = { path = "../warpgate-core", features = ["sqlite"] }
 warpgate-db-migrations = { path = "../warpgate-db-migrations", features = [
     "sqlite",
 ] }
+warpgate-rbi-broker = { path = "../warpgate-rbi-broker" }
+tokio-util.workspace = true

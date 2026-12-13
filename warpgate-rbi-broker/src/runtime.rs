@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::process::Command;
@@ -15,6 +16,12 @@ pub const CONTAINER_ID_PREFIX: &str = "warpgate-rbi-";
 /// Default host directory where Kata Containers exposes per-VM hybrid vsock sockets
 /// (`/run/vc/vm/<container_id>/kata.hvsock`).
 pub const KATA_VM_RUN_ROOT: &str = "/run/vc/vm";
+
+/// Maximum number of bounded readiness polls for Kata's `kata.hvsock` socket after `ctr run --detach`.
+pub const VSOCK_POLL_MAX_ATTEMPTS: usize = 10;
+
+/// Interval between `kata.hvsock` materialization polls (10 x 50ms = 500ms total bound).
+pub const VSOCK_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Default placeholder immutable image digest used when no operator digest is configured.
 pub const DEFAULT_IMAGE_REF_PLACEHOLDER: &str =
@@ -197,27 +204,59 @@ impl CtrKataRuntime {
         args
     }
 
-    /// Resolves the host vsock UDS path for a spawned Kata sandbox.
+    /// Resolves the host vsock UDS path for a spawned Kata sandbox, polling briefly (10x 50ms =
+    /// 500ms) for Kata/QEMU to materialize `/run/vc/vm/<container_id>/kata.hvsock` after
+    /// `ctr run --detach`.
     ///
     /// With Kata Containers hybrid vsock (`use_vsock = true`), QEMU creates the host UDS at
-    /// `/run/vc/vm/<container_id>/kata.hvsock`. When that socket is present, the broker links it
+    /// `/run/vc/vm/<container_id>/kata.hvsock`. When that socket appears, the broker links it
     /// into its configured `spec.vsock_uds_path` staging path so Warpgate connects to a stable,
     /// broker-owned path (falling back to the raw Kata socket path if symlinking fails, or to
-    /// `spec.vsock_uds_path` when the Kata socket is not yet materialized on disk).
-    pub fn resolve_vsock_uds_path(&self, spec: &RuntimeSpawnSpec) -> PathBuf {
-        let kata_sock = kata_hvsock_path(&spec.container_id);
-        if kata_sock.exists() {
-            if let Some(parent) = spec.vsock_uds_path.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                let _ = std::fs::create_dir_all(parent);
+    /// `spec.vsock_uds_path` when the Kata socket does not materialize within the bounded poll).
+    pub async fn resolve_vsock_uds_path(&self, spec: &RuntimeSpawnSpec) -> PathBuf {
+        self.resolve_vsock_uds_path_in_root(
+            Path::new(KATA_VM_RUN_ROOT),
+            spec,
+            VSOCK_POLL_MAX_ATTEMPTS,
+            VSOCK_POLL_INTERVAL,
+        )
+        .await
+    }
+
+    /// Resolves and links `kata.hvsock` under an explicit `kata_vm_root` directory with a bounded
+    /// readiness poll (`max_attempts` retries separated by `poll_interval`).
+    pub async fn resolve_vsock_uds_path_in_root(
+        &self,
+        kata_vm_root: &Path,
+        spec: &RuntimeSpawnSpec,
+        max_attempts: usize,
+        poll_interval: Duration,
+    ) -> PathBuf {
+        let kata_sock = kata_vm_root.join(&spec.container_id).join("kata.hvsock");
+        for attempt in 0..=max_attempts {
+            if kata_sock.exists() {
+                if let Some(parent) = spec.vsock_uds_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::remove_file(&spec.vsock_uds_path);
+                if std::os::unix::fs::symlink(&kata_sock, &spec.vsock_uds_path).is_ok() {
+                    return spec.vsock_uds_path.clone();
+                }
+                return kata_sock;
             }
-            let _ = std::fs::remove_file(&spec.vsock_uds_path);
-            if std::os::unix::fs::symlink(&kata_sock, &spec.vsock_uds_path).is_ok() {
-                return spec.vsock_uds_path.clone();
+            if attempt < max_attempts {
+                tokio::time::sleep(poll_interval).await;
             }
-            return kata_sock;
         }
+        tracing::warn!(
+            container_id = %spec.container_id,
+            kata_sock = %kata_sock.display(),
+            fallback_path = %spec.vsock_uds_path.display(),
+            attempts = max_attempts.saturating_add(1),
+            "Kata hvsock socket did not materialize before poll timeout; returning staging path"
+        );
         spec.vsock_uds_path.clone()
     }
 
@@ -310,7 +349,7 @@ impl ContainerRuntime for CtrKataRuntime {
     async fn spawn(&self, spec: &RuntimeSpawnSpec) -> Result<RuntimeTaskInfo, BrokerError> {
         let args = self.build_run_args(spec);
         let _ = self.run_ctr(&args).await?;
-        let vsock_uds_path = self.resolve_vsock_uds_path(spec);
+        let vsock_uds_path = self.resolve_vsock_uds_path(spec).await;
         Ok(RuntimeTaskInfo {
             session_id: spec.session_id,
             container_id: spec.container_id.clone(),

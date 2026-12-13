@@ -497,6 +497,11 @@ async fn drive_admitted_session(
     {
         Ok(s) => s,
         Err(err) => {
+            warn!(
+                session_id = %target_session_id,
+                error = %err,
+                "Failed to launch RBI sandbox"
+            );
             emit_session_closed(
                 &metadata,
                 SessionCloseReason::Error,

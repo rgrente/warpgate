@@ -16,14 +16,16 @@ use tracing_subscriber::{Layer, Registry};
 use uuid::Uuid;
 use warpgate_rbi_broker::{
     BrokerClient, BrokerConfig, BrokerError, BrokerRequest, BrokerResponse, BrokerService,
-    CgroupKillMethod, CgroupManager, ChromiumLaunchConfig, ChromiumLaunchSpec, CtrKataConfig,
-    CtrKataRuntime, DEFAULT_GUEST_PROXY_ADDR, DEFAULT_SOCKET_MODE, ErrorCode, GuestClipboardMode,
-    GuestFsPaths, GuestHandshakeAck, GuestSessionConfig, GuestTransferPolicy,
+    CdpBridgeOutcome, CgroupKillMethod, CgroupManager, ChromiumLaunchConfig, ChromiumLaunchSpec,
+    CtrKataConfig, CtrKataRuntime, DEFAULT_GUEST_PROXY_ADDR, DEFAULT_SOCKET_MODE, ErrorCode,
+    GuestClipboardMode, GuestFsPaths, GuestHandshakeAck, GuestSessionConfig, GuestTransferPolicy,
     LoopbackProxyForwarder, MAX_FRAME_BYTES, MockContainerRuntime, OrphanReapReason,
     OrphanReapSource, PeerAuthPolicy, RuntimeSpawnSpec, SessionProfile, SessionState,
     TMPFS_DIR_MODE, TMPFS_FILE_MODE, UdsEgressDialer, accept_single_shot_handshake_uds,
-    apply_guest_session_files, build_chromium_launch_spec, build_chromium_managed_policy,
-    container_id_for_session, read_frame, validate_custom_ca_pem, verify_peer_cred, write_frame,
+    accept_single_shot_handshake_uds_with_stream, apply_guest_session_files,
+    bridge_stream_to_cdp_pipe, build_chromium_launch_spec, build_chromium_managed_policy,
+    container_id_for_session, read_frame, spawn_command_with_cdp_pipe, terminate_child_gracefully,
+    validate_custom_ca_pem, verify_peer_cred, write_frame,
 };
 
 #[derive(Clone, Default)]
@@ -497,7 +499,6 @@ fn ctr_kata_runtime_builds_hardened_args_and_parses_containers() {
         args.windows(2)
             .any(|w| w == ["--label", expected_vsock_label.as_str()])
     );
-    assert_eq!(runtime.resolve_vsock_uds_path(&spec), spec.vsock_uds_path);
 
     // Container-level seccomp passed only when configured.
     assert!(args.windows(2).any(|w| {
@@ -1229,4 +1230,196 @@ fn deploy_seccomp_and_kata_config_enforce_required_hardening() {
             "kata-configuration.toml must contain `{required_line}`"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Guest CDP pipe bridge (FD 3 / FD 4) & vsock bounded readiness poll
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn guest_handshake_bridges_open_control_stream_to_child_cdp_fds_3_and_4() {
+    let tmp = TempDir::new().unwrap();
+    let control_sock = tmp.path().join("control.sock");
+    let fs_paths = GuestFsPaths {
+        policy_dir: tmp.path().join("etc/chromium/policies/managed"),
+        ca_cert_path: tmp.path().join("run/ca/warpgate-rbi-ca.pem"),
+    };
+
+    let session_id = Uuid::new_v4();
+    let config = GuestSessionConfig {
+        session_id,
+        target_url: "https://internal.corp.example/".to_owned(),
+        transfer_policy: GuestTransferPolicy::default(),
+        custom_ca_pem: None,
+        viewport_width: Some(1280),
+        viewport_height: Some(720),
+    };
+
+    let sock_clone = control_sock.clone();
+    let paths_clone = fs_paths.clone();
+    let guest_task = tokio::spawn(async move {
+        let (_cfg, _ack, stream) = accept_single_shot_handshake_uds_with_stream(
+            &sock_clone,
+            &paths_clone,
+            DEFAULT_GUEST_PROXY_ADDR,
+        )
+        .await
+        .unwrap();
+
+        // Spawn a real subprocess reading NUL-delimited CDP frames from FD 3 and echoing
+        // responses onto FD 4 (matching Chromium's `--remote-debugging-pipe` ABI).
+        let mut cmd = std::process::Command::new("python3");
+        cmd.args([
+            "-c",
+            concat!(
+                "import os\n",
+                "r = os.fdopen(3, 'rb', 0)\n",
+                "w = os.fdopen(4, 'wb', 0)\n",
+                "buf = b''\n",
+                "while True:\n",
+                "    chunk = r.read(1024)\n",
+                "    if not chunk:\n",
+                "        break\n",
+                "    buf += chunk\n",
+                "    while b'\\x00' in buf:\n",
+                "        msg, buf = buf.split(b'\\x00', 1)\n",
+                "        w.write(b'echo:' + msg + b'\\x00')\n",
+            ),
+        ]);
+        let mut spawned = spawn_command_with_cdp_pipe(cmd).unwrap();
+        let outcome =
+            bridge_stream_to_cdp_pipe(stream, spawned.to_chromium, spawned.from_chromium)
+                .await
+                .unwrap();
+        let status = match tokio::time::timeout(Duration::from_secs(2), spawned.child.wait()).await
+        {
+            Ok(res) => res.unwrap(),
+            Err(_) => terminate_child_gracefully(&mut spawned.child, Duration::from_secs(2))
+                .await
+                .unwrap(),
+        };
+        (outcome, status)
+    });
+
+    let mut host_stream = loop {
+        match UnixStream::connect(&control_sock).await {
+            Ok(s) => break s,
+            Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+    };
+
+    write_frame(&mut host_stream, &config).await.unwrap();
+    let ack: GuestHandshakeAck = read_frame(&mut host_stream).await.unwrap().unwrap();
+    assert_eq!(ack.session_id, session_id);
+    // Control socket must already be unlinked (strictly single-shot).
+    assert!(!control_sock.exists());
+
+    // Now exchange NUL-delimited CDP messages over the SAME open control stream!
+    let msg1 = br#"{"id":1,"method":"Target.setDiscoverTargets"}"#;
+    host_stream.write_all(msg1).await.unwrap();
+    host_stream.write_all(&[0u8]).await.unwrap();
+    host_stream.flush().await.unwrap();
+
+    let expected1 = [b"echo:".as_slice(), msg1.as_slice(), &[0u8]].concat();
+    let mut got1 = vec![0u8; expected1.len()];
+    host_stream.read_exact(&mut got1).await.unwrap();
+    assert_eq!(got1, expected1);
+
+    let msg2 = br#"{"id":2,"method":"Page.navigate"}"#;
+    host_stream.write_all(msg2).await.unwrap();
+    host_stream.write_all(&[0u8]).await.unwrap();
+    host_stream.flush().await.unwrap();
+
+    let expected2 = [b"echo:".as_slice(), msg2.as_slice(), &[0u8]].concat();
+    let mut got2 = vec![0u8; expected2.len()];
+    host_stream.read_exact(&mut got2).await.unwrap();
+    assert_eq!(got2, expected2);
+
+    // Half-closing the host write side delivers EOF on child FD 3; child exits cleanly.
+    host_stream.shutdown().await.unwrap();
+    let (outcome, status) = guest_task.await.unwrap();
+    assert!(matches!(
+        outcome,
+        CdpBridgeOutcome::ControlStreamClosed | CdpBridgeOutcome::ChildPipeClosed
+    ));
+    assert!(status.success(), "child should exit cleanly: {status}");
+}
+
+#[tokio::test]
+async fn terminate_child_gracefully_handles_sigterm_and_sigkill_fallback() {
+    // 1. Child that exits on SIGTERM.
+    let mut cmd_term = std::process::Command::new("/bin/sh");
+    cmd_term.args(["-c", "sleep 30"]);
+    let mut spawned = spawn_command_with_cdp_pipe(cmd_term).unwrap();
+    let status = terminate_child_gracefully(&mut spawned.child, Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert!(!status.success());
+
+    // 2. Child that ignores SIGTERM triggers SIGKILL fallback after bounded grace.
+    let mut cmd_ignore = std::process::Command::new("/bin/sh");
+    cmd_ignore.args(["-c", "trap '' TERM; sleep 30"]);
+    let mut spawned2 = spawn_command_with_cdp_pipe(cmd_ignore).unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let status2 = terminate_child_gracefully(&mut spawned2.child, Duration::from_millis(150))
+        .await
+        .unwrap();
+    assert!(!status2.success());
+}
+
+#[tokio::test]
+async fn resolve_vsock_uds_path_polls_for_delayed_kata_hvsock_and_falls_back_boundedly() {
+    let tmp = TempDir::new().unwrap();
+    let kata_root = tmp.path().join("vc/vm");
+    let vsock_dir = tmp.path().join("vsock");
+    let runtime = CtrKataRuntime::new(CtrKataConfig::default());
+
+    // Case 1: `kata.hvsock` materializes after ~60ms; bounded poll discovers and symlinks it.
+    let id1 = Uuid::new_v4();
+    let container_id1 = container_id_for_session(id1);
+    let spec1 = RuntimeSpawnSpec {
+        session_id: id1,
+        container_id: container_id1.clone(),
+        profile: SessionProfile::Standard,
+        cgroup_path: format!("/warpgate-rbi.slice/rbi-session-{id1}"),
+        vsock_uds_path: vsock_dir.join(format!("rbi-{id1}.vsock")),
+    };
+
+    let delayed_sock = kata_root.join(&container_id1).join("kata.hvsock");
+    let delayed_sock_clone = delayed_sock.clone();
+    let creator = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        fs::create_dir_all(delayed_sock_clone.parent().unwrap()).unwrap();
+        fs::write(&delayed_sock_clone, b"").unwrap();
+    });
+
+    let resolved1 = runtime
+        .resolve_vsock_uds_path_in_root(&kata_root, &spec1, 10, Duration::from_millis(20))
+        .await;
+    creator.await.unwrap();
+
+    assert_eq!(resolved1, spec1.vsock_uds_path);
+    assert_eq!(fs::read_link(&resolved1).unwrap(), delayed_sock);
+
+    // Case 2: `kata.hvsock` never appears; poll finishes boundedly and returns staging path.
+    let id2 = Uuid::new_v4();
+    let spec2 = RuntimeSpawnSpec {
+        session_id: id2,
+        container_id: container_id_for_session(id2),
+        profile: SessionProfile::Standard,
+        cgroup_path: format!("/warpgate-rbi.slice/rbi-session-{id2}"),
+        vsock_uds_path: vsock_dir.join(format!("rbi-{id2}.vsock")),
+    };
+    let start = tokio::time::Instant::now();
+    let resolved2 = runtime
+        .resolve_vsock_uds_path_in_root(&kata_root, &spec2, 4, Duration::from_millis(15))
+        .await;
+    let elapsed = start.elapsed();
+
+    assert_eq!(resolved2, spec2.vsock_uds_path);
+    assert!(!resolved2.exists());
+    assert!(
+        elapsed >= Duration::from_millis(45) && elapsed < Duration::from_secs(2),
+        "expected bounded poll duration, got {elapsed:?}"
+    );
 }

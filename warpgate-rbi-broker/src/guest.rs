@@ -1,15 +1,23 @@
 use std::fs;
+use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::os::fd::{AsRawFd, BorrowedFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command as StdCommand;
+use std::process::{Command as StdCommand, ExitStatus};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
+use nix::errno::Errno;
+use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::{Pid, dup2_raw};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::io::{AsyncRead, AsyncWrite, copy_bidirectional};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, copy, copy_bidirectional};
+use tokio::net::unix::pipe;
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -44,6 +52,15 @@ pub const TMPFS_DIR_MODE: u32 = 0o755;
 
 /// File permission mode on UID-0-only tmpfs (`rw-r--r--`, readable by UID 1000, writable only by UID 0).
 pub const TMPFS_FILE_MODE: u32 = 0o644;
+
+/// File descriptor Chromium `--remote-debugging-pipe` reads inbound CDP commands from.
+pub const CHROMIUM_CDP_READ_FD: RawFd = 3;
+
+/// File descriptor Chromium `--remote-debugging-pipe` writes outbound CDP events/responses to.
+pub const CHROMIUM_CDP_WRITE_FD: RawFd = 4;
+
+/// Default drain window for flushing trailing FD 4 bytes after host EOF on the control stream.
+pub const DEFAULT_CDP_BRIDGE_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Clipboard policy mode mirrored from `TargetRemoteBrowserOptions::transfer_policy`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -333,13 +350,15 @@ where
 }
 
 /// Accepts EXACTLY ONE control-plane handshake over a Unix domain socket (representing the
-/// host-to-guest vsock control channel), writes policy/trust files, acknowledges, and immediately
-/// closes and removes the control socket so no second handshake can ever occur.
-pub async fn accept_single_shot_handshake_uds(
+/// host-to-guest vsock control channel), writes policy/trust files, sends `GuestHandshakeAck`,
+/// closes the listener and unlinks the control socket so no second handshake can ever occur,
+/// and returns the accepted `UnixStream` still open so the supervisor can bridge it directly to
+/// Chromium's `--remote-debugging-pipe` FDs 3 and 4.
+pub async fn accept_single_shot_handshake_uds_with_stream(
     control_socket_path: &Path,
     paths: &GuestFsPaths,
     proxy_addr: SocketAddr,
-) -> Result<(GuestSessionConfig, GuestHandshakeAck), BrokerError> {
+) -> Result<(GuestSessionConfig, GuestHandshakeAck, UnixStream), BrokerError> {
     if let Some(parent) = control_socket_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -350,7 +369,8 @@ pub async fn accept_single_shot_handshake_uds(
     let listener = UnixListener::bind(control_socket_path)?;
     let result = async {
         let (mut stream, _addr) = listener.accept().await?;
-        handle_single_shot_handshake_stream(&mut stream, paths, proxy_addr).await
+        let (config, ack) = handle_single_shot_handshake_stream(&mut stream, paths, proxy_addr).await?;
+        Ok((config, ack, stream))
     }
     .await;
 
@@ -358,6 +378,21 @@ pub async fn accept_single_shot_handshake_uds(
     drop(listener);
     let _ = fs::remove_file(control_socket_path);
     result
+}
+
+/// Accepts EXACTLY ONE control-plane handshake over a Unix domain socket (representing the
+/// host-to-guest vsock control channel), writes policy/trust files, acknowledges, and immediately
+/// closes and removes the control socket so no second handshake can ever occur.
+pub async fn accept_single_shot_handshake_uds(
+    control_socket_path: &Path,
+    paths: &GuestFsPaths,
+    proxy_addr: SocketAddr,
+) -> Result<(GuestSessionConfig, GuestHandshakeAck), BrokerError> {
+    let (config, ack, stream) =
+        accept_single_shot_handshake_uds_with_stream(control_socket_path, paths, proxy_addr)
+            .await?;
+    drop(stream);
+    Ok((config, ack))
 }
 
 /// Validates that `addr` is exclusively IPv4 loopback (`127.0.0.1`).
@@ -562,6 +597,224 @@ impl ChromiumLaunchSpec {
         cmd.groups(&[]);
         cmd.env("HOME", &self.home_dir);
         cmd
+    }
+
+    /// Spawns Chromium with its `--remote-debugging-pipe` FDs 3 (read) and 4 (write) wired to
+    /// async Tokio pipes owned by the guest supervisor.
+    pub fn spawn_with_cdp_pipe(&self) -> Result<SpawnedCdpChild, BrokerError> {
+        spawn_command_with_cdp_pipe(self.to_std_command())
+    }
+}
+
+/// Spawned child process paired with the parent ends of Chromium's `--remote-debugging-pipe`
+/// (FD 3 inbound to Chromium, FD 4 outbound from Chromium).
+pub struct SpawnedCdpChild {
+    pub child: tokio::process::Child,
+    pub to_chromium: pipe::Sender,
+    pub from_chromium: pipe::Receiver,
+}
+
+/// Reason why [`bridge_stream_to_cdp_pipe`] exited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CdpBridgeOutcome {
+    /// Chromium closed its outbound CDP pipe (FD 4) or exited.
+    ChildPipeClosed,
+    /// Host control stream closed (EOF or I/O reset).
+    ControlStreamClosed,
+}
+
+/// Spawns `cmd` with two newly created OS pipes inherited by the child strictly on FD 3
+/// (child read end, receiving host CDP commands) and FD 4 (child write end, emitting Chromium CDP
+/// responses/events).
+///
+/// The parent's ends are immediately wrapped in non-blocking Tokio Unix pipes via safe
+/// `OwnedFd` conversions, and the child's ends are closed in the parent immediately after spawn.
+pub fn spawn_command_with_cdp_pipe(mut cmd: StdCommand) -> Result<SpawnedCdpChild, BrokerError> {
+    let (to_child_rx, to_child_tx) = std::io::pipe()?;
+    let (from_child_rx, from_child_tx) = std::io::pipe()?;
+
+    let to_child_rx: OwnedFd = to_child_rx.into();
+    let to_child_tx: OwnedFd = to_child_tx.into();
+    let from_child_rx: OwnedFd = from_child_rx.into();
+    let from_child_tx: OwnedFd = from_child_tx.into();
+
+    let raw_child_read: RawFd = to_child_rx.as_raw_fd();
+    let raw_child_write: RawFd = from_child_tx.as_raw_fd();
+
+    // Wire `raw_child_read` -> FD 3 and `raw_child_write` -> FD 4 in the forked child before exec.
+    // Linux/Rust std has no safe API for inheriting arbitrary FDs > 2 without invoking a shell, so
+    // we isolate the minimal async-signal-safe `fcntl`/`dup2` sequence here.
+    #[allow(unsafe_code)]
+    unsafe {
+        cmd.pre_exec(move || wire_child_cdp_fds(raw_child_read, raw_child_write));
+    }
+
+    let child = tokio::process::Command::from(cmd).spawn()?;
+
+    // Close the child ends in the parent immediately so child exit delivers clean EOF on FD 4 and
+    // parent drop delivers clean EOF on FD 3.
+    drop(to_child_rx);
+    drop(from_child_tx);
+
+    let to_chromium = pipe::Sender::from_owned_fd(to_child_tx)?;
+    let from_chromium = pipe::Receiver::from_owned_fd(from_child_rx)?;
+
+    Ok(SpawnedCdpChild {
+        child,
+        to_chromium,
+        from_chromium,
+    })
+}
+
+/// Async-signal-safe helper run inside `CommandExt::pre_exec` to bind `src_read` to FD 3 and
+/// `src_write` to FD 4 (clearing `FD_CLOEXEC` on FDs 3 & 4 while keeping all temporary/source FDs
+/// `FD_CLOEXEC` so only FDs 3 and 4 survive `exec`).
+#[allow(unsafe_code)]
+fn wire_child_cdp_fds(mut src_read: RawFd, mut src_write: RawFd) -> std::io::Result<()> {
+    const SAFE_TEMP_FD_MIN: RawFd = 5;
+
+    let errno_to_io = |err: Errno| std::io::Error::from_raw_os_error(err as i32);
+
+    // Avoid clobbering either source FD if they happen to sit on target slots 3 or 4.
+    if src_write == CHROMIUM_CDP_READ_FD {
+        // SAFETY: `src_write` is a live inherited pipe FD owned by the parent until after spawn.
+        let borrowed = unsafe { BorrowedFd::borrow_raw(src_write) };
+        src_write = fcntl(borrowed, FcntlArg::F_DUPFD_CLOEXEC(SAFE_TEMP_FD_MIN))
+            .map_err(errno_to_io)?;
+    }
+    if src_read == CHROMIUM_CDP_WRITE_FD {
+        // SAFETY: `src_read` is a live inherited pipe FD owned by the parent until after spawn.
+        let borrowed = unsafe { BorrowedFd::borrow_raw(src_read) };
+        src_read = fcntl(borrowed, FcntlArg::F_DUPFD_CLOEXEC(SAFE_TEMP_FD_MIN))
+            .map_err(errno_to_io)?;
+    }
+
+    install_inherited_fd(src_read, CHROMIUM_CDP_READ_FD)?;
+    install_inherited_fd(src_write, CHROMIUM_CDP_WRITE_FD)?;
+    Ok(())
+}
+
+#[allow(unsafe_code)]
+fn install_inherited_fd(src: RawFd, dst: RawFd) -> std::io::Result<()> {
+    let errno_to_io = |err: Errno| std::io::Error::from_raw_os_error(err as i32);
+    // SAFETY: `src` is an open pipe FD in the child process after `fork`.
+    let borrowed = unsafe { BorrowedFd::borrow_raw(src) };
+    if src == dst {
+        fcntl(borrowed, FcntlArg::F_SETFD(FdFlag::empty())).map_err(errno_to_io)?;
+        return Ok(());
+    }
+    loop {
+        // SAFETY: `dst` is target FD 3 or 4 inside the forked child before `execve`; we convert
+        // the returned `OwnedFd` back into a raw FD so it is NOT closed on drop before `exec`.
+        match unsafe { dup2_raw(borrowed, dst) } {
+            Ok(owned) => {
+                let _ = owned.into_raw_fd();
+                return Ok(());
+            }
+            Err(Errno::EINTR) => continue,
+            Err(err) => return Err(errno_to_io(err)),
+        }
+    }
+}
+
+/// Bridges an open host control/vsock stream bidirectionally to Chromium's `--remote-debugging-pipe`
+/// FDs 3 (`to_chromium`) and 4 (`from_chromium`).
+pub async fn bridge_stream_to_cdp_pipe<S>(
+    stream: S,
+    to_chromium: pipe::Sender,
+    from_chromium: pipe::Receiver,
+) -> Result<CdpBridgeOutcome, BrokerError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    bridge_stream_to_cdp_pipe_with_drain_timeout(
+        stream,
+        to_chromium,
+        from_chromium,
+        DEFAULT_CDP_BRIDGE_DRAIN_TIMEOUT,
+    )
+    .await
+}
+
+/// Same as [`bridge_stream_to_cdp_pipe`], with an explicit drain timeout after host-to-child EOF
+/// to flush any trailing bytes emitted by Chromium on FD 4.
+pub async fn bridge_stream_to_cdp_pipe_with_drain_timeout<S>(
+    stream: S,
+    mut to_chromium: pipe::Sender,
+    mut from_chromium: pipe::Receiver,
+    drain_timeout: Duration,
+) -> Result<CdpBridgeOutcome, BrokerError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut stream_read, mut stream_write) = tokio::io::split(stream);
+
+    let mut host_to_child = std::pin::pin!(async {
+        let res = copy(&mut stream_read, &mut to_chromium).await;
+        drop(to_chromium);
+        res
+    });
+
+    let mut child_to_host = std::pin::pin!(async {
+        let res = copy(&mut from_chromium, &mut stream_write).await;
+        let _ = stream_write.shutdown().await;
+        res
+    });
+
+    tokio::select! {
+        res = &mut child_to_host => {
+            match res {
+                Ok(_) => Ok(CdpBridgeOutcome::ChildPipeClosed),
+                Err(err) if is_benign_close(&err) => Ok(CdpBridgeOutcome::ControlStreamClosed),
+                Err(err) => Err(BrokerError::Io(err)),
+            }
+        }
+        res = &mut host_to_child => {
+            let outcome = match res {
+                Ok(_) => CdpBridgeOutcome::ControlStreamClosed,
+                Err(err) if err.kind() == ErrorKind::BrokenPipe => CdpBridgeOutcome::ChildPipeClosed,
+                Err(err) if is_benign_close(&err) => CdpBridgeOutcome::ControlStreamClosed,
+                Err(err) => return Err(BrokerError::Io(err)),
+            };
+            // Allow Chromium to emit any final response on FD 4 after seeing EOF on FD 3.
+            let _ = tokio::time::timeout(drain_timeout, &mut child_to_host).await;
+            Ok(outcome)
+        }
+    }
+}
+
+fn is_benign_close(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::BrokenPipe
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::UnexpectedEof
+    )
+}
+
+/// Sends `SIGTERM` to a running child process, waits up to `grace` for clean exit, and falls back
+/// to `SIGKILL` + reaping so no zombie Chromium processes remain.
+pub async fn terminate_child_gracefully(
+    child: &mut tokio::process::Child,
+    grace: Duration,
+) -> std::io::Result<ExitStatus> {
+    if let Some(status) = child.try_wait()? {
+        return Ok(status);
+    }
+
+    if let Some(raw_pid) = child.id()
+        && let Ok(pid) = i32::try_from(raw_pid)
+    {
+        let _ = kill(Pid::from_raw(pid), Signal::SIGTERM);
+    }
+
+    match tokio::time::timeout(grace, child.wait()).await {
+        Ok(res) => res,
+        Err(_) => {
+            let _ = child.kill().await;
+            child.wait().await
+        }
     }
 }
 
