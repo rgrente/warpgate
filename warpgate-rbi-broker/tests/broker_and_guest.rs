@@ -1,0 +1,1232 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use nix::unistd::{getgid, getuid};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpStream, UnixListener, UnixStream};
+use tracing::field::{Field, Visit};
+use tracing_subscriber::layer::{Context, SubscriberExt};
+use tracing_subscriber::{Layer, Registry};
+use uuid::Uuid;
+use warpgate_rbi_broker::{
+    BrokerClient, BrokerConfig, BrokerError, BrokerRequest, BrokerResponse, BrokerService,
+    CgroupKillMethod, CgroupManager, ChromiumLaunchConfig, ChromiumLaunchSpec, CtrKataConfig,
+    CtrKataRuntime, DEFAULT_GUEST_PROXY_ADDR, DEFAULT_SOCKET_MODE, ErrorCode, GuestClipboardMode,
+    GuestFsPaths, GuestHandshakeAck, GuestSessionConfig, GuestTransferPolicy,
+    LoopbackProxyForwarder, MAX_FRAME_BYTES, MockContainerRuntime, OrphanReapReason,
+    OrphanReapSource, PeerAuthPolicy, RuntimeSpawnSpec, SessionProfile, SessionState,
+    TMPFS_DIR_MODE, TMPFS_FILE_MODE, UdsEgressDialer, accept_single_shot_handshake_uds,
+    apply_guest_session_files, build_chromium_launch_spec, build_chromium_managed_policy,
+    container_id_for_session, read_frame, validate_custom_ca_pem, verify_peer_cred, write_frame,
+};
+
+#[derive(Clone, Default)]
+struct CapturedAuditEvents {
+    events: Arc<Mutex<Vec<BTreeMap<String, String>>>>,
+}
+
+struct FieldRecorder {
+    fields: BTreeMap<String, String>,
+}
+
+impl Visit for FieldRecorder {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        self.fields
+            .insert(field.name().to_owned(), format!("{value:?}"));
+    }
+
+    fn record_str(&mut self, field: &Field, value: &str) {
+        self.fields
+            .insert(field.name().to_owned(), value.to_owned());
+    }
+
+    fn record_u64(&mut self, field: &Field, value: u64) {
+        self.fields
+            .insert(field.name().to_owned(), value.to_string());
+    }
+
+    fn record_i64(&mut self, field: &Field, value: i64) {
+        self.fields
+            .insert(field.name().to_owned(), value.to_string());
+    }
+}
+
+impl<S> Layer<S> for CapturedAuditEvents
+where
+    S: tracing::Subscriber,
+{
+    fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+        if event.metadata().target() != "audit" {
+            return;
+        }
+        let mut recorder = FieldRecorder {
+            fields: BTreeMap::new(),
+        };
+        event.record(&mut recorder);
+        if let Ok(mut guard) = self.events.lock() {
+            guard.push(recorder.fields);
+        }
+    }
+}
+
+fn current_uid_gid() -> (u32, u32) {
+    (getuid().as_raw(), getgid().as_raw())
+}
+
+fn make_broker_config(
+    tmp: &TempDir,
+    peer_auth: PeerAuthPolicy,
+    max_lease_ttl: Duration,
+    reconcile_interval: Duration,
+) -> BrokerConfig {
+    BrokerConfig {
+        socket_path: tmp.path().join("broker.sock"),
+        socket_mode: DEFAULT_SOCKET_MODE,
+        peer_auth,
+        vsock_dir: tmp.path().join("vsock"),
+        max_lease_ttl,
+        reconcile_interval,
+        max_sessions: 16,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. SO_PEERCRED allow / deny tests on real Unix domain socket
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn peer_cred_allows_and_denies_on_real_uds() {
+    let tmp = TempDir::new().unwrap();
+    let sock_path = tmp.path().join("peercred.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+
+    let (uid, gid) = current_uid_gid();
+    let wrong_uid = uid.wrapping_add(1);
+    let wrong_gid = gid.wrapping_add(1);
+
+    let accept_task = tokio::spawn(async move {
+        let mut results = Vec::new();
+        for _ in 0..5 {
+            let (stream, _) = listener.accept().await.unwrap();
+            results.push(stream);
+        }
+        results
+    });
+
+    let mut clients = Vec::new();
+    for _ in 0..5 {
+        clients.push(UnixStream::connect(&sock_path).await.unwrap());
+    }
+    let server_streams = accept_task.await.unwrap();
+
+    // 1. Matching UID allowed.
+    let id = verify_peer_cred(&server_streams[0], &PeerAuthPolicy::allow_uids(vec![uid])).unwrap();
+    assert_eq!(id.uid, uid);
+    assert_eq!(id.gid, gid);
+    assert!(id.pid.is_some());
+
+    // 2. Matching UID + GID allowed.
+    let id2 = verify_peer_cred(
+        &server_streams[1],
+        &PeerAuthPolicy::allow_uids_and_gids(vec![uid], vec![gid]),
+    )
+    .unwrap();
+    assert_eq!(id2.uid, uid);
+    assert_eq!(id2.gid, gid);
+
+    // 3. Mismatched UID denied.
+    let err = verify_peer_cred(
+        &server_streams[2],
+        &PeerAuthPolicy::allow_uids(vec![wrong_uid]),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        BrokerError::UnauthorizedPeer { uid: u, gid: g } if u == uid && g == gid
+    ));
+
+    // 4. Matching UID but mismatched GID denied.
+    let err = verify_peer_cred(
+        &server_streams[3],
+        &PeerAuthPolicy::allow_uids_and_gids(vec![uid], vec![wrong_gid]),
+    )
+    .unwrap_err();
+    assert!(matches!(err, BrokerError::UnauthorizedPeer { .. }));
+
+    // 5. Empty allowlist fails closed.
+    let err = verify_peer_cred(&server_streams[4], &PeerAuthPolicy::allow_uids(vec![]))
+        .unwrap_err();
+    assert!(matches!(err, BrokerError::UnauthorizedPeer { .. }));
+
+    drop(clients);
+}
+
+#[tokio::test]
+async fn broker_uds_rejects_unauthorized_peer_fail_closed() {
+    let tmp = TempDir::new().unwrap();
+    let (uid, _gid) = current_uid_gid();
+    let denied_policy = PeerAuthPolicy::allow_uids(vec![uid.wrapping_add(42)]);
+
+    let cgroup = CgroupManager::new(tmp.path().join("cgroups"));
+    let runtime = Arc::new(MockContainerRuntime::new());
+    let config = make_broker_config(
+        &tmp,
+        denied_policy,
+        Duration::from_secs(600),
+        Duration::from_secs(60),
+    );
+
+    let service = Arc::new(BrokerService::new(config, cgroup, runtime.clone()));
+    let handle = service.start_background().await.unwrap();
+    let client = BrokerClient::new(handle.socket_path());
+
+    let err = client
+        .spawn_session(Uuid::new_v4(), SessionProfile::Standard)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, BrokerError::Protocol(_) | BrokerError::Io(_)));
+    assert!(
+        runtime.active_specs().is_empty(),
+        "unauthorized peer must never spawn a sandbox"
+    );
+
+    handle.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// 2. Declarative protocol serialization & rejection of unknown fields
+// ---------------------------------------------------------------------------
+
+#[test]
+fn declarative_protocol_roundtrips_and_rejects_unknown_fields() {
+    let session_id = Uuid::new_v4();
+    let spawn = BrokerRequest::SpawnSession {
+        session_id,
+        profile: SessionProfile::Standard,
+    };
+    let json = serde_json::to_string(&spawn).unwrap();
+    let parsed: BrokerRequest = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed, spawn);
+
+    let destroy = BrokerRequest::DestroySession { session_id };
+    let parsed_destroy: BrokerRequest =
+        serde_json::from_str(&serde_json::to_string(&destroy).unwrap()).unwrap();
+    assert_eq!(parsed_destroy, destroy);
+
+    let list = BrokerRequest::ListSessions;
+    let parsed_list: BrokerRequest =
+        serde_json::from_str(&serde_json::to_string(&list).unwrap()).unwrap();
+    assert_eq!(parsed_list, list);
+
+    // Strictly reject raw OCI specs, image refs, host mounts, arbitrary env vars, or commands.
+    let forbidden_payloads = [
+        format!(
+            r#"{{"type":"spawn_session","session_id":"{session_id}","profile":"standard","image_ref":"evil:latest"}}"#
+        ),
+        format!(
+            r#"{{"type":"spawn_session","session_id":"{session_id}","profile":"standard","oci_spec":{{"root":{{"path":"/"}}}}}}"#
+        ),
+        format!(
+            r#"{{"type":"spawn_session","session_id":"{session_id}","profile":"standard","mounts":["/:/host"]}}"#
+        ),
+        format!(
+            r#"{{"type":"spawn_session","session_id":"{session_id}","profile":"standard","env":["LD_PRELOAD=/tmp/pwn.so"]}}"#
+        ),
+        format!(
+            r#"{{"type":"spawn_session","session_id":"{session_id}","profile":"custom_unapproved"}}"#
+        ),
+        format!(
+            r#"{{"type":"destroy_session","session_id":"{session_id}","extra":true}}"#
+        ),
+        r#"{"type":"list_sessions","filter":"*"}"#.to_owned(),
+    ];
+
+    for payload in forbidden_payloads {
+        let res = serde_json::from_str::<BrokerRequest>(&payload);
+        assert!(
+            res.is_err(),
+            "expected declarative protocol to reject payload: {payload}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn broker_uds_rejects_raw_request_with_unknown_fields_and_oversized_frame() {
+    let tmp = TempDir::new().unwrap();
+    let (uid, _) = current_uid_gid();
+    let cgroup = CgroupManager::new(tmp.path().join("cgroups"));
+    let runtime = Arc::new(MockContainerRuntime::new());
+    let config = make_broker_config(
+        &tmp,
+        PeerAuthPolicy::allow_uids(vec![uid]),
+        Duration::from_secs(600),
+        Duration::from_secs(60),
+    );
+    let service = Arc::new(BrokerService::new(config, cgroup, runtime.clone()));
+    let handle = service.start_background().await.unwrap();
+
+    // Send a raw framed JSON payload containing forbidden `image_ref`.
+    let mut stream = UnixStream::connect(handle.socket_path()).await.unwrap();
+    let raw_payload = format!(
+        r#"{{"type":"spawn_session","session_id":"{}","profile":"standard","image_ref":"alpine:latest"}}"#,
+        Uuid::new_v4()
+    );
+    let len = u32::try_from(raw_payload.len()).unwrap();
+    stream.write_all(&len.to_be_bytes()).await.unwrap();
+    stream.write_all(raw_payload.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+
+    let resp: BrokerResponse = read_frame(&mut stream).await.unwrap().unwrap();
+    assert!(matches!(
+        resp,
+        BrokerResponse::Error {
+            code: ErrorCode::InvalidRequest,
+            ..
+        }
+    ));
+    assert!(runtime.active_specs().is_empty());
+
+    // Send an oversized frame header (> MAX_FRAME_BYTES) and assert rejection.
+    let mut stream2 = UnixStream::connect(handle.socket_path()).await.unwrap();
+    let oversized_len = u32::try_from(MAX_FRAME_BYTES + 1).unwrap();
+    stream2
+        .write_all(&oversized_len.to_be_bytes())
+        .await
+        .unwrap();
+    stream2.flush().await.unwrap();
+
+    let resp2: BrokerResponse = read_frame(&mut stream2).await.unwrap().unwrap();
+    assert!(matches!(
+        resp2,
+        BrokerResponse::Error {
+            code: ErrorCode::InvalidRequest,
+            ..
+        }
+    ));
+
+    handle.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// 3. Cgroup v2 manager tests on tempdir + CtrKataRuntime command invariants
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cgroup_v2_manager_writes_limits_kills_and_cleans_up() {
+    let tmp = TempDir::new().unwrap();
+    let mgr = CgroupManager::new(tmp.path().join("warpgate-rbi.slice"));
+    let session_id = Uuid::new_v4();
+    let limits = SessionProfile::Standard.default_cgroup_limits();
+
+    let dir = mgr.create_session_cgroup(session_id, &limits).unwrap();
+    assert!(dir.is_dir());
+
+    assert_eq!(
+        fs::read_to_string(dir.join("cpu.max")).unwrap(),
+        "200000 100000"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join("memory.max")).unwrap(),
+        (1536u64 * 1024 * 1024).to_string()
+    );
+    assert_eq!(fs::read_to_string(dir.join("pids.max")).unwrap(), "512");
+    assert_eq!(mgr.list_session_cgroups().unwrap(), vec![session_id]);
+
+    // Step 1: verify `cgroup.kill` receives `"1"`.
+    let method = mgr.kill_session_cgroup(session_id).unwrap();
+    assert_eq!(method, CgroupKillMethod::CgroupKillFile);
+    assert_eq!(fs::read_to_string(dir.join("cgroup.kill")).unwrap(), "1");
+
+    // Step 2: destroy cleans up the cgroup directory completely.
+    mgr.destroy_session_cgroup(session_id).unwrap();
+    assert!(!dir.exists());
+    assert!(mgr.list_session_cgroups().unwrap().is_empty());
+
+    // Step 3: idempotent destroy on already-removed cgroup succeeds.
+    mgr.destroy_session_cgroup(session_id).unwrap();
+}
+
+#[test]
+fn cgroup_v2_manager_falls_back_to_cgroup_procs_when_kill_file_unwritable() {
+    let tmp = TempDir::new().unwrap();
+    let mgr = CgroupManager::new(tmp.path().join("warpgate-rbi.slice"));
+    let session_id = Uuid::new_v4();
+    let limits = SessionProfile::Compact.default_cgroup_limits();
+
+    let dir = mgr.create_session_cgroup(session_id, &limits).unwrap();
+    // Create a directory named `cgroup.kill` so writing `"1"` fails with EISDIR and forces
+    // the `cgroup.procs` fallback path.
+    fs::create_dir(dir.join("cgroup.kill")).unwrap();
+    // Populate `cgroup.procs` with invalid/non-killable PIDs (0, 1, and a high unused PID).
+    fs::write(dir.join("cgroup.procs"), "0\n1\n99999999\n").unwrap();
+
+    let method = mgr.kill_session_cgroup(session_id).unwrap();
+    assert_eq!(
+        method,
+        CgroupKillMethod::ProcsFallback { signaled_pids: 0 }
+    );
+
+    mgr.destroy_session_cgroup(session_id).unwrap();
+    assert!(!dir.exists());
+}
+
+#[test]
+fn cgroup_v2_manager_removes_nested_sub_cgroup_directories() {
+    let tmp = TempDir::new().unwrap();
+    let mgr = CgroupManager::new(tmp.path().join("warpgate-rbi.slice"));
+    let session_id = Uuid::new_v4();
+    let dir = mgr.session_path(session_id);
+
+    // Simulate a real cgroupfs layout with nested sub-cgroups and zero regular files so
+    // `remove_session_dir` cleans up purely via depth-first `rmdir` (no `remove_dir_all`).
+    fs::create_dir_all(dir.join("kata-sandbox/nested-leaf")).unwrap();
+    assert!(dir.join("kata-sandbox/nested-leaf").is_dir());
+
+    mgr.destroy_session_cgroup(session_id).unwrap();
+    assert!(!dir.exists());
+}
+
+#[test]
+fn ctr_kata_runtime_builds_hardened_args_and_parses_containers() {
+    let runtime = CtrKataRuntime::new(CtrKataConfig {
+        ctr_binary: PathBuf::from("/usr/bin/ctr"),
+        namespace: "warpgate-rbi".to_owned(),
+        runtime: "io.containerd.kata.v2".to_owned(),
+        runtime_config_path: PathBuf::from("/etc/warpgate-rbi/kata-configuration.toml"),
+        image_ref: "ghcr.io/warp-tech/warpgate-rbi-guest@sha256:deadbeef".to_owned(),
+        seccomp_profile_path: Some(PathBuf::from("/etc/warpgate-rbi/seccomp-container.json")),
+    });
+
+    let id = Uuid::new_v4();
+    let spec = RuntimeSpawnSpec {
+        session_id: id,
+        container_id: container_id_for_session(id),
+        profile: SessionProfile::Standard,
+        cgroup_path: format!("/warpgate-rbi.slice/rbi-session-{id}"),
+        vsock_uds_path: PathBuf::from(format!("/run/warpgate-rbi/vsock/rbi-{id}.vsock")),
+    };
+
+    let args = runtime.build_run_args(&spec);
+    assert!(args.windows(2).any(|w| w == ["--runtime", "io.containerd.kata.v2"]));
+    assert!(args.windows(2).any(|w| {
+        w == [
+            "--runtime-config-path",
+            "/etc/warpgate-rbi/kata-configuration.toml",
+        ]
+    }));
+    assert!(args.windows(2).any(|w| w == ["--cgroup", spec.cgroup_path.as_str()]));
+    assert!(args.iter().any(|a| a == "--read-only"));
+
+    // Writable tmpfs mounts required under `--read-only` rootfs, WITHOUT overlaying `/etc/ssl/certs`.
+    for expected_mount in [
+        "type=tmpfs,dst=/etc/chromium/policies/managed,options=rw:nosuid:nodev:noexec:mode=0755",
+        "type=tmpfs,dst=/run/warpgate-rbi-guest,options=rw:nosuid:nodev:mode=0700",
+        "type=tmpfs,dst=/tmp,options=rw:nosuid:nodev:mode=1777:size=268435456",
+    ] {
+        assert!(
+            args.windows(2).any(|w| w == ["--mount", expected_mount]),
+            "missing expected tmpfs mount: {expected_mount}"
+        );
+    }
+    assert!(
+        !args.iter().any(|a| a.contains("/etc/ssl/certs")),
+        "must NOT mount tmpfs over /etc/ssl/certs so system CAs remain intact"
+    );
+
+    // SessionProfile resource limits propagated to `ctr run`.
+    for (profile, expected_mem, expected_quota, expected_period) in [
+        (
+            SessionProfile::Compact,
+            (1024u64 * 1024 * 1024).to_string(),
+            "100000",
+            "100000",
+        ),
+        (
+            SessionProfile::Standard,
+            (1536u64 * 1024 * 1024).to_string(),
+            "200000",
+            "100000",
+        ),
+        (
+            SessionProfile::HighMemory,
+            (3072u64 * 1024 * 1024).to_string(),
+            "200000",
+            "100000",
+        ),
+    ] {
+        let mut profiled_spec = spec.clone();
+        profiled_spec.profile = profile;
+        let profiled_args = runtime.build_run_args(&profiled_spec);
+        assert!(
+            profiled_args
+                .windows(2)
+                .any(|w| w == ["--memory-limit", expected_mem.as_str()]),
+            "profile {profile:?} missing --memory-limit {expected_mem}"
+        );
+        assert!(
+            profiled_args
+                .windows(2)
+                .any(|w| w == ["--cpu-quota", expected_quota]),
+            "profile {profile:?} missing --cpu-quota {expected_quota}"
+        );
+        assert!(
+            profiled_args
+                .windows(2)
+                .any(|w| w == ["--cpu-period", expected_period]),
+            "profile {profile:?} missing --cpu-period {expected_period}"
+        );
+    }
+
+    // Session & vsock UDS metadata labels wired into `ctr run`.
+    let expected_session_label = format!("warpgate.rbi.session_id={id}");
+    let expected_vsock_label = format!(
+        "warpgate.rbi.vsock_uds_path={}",
+        spec.vsock_uds_path.display()
+    );
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["--label", expected_session_label.as_str()])
+    );
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["--label", expected_vsock_label.as_str()])
+    );
+    assert_eq!(runtime.resolve_vsock_uds_path(&spec), spec.vsock_uds_path);
+
+    // Container-level seccomp passed only when configured.
+    assert!(args.windows(2).any(|w| {
+        w == [
+            "--seccomp-profile",
+            "/etc/warpgate-rbi/seccomp-container.json",
+        ]
+    }));
+    let runtime_no_seccomp = CtrKataRuntime::new(CtrKataConfig {
+        seccomp_profile_path: None,
+        ..runtime.config().clone()
+    });
+    let args_no_seccomp = runtime_no_seccomp.build_run_args(&spec);
+    assert!(
+        !args_no_seccomp
+            .iter()
+            .any(|a| a == "--seccomp" || a == "--seccomp-profile")
+    );
+
+    let id2 = Uuid::new_v4();
+    let stdout = format!(
+        "unrelated-container\nwarpgate-rbi-{id}\nwarpgate-rbi-not-a-uuid\nwarpgate-rbi-{id2}\n"
+    );
+    let parsed = CtrKataRuntime::parse_container_list(&stdout);
+    let mut expected = vec![id, id2];
+    expected.sort_unstable();
+    assert_eq!(parsed, expected);
+}
+
+// ---------------------------------------------------------------------------
+// 4. Full SpawnSession -> ListSessions -> DestroySession lifecycle over UDS
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn full_broker_lifecycle_over_uds_with_mock_runtime() {
+    let tmp = TempDir::new().unwrap();
+    let (uid, gid) = current_uid_gid();
+    let cgroup_root = tmp.path().join("cgroups");
+    let cgroup = CgroupManager::new(&cgroup_root);
+    let runtime = Arc::new(MockContainerRuntime::new());
+    let config = make_broker_config(
+        &tmp,
+        PeerAuthPolicy::allow_uids_and_gids(vec![uid], vec![gid]),
+        Duration::from_secs(600),
+        Duration::from_secs(60),
+    );
+
+    let service = Arc::new(BrokerService::new(config, cgroup.clone(), runtime.clone()));
+    let handle = service.start_background().await.unwrap();
+    let client = BrokerClient::new(handle.socket_path());
+
+    // Initially empty.
+    assert!(client.list_sessions().await.unwrap().is_empty());
+
+    // SpawnSession
+    let session_id = Uuid::new_v4();
+    let spawned = client
+        .spawn_session(session_id, SessionProfile::HighMemory)
+        .await
+        .unwrap();
+    assert_eq!(spawned.session_id, session_id);
+    assert_eq!(spawned.state, SessionState::Running);
+    assert!(
+        spawned
+            .vsock_uds_path
+            .to_string_lossy()
+            .contains(&session_id.to_string())
+    );
+
+    // Verify cgroup limits written on host filesystem.
+    let cg_dir = cgroup.session_path(session_id);
+    assert!(cg_dir.is_dir());
+    assert_eq!(
+        fs::read_to_string(cg_dir.join("memory.max")).unwrap(),
+        (3072u64 * 1024 * 1024).to_string()
+    );
+    assert_eq!(fs::read_to_string(cg_dir.join("pids.max")).unwrap(), "768");
+
+    // Duplicate SpawnSession fails with AlreadyExists.
+    let dup_err = client
+        .spawn_session(session_id, SessionProfile::Standard)
+        .await
+        .unwrap_err();
+    assert!(matches!(dup_err, BrokerError::SessionAlreadyExists(id) if id == session_id));
+
+    // ListSessions returns the active session.
+    let listed = client.list_sessions().await.unwrap();
+    assert_eq!(listed, vec![spawned]);
+
+    // Runtime failure during spawn rolls back cgroup and lease cleanly.
+    let failing_id = Uuid::new_v4();
+    runtime.fail_next_spawn("simulated kata shim failure");
+    let spawn_err = client
+        .spawn_session(failing_id, SessionProfile::Standard)
+        .await
+        .unwrap_err();
+    assert!(matches!(spawn_err, BrokerError::Runtime(_)));
+    assert!(
+        !cgroup.session_path(failing_id).exists(),
+        "failed spawn must roll back its host cgroup"
+    );
+
+    // DestroySession removes runtime task, cgroup, and lease.
+    client.destroy_session(session_id).await.unwrap();
+    assert!(!cg_dir.exists());
+    assert!(runtime.active_specs().is_empty());
+    assert!(runtime.destroyed_sessions().contains(&session_id));
+    assert!(client.list_sessions().await.unwrap().is_empty());
+
+    // Destroying unknown session returns NotFound.
+    let missing = Uuid::new_v4();
+    let not_found = client.destroy_session(missing).await.unwrap_err();
+    assert!(matches!(not_found, BrokerError::SessionNotFound(id) if id == missing));
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn broker_enforces_max_sessions_limit_reached() {
+    let tmp = TempDir::new().unwrap();
+    let (uid, _) = current_uid_gid();
+    let cgroup = CgroupManager::new(tmp.path().join("cgroups"));
+    let runtime = Arc::new(MockContainerRuntime::new());
+    let mut config = make_broker_config(
+        &tmp,
+        PeerAuthPolicy::allow_uids(vec![uid]),
+        Duration::from_secs(600),
+        Duration::from_secs(60),
+    );
+    config.max_sessions = 2;
+
+    let service = Arc::new(BrokerService::new(config, cgroup, runtime));
+    let handle = service.clone().start_background().await.unwrap();
+    let client = BrokerClient::new(handle.socket_path());
+
+    let s1 = Uuid::new_v4();
+    let s2 = Uuid::new_v4();
+    let s3 = Uuid::new_v4();
+
+    client
+        .spawn_session(s1, SessionProfile::Compact)
+        .await
+        .unwrap();
+    client
+        .spawn_session(s2, SessionProfile::Standard)
+        .await
+        .unwrap();
+
+    // Third session over raw UDS returns `ErrorCode::LimitReached`.
+    let mut stream = UnixStream::connect(handle.socket_path()).await.unwrap();
+    write_frame(
+        &mut stream,
+        &BrokerRequest::SpawnSession {
+            session_id: s3,
+            profile: SessionProfile::Standard,
+        },
+    )
+    .await
+    .unwrap();
+    let resp: BrokerResponse = read_frame(&mut stream).await.unwrap().unwrap();
+    assert!(matches!(
+        resp,
+        BrokerResponse::Error {
+            code: ErrorCode::LimitReached,
+            ..
+        }
+    ));
+
+    // Direct call also surfaces `MaxSessionsReached(2)`.
+    let err = service
+        .spawn_session(s3, SessionProfile::Standard)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, BrokerError::MaxSessionsReached(2)));
+
+    // Freeing one slot allows spawning `s3`.
+    client.destroy_session(s1).await.unwrap();
+    client
+        .spawn_session(s3, SessionProfile::Standard)
+        .await
+        .unwrap();
+
+    handle.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// 5. Startup & periodic orphan reconciliation with `rbi_orphan_reaped` events
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn startup_and_periodic_orphan_reconciliation_emits_audit_events() {
+    let captured = CapturedAuditEvents::default();
+    let subscriber = Registry::default().with(captured.clone());
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let tmp = TempDir::new().unwrap();
+    let (uid, _) = current_uid_gid();
+    let cgroup = CgroupManager::new(tmp.path().join("cgroups"));
+    let runtime = Arc::new(MockContainerRuntime::new());
+
+    // Pre-seed three orphans before broker startup:
+    // 1. Present in both cgroup and runtime
+    // 2. Present in cgroup only
+    // 3. Present in runtime only
+    let orphan_both = Uuid::new_v4();
+    let orphan_cgroup_only = Uuid::new_v4();
+    let orphan_runtime_only = Uuid::new_v4();
+
+    let limits = SessionProfile::Standard.default_cgroup_limits();
+    cgroup.create_session_cgroup(orphan_both, &limits).unwrap();
+    runtime.insert_orphan_task(orphan_both);
+
+    cgroup
+        .create_session_cgroup(orphan_cgroup_only, &limits)
+        .unwrap();
+    runtime.insert_orphan_task(orphan_runtime_only);
+
+    // Short lease TTL and reconcile interval to also test periodic reconciliation!
+    let config = make_broker_config(
+        &tmp,
+        PeerAuthPolicy::allow_uids(vec![uid]),
+        Duration::from_millis(120),
+        Duration::from_millis(50),
+    );
+    let service = Arc::new(BrokerService::new(config, cgroup.clone(), runtime.clone()));
+
+    // Startup reconciliation runs during `start_background` before accepting connections.
+    let handle = service.clone().start_background().await.unwrap();
+
+    // Verify all 3 startup orphans were reaped cleanly.
+    assert!(cgroup.list_session_cgroups().unwrap().is_empty());
+    assert!(runtime.active_session_ids().is_empty());
+
+    let startup_events: Vec<_> = captured
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|ev| ev.get("_type").map(String::as_str) == Some("rbi_orphan_reaped"))
+        .cloned()
+        .collect();
+    assert_eq!(startup_events.len(), 3, "got events: {startup_events:?}");
+
+    let find_event = |events: &[BTreeMap<String, String>], id: Uuid| {
+        let id_str = id.to_string();
+        events
+            .iter()
+            .find(|ev| ev.get("session_id").map(String::as_str) == Some(id_str.as_str()))
+            .cloned()
+    };
+
+    let ev_both = find_event(&startup_events, orphan_both).unwrap();
+    assert_eq!(
+        ev_both.get("reason").map(String::as_str),
+        Some(OrphanReapReason::NotInActiveLeases.as_str())
+    );
+    assert_eq!(
+        ev_both.get("source").map(String::as_str),
+        Some(OrphanReapSource::Both.as_str())
+    );
+
+    let ev_cg = find_event(&startup_events, orphan_cgroup_only).unwrap();
+    assert_eq!(
+        ev_cg.get("source").map(String::as_str),
+        Some(OrphanReapSource::Cgroup.as_str())
+    );
+
+    let ev_rt = find_event(&startup_events, orphan_runtime_only).unwrap();
+    assert_eq!(
+        ev_rt.get("source").map(String::as_str),
+        Some(OrphanReapSource::Runtime.as_str())
+    );
+
+    // Spawn a real session whose short lease TTL will expire, and inject a runtime orphan;
+    // verify the periodic reconciler reaps both automatically!
+    let client = BrokerClient::new(handle.socket_path());
+    let expiring_session = Uuid::new_v4();
+    client
+        .spawn_session(expiring_session, SessionProfile::Standard)
+        .await
+        .unwrap();
+
+    let late_orphan = Uuid::new_v4();
+    runtime.insert_orphan_task(late_orphan);
+
+    // Poll until periodic reconciliation reaps both (generous timeout to avoid flakiness).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let sessions = client.list_sessions().await.unwrap();
+        let active_rt = runtime.active_session_ids();
+        let active_cg = cgroup.list_session_cgroups().unwrap();
+        if sessions.is_empty() && active_rt.is_empty() && active_cg.is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "periodic reconciler did not reap expired/orphaned sessions in time: sessions={sessions:?}, rt={active_rt:?}, cg={active_cg:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    // Stop the background reconciler before running direct deterministic `reap_orphans` checks
+    // so the background timer cannot race with our scoped subscriber assertions.
+    handle.shutdown().await;
+
+    let expired_direct = Uuid::new_v4();
+    service
+        .spawn_session(expired_direct, SessionProfile::Standard)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(140)).await;
+    let reaped = service.reap_orphans().await.unwrap();
+    let entry = reaped
+        .iter()
+        .find(|r| r.session_id == expired_direct)
+        .expect("expired lease must be reaped");
+    assert_eq!(entry.reason, OrphanReapReason::LeaseExpired);
+    let all_events = captured.events.lock().unwrap().clone();
+    let ev = find_event(&all_events, expired_direct)
+        .expect("rbi_orphan_reaped event must be emitted");
+    assert_eq!(
+        ev.get("_type").map(String::as_str),
+        Some("rbi_orphan_reaped")
+    );
+    assert_eq!(
+        ev.get("reason").map(String::as_str),
+        Some(OrphanReapReason::LeaseExpired.as_str())
+    );
+
+    // If runtime teardown fails, `reap_orphans` must NOT emit a false `rbi_orphan_reaped` event,
+    // and must succeed on the subsequent pass once teardown works.
+    let failing_orphan = Uuid::new_v4();
+    runtime.insert_orphan_task(failing_orphan);
+    runtime.fail_next_destroy("transient shim failure");
+
+    let failed_reap = service.reap_orphans().await.unwrap();
+    assert!(
+        !failed_reap.iter().any(|r| r.session_id == failing_orphan),
+        "failed teardown must not be reported as reaped"
+    );
+    let events_after_fail = captured.events.lock().unwrap().clone();
+    assert!(
+        find_event(&events_after_fail, failing_orphan).is_none(),
+        "failed teardown must not emit rbi_orphan_reaped"
+    );
+
+    let retry_reap = service.reap_orphans().await.unwrap();
+    assert!(retry_reap.iter().any(|r| r.session_id == failing_orphan));
+    let events_after_retry = captured.events.lock().unwrap().clone();
+    assert!(find_event(&events_after_retry, failing_orphan).is_some());
+}
+
+// ---------------------------------------------------------------------------
+// 6. Guest supervisor tests (handshake, loopback proxy, Chromium invariants)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn guest_single_shot_handshake_writes_policy_and_ca_with_0755_0644_and_closes() {
+    let tmp = TempDir::new().unwrap();
+    let control_sock = tmp.path().join("control.sock");
+    let fs_paths = GuestFsPaths {
+        policy_dir: tmp.path().join("etc/chromium/policies/managed"),
+        ca_cert_path: tmp.path().join("etc/ssl/certs/warpgate-rbi-ca.pem"),
+    };
+
+    let session_id = Uuid::new_v4();
+    let sample_ca =
+        "-----BEGIN CERTIFICATE-----\nMIIBTESTCERTDATA\n-----END CERTIFICATE-----\n".to_owned();
+    let config = GuestSessionConfig {
+        session_id,
+        target_url: "https://internal.corp.example/app".to_owned(),
+        transfer_policy: GuestTransferPolicy {
+            clipboard: GuestClipboardMode::Disabled,
+            upload: false,
+            download: false,
+            print: true,
+        },
+        custom_ca_pem: Some(sample_ca.clone()),
+        viewport_width: Some(1600),
+        viewport_height: Some(900),
+    };
+
+    let sock_clone = control_sock.clone();
+    let paths_clone = fs_paths.clone();
+    let server_task = tokio::spawn(async move {
+        accept_single_shot_handshake_uds(&sock_clone, &paths_clone, DEFAULT_GUEST_PROXY_ADDR).await
+    });
+
+    // Wait briefly until control socket is bound.
+    let mut client_stream = loop {
+        match UnixStream::connect(&control_sock).await {
+            Ok(s) => break s,
+            Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+    };
+
+    write_frame(&mut client_stream, &config).await.unwrap();
+    let ack: GuestHandshakeAck = read_frame(&mut client_stream).await.unwrap().unwrap();
+    let (received_cfg, server_ack) = server_task.await.unwrap().unwrap();
+
+    assert_eq!(received_cfg, config);
+    assert_eq!(ack, server_ack);
+    assert_eq!(ack.session_id, session_id);
+    assert_eq!(ack.policy_path, fs_paths.policy_file_path());
+    assert_eq!(ack.ca_cert_path, Some(fs_paths.ca_cert_path.clone()));
+
+    // Verify 0755 directory mode and 0644 file mode on policy + CA files.
+    let dir_mode = fs::metadata(&fs_paths.policy_dir)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(dir_mode, TMPFS_DIR_MODE);
+
+    let policy_mode = fs::metadata(&ack.policy_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(policy_mode, TMPFS_FILE_MODE);
+
+    let ca_mode = fs::metadata(&fs_paths.ca_cert_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(ca_mode, TMPFS_FILE_MODE);
+    assert_eq!(
+        fs::read_to_string(&fs_paths.ca_cert_path).unwrap(),
+        sample_ca
+    );
+
+    // Verify rendered Chromium managed policy JSON contents.
+    let policy_val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&ack.policy_path).unwrap()).unwrap();
+    assert_eq!(policy_val["ProxyMode"], "fixed_servers");
+    assert_eq!(policy_val["ProxyServer"], "http://127.0.0.1:3128");
+    assert_eq!(policy_val["ProxyBypassList"], "<-loopback>");
+    assert_eq!(
+        policy_val["CACertificates"],
+        serde_json::json!([sample_ca.trim()])
+    );
+    assert_eq!(policy_val["DnsOverHttpsMode"], "off");
+    assert_eq!(policy_val["DownloadRestrictions"], 3);
+    assert_eq!(policy_val["AllowFileSelectionDialogs"], false);
+    assert_eq!(policy_val["PrintingEnabled"], true);
+    assert_eq!(policy_val["DefaultClipboardSetting"], 2);
+    assert_eq!(policy_val["DeveloperToolsAvailability"], 2);
+
+    // Without custom_ca_pem, CACertificates is omitted from policy.
+    let mut cfg_no_ca = config.clone();
+    cfg_no_ca.custom_ca_pem = None;
+    let policy_no_ca = build_chromium_managed_policy(&cfg_no_ca, DEFAULT_GUEST_PROXY_ADDR);
+    assert_eq!(policy_no_ca["ProxyBypassList"], "<-loopback>");
+    assert!(policy_no_ca.get("CACertificates").is_none());
+
+    // Strict PEM validation rejects reversed END/BEGIN, empty body, and unclosed blocks.
+    for bad_pem in [
+        "-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----",
+        "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----",
+        "-----BEGIN CERTIFICATE-----\nMIIBTEST\n",
+        "junk-----BEGIN CERTIFICATE-----\nMIIBTEST\n-----END CERTIFICATE-----",
+        "-----BEGIN CERTIFICATE-----\nMIIB\n-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----",
+    ] {
+        assert!(
+            validate_custom_ca_pem(bad_pem).is_err(),
+            "expected invalid PEM to be rejected: {bad_pem:?}"
+        );
+    }
+
+    // Zero viewport dimensions must be rejected inside `apply_guest_session_files` before ack.
+    let mut zero_width_cfg = config.clone();
+    zero_width_cfg.viewport_width = Some(0);
+    assert!(
+        apply_guest_session_files(&zero_width_cfg, &fs_paths, DEFAULT_GUEST_PROXY_ADDR).is_err()
+    );
+
+    let mut zero_height_cfg = config;
+    zero_height_cfg.viewport_height = Some(0);
+    assert!(
+        apply_guest_session_files(&zero_height_cfg, &fs_paths, DEFAULT_GUEST_PROXY_ADDR).is_err()
+    );
+
+    // Verify single-shot guarantee: control socket is gone and a second connection fails.
+    assert!(!control_sock.exists());
+    assert!(UnixStream::connect(&control_sock).await.is_err());
+
+    // Verify GuestSessionConfig rejects unknown fields.
+    let bad_cfg = serde_json::from_str::<GuestSessionConfig>(&format!(
+        r#"{{"session_id":"{session_id}","target_url":"https://example.com","extra_flag":"--no-sandbox"}}"#
+    ));
+    assert!(bad_cfg.is_err());
+}
+
+#[tokio::test]
+async fn guest_loopback_proxy_forwards_streams_and_rejects_non_loopback_bind() {
+    assert_eq!(
+        DEFAULT_GUEST_PROXY_ADDR,
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3128)
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let egress_sock = tmp.path().join("egress.sock");
+    let dialer = Arc::new(UdsEgressDialer::new(&egress_sock));
+
+    // Must refuse 0.0.0.0 and IPv6 loopback binds (strictly 127.0.0.1 only).
+    assert!(
+        LoopbackProxyForwarder::new(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 3128),
+            dialer.clone(),
+        )
+        .is_err()
+    );
+    assert!(
+        LoopbackProxyForwarder::new(
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 3128),
+            dialer.clone(),
+        )
+        .is_err()
+    );
+
+    // Mock host egress listener accepting vsock/UDS stream from the guest forwarder.
+    let connect_req = b"CONNECT app.example.com:443 HTTP/1.1\r\nHost: app.example.com:443\r\n\r\n";
+    let expected_len = connect_req.len();
+    let egress_listener = UnixListener::bind(&egress_sock).unwrap();
+    let egress_task = tokio::spawn(async move {
+        let (mut stream, _) = egress_listener.accept().await.unwrap();
+        let mut buf = vec![0u8; expected_len];
+        stream.read_exact(&mut buf).await.unwrap();
+        let received = String::from_utf8_lossy(&buf).into_owned();
+        stream
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await
+            .unwrap();
+        stream.shutdown().await.unwrap();
+        received
+    });
+
+    // Bind guest loopback proxy on 127.0.0.1:0 (ephemeral loopback port for parallel test safety).
+    let forwarder = LoopbackProxyForwarder::new(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        dialer,
+    )
+    .unwrap();
+    let proxy_handle = forwarder.start().await.unwrap();
+    assert_eq!(
+        proxy_handle.local_addr().ip(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    );
+
+    let mut client = TcpStream::connect(proxy_handle.local_addr()).await.unwrap();
+    client.write_all(connect_req).await.unwrap();
+
+    let mut response = Vec::new();
+    client.read_to_end(&mut response).await.unwrap();
+
+    let received_by_host = egress_task.await.unwrap();
+    assert_eq!(received_by_host, String::from_utf8_lossy(connect_req));
+    assert_eq!(response, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+
+    proxy_handle.shutdown().await;
+}
+
+#[test]
+fn chromium_launch_spec_enforces_hardening_invariants() {
+    let cfg = ChromiumLaunchConfig::hardened("https://app.internal.example/");
+    let spec = build_chromium_launch_spec(&cfg).unwrap();
+
+    assert_eq!(spec.uid, 1000);
+    assert_eq!(spec.gid, 1000);
+    assert_eq!(spec.home_dir, cfg.user_data_dir);
+
+    // Verify `to_std_command` explicitly sets child `HOME` (never inheriting `/root`).
+    let cmd = spec.to_std_command();
+    let home_env = cmd
+        .get_envs()
+        .find(|(k, _)| *k == "HOME")
+        .and_then(|(_, v)| v);
+    assert_eq!(home_env, Some(spec.home_dir.as_os_str()));
+
+    // Verify `to_std_command` invokes `cmd.groups(&[])` to drop supplementary groups:
+    // - When unprivileged (typical test host), `setgroups(&[])` fails with `PermissionDenied`
+    //   even when uid/gid equal the caller's own uid/gid (where uid/gid alone would succeed).
+    // - When privileged (CAP_SETGID / root), `/usr/bin/id -G` reports strictly `gid` with zero
+    //   supplementary groups.
+    let (cur_uid, cur_gid) = current_uid_gid();
+    let (probe_uid, probe_gid) = if cur_uid != 0 && cur_gid != 0 {
+        (cur_uid, cur_gid)
+    } else {
+        (1000, 1000)
+    };
+    let probe_spec = ChromiumLaunchSpec {
+        program: PathBuf::from("/usr/bin/id"),
+        args: vec!["-G".to_owned()],
+        uid: probe_uid,
+        gid: probe_gid,
+        home_dir: cfg.user_data_dir.clone(),
+    };
+    match probe_spec.to_std_command().output() {
+        Ok(out) => {
+            assert!(out.status.success(), "id -G exited with {}", out.status);
+            let groups = String::from_utf8_lossy(&out.stdout);
+            assert_eq!(
+                groups.trim(),
+                probe_gid.to_string(),
+                "supplementary groups must be cleared by cmd.groups(&[])"
+            );
+        }
+        Err(err) => {
+            assert_eq!(
+                err.kind(),
+                std::io::ErrorKind::PermissionDenied,
+                "expected EPERM from setgroups(&[]) when running unprivileged, got {err}"
+            );
+        }
+    }
+
+    assert!(spec.args.iter().any(|a| a == "--remote-debugging-pipe"));
+    assert!(
+        spec.args
+            .iter()
+            .any(|a| a == "--proxy-server=http://127.0.0.1:3128")
+    );
+    assert!(
+        spec.args
+            .iter()
+            .any(|a| a == "--disable-features=EncryptedClientHello")
+    );
+    assert!(
+        !spec
+            .args
+            .iter()
+            .any(|a| a.contains("--ignore-certificate-errors")),
+        "Chromium args must NEVER include --ignore-certificate-errors"
+    );
+    assert!(
+        !spec
+            .args
+            .iter()
+            .any(|a| a.starts_with("--remote-debugging-port")),
+        "Chromium args must NEVER open a loopback CDP listener"
+    );
+    assert_eq!(
+        spec.args.last().map(String::as_str),
+        Some("https://app.internal.example/")
+    );
+
+    // Reject root UID/GID.
+    let mut root_uid = cfg.clone();
+    root_uid.uid = 0;
+    assert!(build_chromium_launch_spec(&root_uid).is_err());
+
+    let mut root_gid = cfg.clone();
+    root_gid.gid = 0;
+    assert!(build_chromium_launch_spec(&root_gid).is_err());
+
+    // Reject non-loopback proxy address.
+    let mut bad_proxy = cfg.clone();
+    bad_proxy.proxy_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 3128);
+    assert!(build_chromium_launch_spec(&bad_proxy).is_err());
+
+    // Reject non-HTTP(S) URLs.
+    let mut file_url = cfg;
+    file_url.target_url = "file:///etc/passwd".to_owned();
+    assert!(build_chromium_launch_spec(&file_url).is_err());
+}
+
+// ---------------------------------------------------------------------------
+// 7. Deploy artifact validation (seccomp JSON & Kata configuration)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn deploy_seccomp_and_kata_config_enforce_required_hardening() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+
+    // Validate seccomp-chromium.json
+    let seccomp_raw =
+        fs::read_to_string(manifest_dir.join("deploy/seccomp-chromium.json")).unwrap();
+    let seccomp: serde_json::Value = serde_json::from_str(&seccomp_raw).unwrap();
+    assert_eq!(seccomp["defaultAction"], "SCMP_ACT_ERRNO");
+
+    let syscalls = seccomp["syscalls"].as_array().unwrap();
+    let denies_af_vsock = syscalls.iter().any(|rule| {
+        rule["action"] == "SCMP_ACT_ERRNO"
+            && rule["names"]
+                .as_array()
+                .is_some_and(|names| names.iter().any(|n| n == "socket"))
+            && rule["args"].as_array().is_some_and(|args| {
+                args.iter().any(|arg| {
+                    arg["index"] == 0 && arg["value"] == 40 && arg["op"] == "SCMP_CMP_EQ"
+                })
+            })
+    });
+    assert!(
+        denies_af_vsock,
+        "seccomp-chromium.json must deny socket(AF_VSOCK == 40)"
+    );
+
+    for denied in [
+        "io_uring_setup",
+        "io_uring_enter",
+        "io_uring_register",
+        "ptrace",
+        "process_vm_readv",
+        "process_vm_writev",
+    ] {
+        let found = syscalls.iter().any(|rule| {
+            rule["action"] == "SCMP_ACT_ERRNO"
+                && rule["names"]
+                    .as_array()
+                    .is_some_and(|names| names.iter().any(|n| n == denied))
+        });
+        assert!(found, "seccomp-chromium.json must deny {denied}");
+    }
+
+    // Validate kata-configuration.toml
+    let kata_cfg =
+        fs::read_to_string(manifest_dir.join("deploy/kata-configuration.toml")).unwrap();
+    for required_line in [
+        r#"internetworking_model = "none""#,
+        "disable_vhost_net = true",
+        "rootless = true",
+        "default_vcpus = 2",
+        "default_memory = 1536",
+        "sandbox_cgroup_only = true",
+    ] {
+        assert!(
+            kata_cfg.contains(required_line),
+            "kata-configuration.toml must contain `{required_line}`"
+        );
+    }
+}

@@ -1,0 +1,613 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{Mutex, watch};
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+use crate::audit::{
+    OrphanReapReason, OrphanReapSource, emit_orphan_reaped, emit_peer_denied,
+};
+use crate::cgroup::CgroupManager;
+use crate::error::BrokerError;
+use crate::peer_cred::{PeerAuthPolicy, verify_peer_cred};
+use crate::protocol::{
+    BrokerRequest, BrokerResponse, ErrorCode, SessionInfo, SessionProfile, SessionState,
+    read_frame, write_frame,
+};
+use crate::runtime::{ContainerRuntime, RuntimeSpawnSpec, container_id_for_session};
+
+/// Default maximum lease TTL for an RBI sandbox session (4 hours).
+pub const DEFAULT_MAX_LEASE_TTL: Duration = Duration::from_secs(4 * 60 * 60);
+
+/// Default periodic orphan reconciliation interval (30 seconds).
+pub const DEFAULT_RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Default maximum concurrent RBI sessions managed by a single broker instance.
+pub const DEFAULT_MAX_SESSIONS: usize = 64;
+
+/// Default broker UDS permissions (`rw-rw----`, owner + group only).
+pub const DEFAULT_SOCKET_MODE: u32 = 0o660;
+
+/// Configuration for `BrokerService`.
+#[derive(Debug, Clone)]
+pub struct BrokerConfig {
+    pub socket_path: PathBuf,
+    pub socket_mode: u32,
+    pub peer_auth: PeerAuthPolicy,
+    pub vsock_dir: PathBuf,
+    pub max_lease_ttl: Duration,
+    pub reconcile_interval: Duration,
+    pub max_sessions: usize,
+}
+
+/// Active lease tracked in-memory by `BrokerService`.
+#[derive(Debug, Clone)]
+struct SessionLease {
+    session_id: Uuid,
+    vsock_uds_path: PathBuf,
+    state: SessionState,
+    expires_at: Instant,
+}
+
+impl SessionLease {
+    fn to_info(&self) -> SessionInfo {
+        SessionInfo {
+            session_id: self.session_id,
+            vsock_uds_path: self.vsock_uds_path.clone(),
+            state: self.state,
+        }
+    }
+}
+
+/// Record describing an orphaned session that was reaped during reconciliation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReapedOrphan {
+    pub session_id: Uuid,
+    pub reason: OrphanReapReason,
+    pub source: OrphanReapSource,
+}
+
+/// Privilege-separated runtime broker managing Kata RBI sandboxes, host cgroups v2,
+/// `SO_PEERCRED`-authenticated UDS control requests, and orphan reconciliation.
+pub struct BrokerService {
+    config: BrokerConfig,
+    cgroup: CgroupManager,
+    runtime: Arc<dyn ContainerRuntime>,
+    leases: Mutex<HashMap<Uuid, SessionLease>>,
+}
+
+impl BrokerService {
+    /// Creates a new `BrokerService`.
+    pub fn new(
+        config: BrokerConfig,
+        cgroup: CgroupManager,
+        runtime: Arc<dyn ContainerRuntime>,
+    ) -> Self {
+        Self {
+            config,
+            cgroup,
+            runtime,
+            leases: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Returns the broker's configuration.
+    pub const fn config(&self) -> &BrokerConfig {
+        &self.config
+    }
+
+    /// Returns a reference to the broker's cgroup v2 manager.
+    pub const fn cgroup(&self) -> &CgroupManager {
+        &self.cgroup
+    }
+
+    /// Computes the broker-controlled host vsock UDS path for `session_id`.
+    pub fn vsock_uds_path(&self, session_id: Uuid) -> PathBuf {
+        self.config.vsock_dir.join(format!("rbi-{session_id}.vsock"))
+    }
+
+    /// Spawns a new isolated sandbox session with a broker-enforced profile and host cgroup v2.
+    pub async fn spawn_session(
+        &self,
+        session_id: Uuid,
+        profile: SessionProfile,
+    ) -> Result<SessionInfo, BrokerError> {
+        let vsock_uds_path = self.vsock_uds_path(session_id);
+        let now = Instant::now();
+        let expires_at = now
+            .checked_add(self.config.max_lease_ttl)
+            .unwrap_or(now);
+
+        {
+            let mut leases = self.leases.lock().await;
+            if leases.contains_key(&session_id) {
+                return Err(BrokerError::SessionAlreadyExists(session_id));
+            }
+            if leases.len() >= self.config.max_sessions {
+                return Err(BrokerError::MaxSessionsReached(self.config.max_sessions));
+            }
+            leases.insert(
+                session_id,
+                SessionLease {
+                    session_id,
+                    vsock_uds_path: vsock_uds_path.clone(),
+                    state: SessionState::Starting,
+                    expires_at,
+                },
+            );
+        }
+
+        let limits = profile.default_cgroup_limits();
+        if let Err(err) = self.cgroup.create_session_cgroup(session_id, &limits) {
+            self.leases.lock().await.remove(&session_id);
+            return Err(err);
+        }
+
+        let spec = RuntimeSpawnSpec {
+            session_id,
+            container_id: container_id_for_session(session_id),
+            profile,
+            cgroup_path: self.cgroup.ctr_cgroup_path(session_id),
+            vsock_uds_path: vsock_uds_path.clone(),
+        };
+
+        let task_info = match self.runtime.spawn(&spec).await {
+            Ok(info) => info,
+            Err(err) => {
+                // Roll back host cgroup and lease cleanly on runtime failure.
+                if let Err(cg_err) = self.cgroup.destroy_session_cgroup(session_id) {
+                    tracing::warn!(
+                        session_id = %session_id,
+                        error = %cg_err,
+                        "Failed to clean up cgroup after runtime spawn failure"
+                    );
+                }
+                self.leases.lock().await.remove(&session_id);
+                return Err(err);
+            }
+        };
+
+        let mut leases = self.leases.lock().await;
+        if let Some(lease) = leases.get_mut(&session_id) {
+            lease.state = SessionState::Running;
+            lease.vsock_uds_path = task_info.vsock_uds_path;
+            return Ok(lease.to_info());
+        }
+
+        // Edge case: destroyed concurrently while starting.
+        Err(BrokerError::SessionNotFound(session_id))
+    }
+
+    /// Destroys a running session: stops/removes the container task, kills & deletes its host
+    /// cgroup v2 directory, and removes any stale vsock UDS file.
+    pub async fn destroy_session(&self, session_id: Uuid) -> Result<(), BrokerError> {
+        let vsock_path = {
+            let mut leases = self.leases.lock().await;
+            let Some(lease) = leases.get_mut(&session_id) else {
+                return Err(BrokerError::SessionNotFound(session_id));
+            };
+            lease.state = SessionState::Destroying;
+            lease.vsock_uds_path.clone()
+        };
+
+        let runtime_res = self.runtime.destroy(session_id).await;
+        let cgroup_res = self.cgroup.destroy_session_cgroup(session_id);
+        Self::remove_stale_file(&vsock_path);
+
+        self.leases.lock().await.remove(&session_id);
+
+        runtime_res?;
+        cgroup_res
+    }
+
+    /// Lists all active sessions currently leased by this broker.
+    pub async fn list_sessions(&self) -> Vec<SessionInfo> {
+        let leases = self.leases.lock().await;
+        let mut sessions: Vec<SessionInfo> = leases.values().map(SessionLease::to_info).collect();
+        sessions.sort_by_key(|info| info.session_id);
+        sessions
+    }
+
+    /// Handles a single declarative `BrokerRequest` and returns a `BrokerResponse`.
+    pub async fn handle_request(&self, request: BrokerRequest) -> BrokerResponse {
+        match request {
+            BrokerRequest::SpawnSession {
+                session_id,
+                profile,
+            } => match self.spawn_session(session_id, profile).await {
+                Ok(session) => BrokerResponse::SessionSpawned { session },
+                Err(err) => Self::error_response(err),
+            },
+            BrokerRequest::DestroySession { session_id } => {
+                match self.destroy_session(session_id).await {
+                    Ok(()) => BrokerResponse::SessionDestroyed { session_id },
+                    Err(err) => Self::error_response(err),
+                }
+            }
+            BrokerRequest::ListSessions => BrokerResponse::SessionList {
+                sessions: self.list_sessions().await,
+            },
+        }
+    }
+
+    /// Scans the host cgroup parent and container runtime task list, destroys any orphaned session
+    /// not present in active leases OR past its maximum lease TTL, and emits secret-free
+    /// `rbi_orphan_reaped` audit events.
+    pub async fn reap_orphans(&self) -> Result<Vec<ReapedOrphan>, BrokerError> {
+        let now = Instant::now();
+
+        // Map of orphan session_id -> (reason, source)
+        let mut to_reap: BTreeMap<Uuid, (OrphanReapReason, OrphanReapSource)> = BTreeMap::new();
+
+        {
+            // Hold `self.leases` across listing and classification so a concurrent
+            // `destroy_session` cannot remove its lease between `list_*` and the lease check and
+            // trigger a spurious `rbi_orphan_reaped` audit event.
+            let mut leases = self.leases.lock().await;
+
+            let cgroup_sessions: HashSet<Uuid> = self
+                .cgroup
+                .list_session_cgroups()?
+                .into_iter()
+                .collect();
+            let runtime_sessions: HashSet<Uuid> = self
+                .runtime
+                .list_tasks()
+                .await?
+                .into_iter()
+                .collect();
+
+            // 1. Identify expired leases (skipping any currently tearing down via `destroy_session`)
+            //    and remove them from active leases.
+            let expired_ids: Vec<Uuid> = leases
+                .iter()
+                .filter(|(_, lease)| {
+                    lease.state != SessionState::Destroying && now >= lease.expires_at
+                })
+                .map(|(id, _)| *id)
+                .collect();
+
+            for id in expired_ids {
+                leases.remove(&id);
+                let source = match (cgroup_sessions.contains(&id), runtime_sessions.contains(&id)) {
+                    (true, true) => OrphanReapSource::Both,
+                    (true, false) => OrphanReapSource::Cgroup,
+                    (false, true | false) => OrphanReapSource::Runtime,
+                };
+                to_reap.insert(id, (OrphanReapReason::LeaseExpired, source));
+            }
+
+            // 2. Identify any cgroup or runtime tasks that have no active lease.
+            for &id in cgroup_sessions.union(&runtime_sessions) {
+                if leases.contains_key(&id) || to_reap.contains_key(&id) {
+                    continue;
+                }
+                let source = match (cgroup_sessions.contains(&id), runtime_sessions.contains(&id)) {
+                    (true, true) => OrphanReapSource::Both,
+                    (true, false) => OrphanReapSource::Cgroup,
+                    (false, true) => OrphanReapSource::Runtime,
+                    (false, false) => continue,
+                };
+                to_reap.insert(id, (OrphanReapReason::NotInActiveLeases, source));
+            }
+        }
+
+        let mut reaped = Vec::with_capacity(to_reap.len());
+        for (session_id, (reason, source)) in to_reap {
+            let runtime_res = self.runtime.destroy(session_id).await;
+            if let Err(ref err) = runtime_res {
+                tracing::warn!(
+                    session_id = %session_id,
+                    error = %err,
+                    "Failed to destroy orphaned runtime task; continuing cgroup kill"
+                );
+            }
+            let cgroup_res = self.cgroup.destroy_session_cgroup(session_id);
+            if let Err(ref err) = cgroup_res {
+                tracing::warn!(
+                    session_id = %session_id,
+                    error = %err,
+                    "Failed to destroy orphaned session cgroup"
+                );
+            }
+            Self::remove_stale_file(&self.vsock_uds_path(session_id));
+
+            if runtime_res.is_ok() && cgroup_res.is_ok() {
+                emit_orphan_reaped(session_id, reason, source);
+                reaped.push(ReapedOrphan {
+                    session_id,
+                    reason,
+                    source,
+                });
+            } else {
+                tracing::error!(
+                    session_id = %session_id,
+                    reason = reason.as_str(),
+                    source = source.as_str(),
+                    runtime_ok = runtime_res.is_ok(),
+                    cgroup_ok = cgroup_res.is_ok(),
+                    "Orphaned RBI session teardown incomplete; omitting rbi_orphan_reaped audit event until cleanup succeeds"
+                );
+            }
+        }
+
+        Ok(reaped)
+    }
+
+    /// Runs startup orphan reconciliation, binds the broker UDS, and starts background accept
+    /// and periodic reconciliation tasks.
+    pub async fn start_background(self: Arc<Self>) -> Result<BrokerServerHandle, BrokerError> {
+        // Reap any leftover orphaned sandboxes from a prior crash before accepting new requests.
+        let _ = self.reap_orphans().await?;
+
+        if let Some(parent) = self.config.socket_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        Self::remove_stale_file(&self.config.socket_path);
+
+        let listener = UnixListener::bind(&self.config.socket_path)?;
+        fs::set_permissions(
+            &self.config.socket_path,
+            fs::Permissions::from_mode(self.config.socket_mode),
+        )?;
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let reconcile_service = Arc::clone(&self);
+        let mut reconcile_shutdown = shutdown_rx.clone();
+        let reconcile_interval = self.config.reconcile_interval;
+        let reconcile_task = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(reconcile_interval);
+            // Skip immediate first tick because startup reconciliation just ran.
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        if let Err(err) = reconcile_service.reap_orphans().await {
+                            tracing::warn!(error = %err, "Periodic orphan reconciliation failed");
+                        }
+                    }
+                    changed = reconcile_shutdown.changed() => {
+                        if changed.is_err() || *reconcile_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        let accept_service = Arc::clone(&self);
+        let mut accept_shutdown = shutdown_rx;
+        let accept_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    accept_res = listener.accept() => {
+                        match accept_res {
+                            Ok((stream, _addr)) => {
+                                let svc = Arc::clone(&accept_service);
+                                tokio::spawn(async move {
+                                    svc.handle_connection(stream).await;
+                                });
+                            }
+                            Err(err) => {
+                                tracing::warn!(error = %err, "Broker UDS accept error");
+                            }
+                        }
+                    }
+                    changed = accept_shutdown.changed() => {
+                        if changed.is_err() || *accept_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(BrokerServerHandle {
+            socket_path: self.config.socket_path.clone(),
+            shutdown_tx,
+            accept_task,
+            reconcile_task,
+        })
+    }
+
+    async fn handle_connection(&self, mut stream: UnixStream) {
+        match verify_peer_cred(&stream, &self.config.peer_auth) {
+            Ok(_peer) => {}
+            Err(BrokerError::UnauthorizedPeer { uid, gid }) => {
+                let pid = stream.peer_cred().ok().and_then(|c| c.pid());
+                emit_peer_denied(uid, gid, pid);
+                return;
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to verify UDS peer credentials; closing");
+                return;
+            }
+        }
+
+        loop {
+            match read_frame::<_, BrokerRequest>(&mut stream).await {
+                Ok(Some(request)) => {
+                    let response = self.handle_request(request).await;
+                    if let Err(err) = write_frame(&mut stream, &response).await {
+                        tracing::debug!(error = %err, "Failed to write broker response frame");
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    let response = BrokerResponse::Error {
+                        code: ErrorCode::InvalidRequest,
+                        message: err.to_string(),
+                    };
+                    let _ = write_frame(&mut stream, &response).await;
+                    break;
+                }
+            }
+        }
+    }
+
+    fn error_response(err: BrokerError) -> BrokerResponse {
+        let code = match &err {
+            BrokerError::UnauthorizedPeer { .. } | BrokerError::PeerCredUnavailable(_) => {
+                ErrorCode::Unauthorized
+            }
+            BrokerError::Serialization(_) | BrokerError::Protocol(_) => ErrorCode::InvalidRequest,
+            BrokerError::SessionAlreadyExists(_) => ErrorCode::AlreadyExists,
+            BrokerError::SessionNotFound(_) => ErrorCode::NotFound,
+            BrokerError::MaxSessionsReached(_) => ErrorCode::LimitReached,
+            BrokerError::Runtime(_) | BrokerError::Cgroup(_) => ErrorCode::RuntimeError,
+            BrokerError::Io(_) | BrokerError::GuestConfig(_) => ErrorCode::InternalError,
+        };
+        BrokerResponse::Error {
+            code,
+            message: err.to_string(),
+        }
+    }
+
+    fn remove_stale_file(path: &Path) {
+        if let Err(err) = fs::remove_file(path)
+            && err.kind() != ErrorKind::NotFound
+        {
+            tracing::debug!(
+                path = %path.display(),
+                error = %err,
+                "Failed to remove stale socket file"
+            );
+        }
+    }
+}
+
+/// Handle to a running background `BrokerService` UDS server.
+pub struct BrokerServerHandle {
+    socket_path: PathBuf,
+    shutdown_tx: watch::Sender<bool>,
+    accept_task: JoinHandle<()>,
+    reconcile_task: JoinHandle<()>,
+}
+
+impl BrokerServerHandle {
+    /// Returns the bound UDS socket path.
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Gracefully stops the UDS accept loop and periodic orphan reconciler, removing the socket.
+    pub async fn shutdown(self) {
+        let _ = self.shutdown_tx.send(true);
+        let _ = self.accept_task.await;
+        let _ = self.reconcile_task.await;
+        BrokerService::remove_stale_file(&self.socket_path);
+    }
+}
+
+/// Client used by Warpgate to issue declarative lifecycle commands to `warpgate-rbi-broker`
+/// over the broker's Unix domain socket.
+#[derive(Debug, Clone)]
+pub struct BrokerClient {
+    socket_path: PathBuf,
+}
+
+impl BrokerClient {
+    /// Creates a new `BrokerClient` targeting the broker UDS at `socket_path`.
+    pub fn new(socket_path: impl Into<PathBuf>) -> Self {
+        Self {
+            socket_path: socket_path.into(),
+        }
+    }
+
+    /// Returns the broker UDS path configured on this client.
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Sends a `SpawnSession` request for `session_id` and declarative `profile`.
+    pub async fn spawn_session(
+        &self,
+        session_id: Uuid,
+        profile: SessionProfile,
+    ) -> Result<SessionInfo, BrokerError> {
+        let response = self
+            .send_request(&BrokerRequest::SpawnSession {
+                session_id,
+                profile,
+            })
+            .await?;
+        match response {
+            BrokerResponse::SessionSpawned { session } => Ok(session),
+            BrokerResponse::Error { code, message } => {
+                Err(Self::map_error_response(code, message, Some(session_id)))
+            }
+            other => Err(BrokerError::Protocol(format!(
+                "unexpected response to SpawnSession: {other:?}"
+            ))),
+        }
+    }
+
+    /// Sends a `DestroySession` request for `session_id`.
+    pub async fn destroy_session(&self, session_id: Uuid) -> Result<(), BrokerError> {
+        let response = self
+            .send_request(&BrokerRequest::DestroySession { session_id })
+            .await?;
+        match response {
+            BrokerResponse::SessionDestroyed { .. } => Ok(()),
+            BrokerResponse::Error { code, message } => {
+                Err(Self::map_error_response(code, message, Some(session_id)))
+            }
+            other => Err(BrokerError::Protocol(format!(
+                "unexpected response to DestroySession: {other:?}"
+            ))),
+        }
+    }
+
+    /// Sends a `ListSessions` request and returns all active sessions.
+    pub async fn list_sessions(&self) -> Result<Vec<SessionInfo>, BrokerError> {
+        let response = self.send_request(&BrokerRequest::ListSessions).await?;
+        match response {
+            BrokerResponse::SessionList { sessions } => Ok(sessions),
+            BrokerResponse::Error { code, message } => {
+                Err(Self::map_error_response(code, message, None))
+            }
+            other => Err(BrokerError::Protocol(format!(
+                "unexpected response to ListSessions: {other:?}"
+            ))),
+        }
+    }
+
+    async fn send_request(&self, request: &BrokerRequest) -> Result<BrokerResponse, BrokerError> {
+        let mut stream = UnixStream::connect(&self.socket_path).await?;
+        write_frame(&mut stream, request).await?;
+        match read_frame::<_, BrokerResponse>(&mut stream).await? {
+            Some(response) => Ok(response),
+            None => Err(BrokerError::Protocol(
+                "broker closed connection before sending response (peer unauthorized or shut down)"
+                    .to_owned(),
+            )),
+        }
+    }
+
+    fn map_error_response(
+        code: ErrorCode,
+        message: String,
+        session_id: Option<Uuid>,
+    ) -> BrokerError {
+        match (code, session_id) {
+            (ErrorCode::AlreadyExists, Some(id)) => BrokerError::SessionAlreadyExists(id),
+            (ErrorCode::NotFound, Some(id)) => BrokerError::SessionNotFound(id),
+            (ErrorCode::RuntimeError, _) => BrokerError::Runtime(message),
+            (ErrorCode::Unauthorized, _) => {
+                BrokerError::PeerCredUnavailable(format!("broker denied peer: {message}"))
+            }
+            _ => BrokerError::Protocol(format!("{code:?}: {message}")),
+        }
+    }
+}
