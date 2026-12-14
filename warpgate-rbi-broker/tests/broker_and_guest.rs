@@ -1255,6 +1255,37 @@ fn deploy_seccomp_and_kata_config_enforce_required_hardening() {
             "kata-configuration.toml must contain `{required_line}`"
         );
     }
+
+    // Validate kata-clh-configuration.toml
+    let clh_cfg =
+        fs::read_to_string(manifest_dir.join("deploy/kata-clh-configuration.toml")).unwrap();
+    for required_line in [
+        r#"internetworking_model = "none""#,
+        r#"shared_fs = "none""#,
+        r#"virtio_fs_daemon = """#,
+        "rootless = true",
+        "use_vsock = true",
+        "sandbox_cgroup_only = true",
+        "enable_debug = false",
+    ] {
+        assert!(
+            clh_cfg.lines().any(|line| line.trim() == required_line),
+            "kata-clh-configuration.toml must contain `{required_line}`"
+        );
+    }
+    for forbidden_prefix in [
+        "enable_template",
+        "virtio_fs_cache",
+        "virtio_fs_queue_size",
+        "virtio_fs_extra_args",
+    ] {
+        assert!(
+            !clh_cfg
+                .lines()
+                .any(|line| line.trim_start().starts_with(forbidden_prefix)),
+            "kata-clh-configuration.toml must not configure `{forbidden_prefix}`"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
