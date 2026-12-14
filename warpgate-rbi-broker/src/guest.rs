@@ -406,19 +406,39 @@ pub async fn accept_single_shot_handshake_uds(
 }
 
 /// Accepts EXACTLY ONE control-plane handshake over `AF_VSOCK` (`VMADDR_CID_ANY`, `port`),
-/// writes policy/trust files, sends `GuestHandshakeAck`, closes the listener so no second
-/// handshake can ever occur, and returns the accepted `VsockStream` still open for the
-/// `--remote-debugging-pipe` bridge.
+/// rejecting any peer whose CID is not `VMADDR_CID_HOST` (`2`), writes policy/trust files,
+/// sends `GuestHandshakeAck`, closes the listener so no second handshake can ever occur, and
+/// returns the accepted `VsockStream` still open for the `--remote-debugging-pipe` bridge.
 pub async fn accept_single_shot_handshake_vsock_with_stream(
     port: u32,
     paths: &GuestFsPaths,
     proxy_addr: SocketAddr,
 ) -> Result<(GuestSessionConfig, GuestHandshakeAck, VsockStream), BrokerError> {
     let listener = VsockListener::bind(VMADDR_CID_ANY, port)?;
-    let (mut stream, _peer_cid) = listener.accept().await?;
+    let mut stream = accept_host_vsock_connection(|| listener.accept()).await?;
     let (config, ack) = handle_single_shot_handshake_stream(&mut stream, paths, proxy_addr).await?;
     drop(listener);
     Ok((config, ack, stream))
+}
+
+async fn accept_host_vsock_connection<S, F, Fut>(mut accept_fn: F) -> Result<S, BrokerError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<(S, u32)>>,
+{
+    loop {
+        let (stream, peer_cid) = accept_fn().await?;
+        if peer_cid != VMADDR_CID_HOST {
+            tracing::warn!(
+                peer_cid,
+                expected_cid = VMADDR_CID_HOST,
+                "Rejecting non-host AF_VSOCK control connection"
+            );
+            drop(stream);
+            continue;
+        }
+        return Ok(stream);
+    }
 }
 
 /// Validates that `addr` is exclusively IPv4 loopback (`127.0.0.1`).
@@ -804,21 +824,33 @@ fn install_inherited_fd(src: RawFd, dst: RawFd) -> std::io::Result<()> {
     }
 }
 
-/// Builds a classic BPF filter (`[libc::sock_filter; 16]`, stack-allocated for async-signal-safe
-/// `pre_exec`) for Chromium's child process that denies `socket(AF_VSOCK, ...)`,
-/// `io_uring_setup`, `io_uring_enter`, `io_uring_register`, `ptrace`, `process_vm_readv`, and
-/// `process_vm_writev` with `SECCOMP_RET_ERRNO | EPERM`.
-pub fn build_chromium_seccomp_bpf() -> [libc::sock_filter; 16] {
+/// Number of classic BPF instructions in [`build_chromium_seccomp_bpf`].
+#[cfg(target_arch = "x86_64")]
+pub const CHROMIUM_SECCOMP_BPF_LEN: usize = 17;
+/// Number of classic BPF instructions in [`build_chromium_seccomp_bpf`].
+#[cfg(not(target_arch = "x86_64"))]
+pub const CHROMIUM_SECCOMP_BPF_LEN: usize = 16;
+
+/// Builds a classic BPF filter (`[libc::sock_filter; CHROMIUM_SECCOMP_BPF_LEN]`, stack-allocated
+/// for async-signal-safe `pre_exec`) for Chromium's child process that denies `socket(AF_VSOCK, ...)`,
+/// `io_uring_setup`, `io_uring_enter`, `io_uring_register`, `ptrace`, `process_vm_readv`,
+/// `process_vm_writev`, and (on `x86_64`) x32 ABI syscalls (`nr >= 0x4000_0000`) with
+/// `SECCOMP_RET_ERRNO | EPERM`.
+pub fn build_chromium_seccomp_bpf() -> [libc::sock_filter; CHROMIUM_SECCOMP_BPF_LEN] {
     const BPF_LD: u16 = 0x00;
     const BPF_W: u16 = 0x00;
     const BPF_ABS: u16 = 0x20;
     const BPF_JMP: u16 = 0x05;
     const BPF_JEQ: u16 = 0x10;
+    #[cfg(target_arch = "x86_64")]
+    const BPF_JGE: u16 = 0x30;
     const BPF_K: u16 = 0x00;
     const BPF_RET: u16 = 0x06;
 
     const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
     const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0000 | (libc::EPERM as u32);
+    #[cfg(target_arch = "x86_64")]
+    const X32_SYSCALL_BIT: u32 = 0x4000_0000;
 
     #[cfg(target_arch = "x86_64")]
     const AUDIT_ARCH: u32 = 0xc000_003e;
@@ -836,40 +868,83 @@ pub fn build_chromium_seccomp_bpf() -> [libc::sock_filter; 16] {
     let sys_io_uring_register = libc::SYS_io_uring_register as u32;
     let af_vsock = libc::AF_VSOCK as u32;
 
-    [
-        // 0: load seccomp_data.arch (offset 4)
-        insn(BPF_LD | BPF_W | BPF_ABS, 0, 0, 4),
-        // 1: verify expected arch; if match -> 3 (+1), else -> 2 (+0)
-        insn(BPF_JMP | BPF_JEQ | BPF_K, 1, 0, AUDIT_ARCH),
-        // 2: deny mismatched arch
-        insn(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO_EPERM),
-        // 3: load seccomp_data.nr (offset 0)
-        insn(BPF_LD | BPF_W | BPF_ABS, 0, 0, 0),
-        // 4: if nr == SYS_socket -> 12 (4 + 1 + 7 = 12)
-        insn(BPF_JMP | BPF_JEQ | BPF_K, 7, 0, sys_socket),
-        // 5: if nr == SYS_ptrace -> 14 (5 + 1 + 8 = 14)
-        insn(BPF_JMP | BPF_JEQ | BPF_K, 8, 0, sys_ptrace),
-        // 6: if nr == SYS_process_vm_readv -> 14 (6 + 1 + 7 = 14)
-        insn(BPF_JMP | BPF_JEQ | BPF_K, 7, 0, sys_process_vm_readv),
-        // 7: if nr == SYS_process_vm_writev -> 14 (7 + 1 + 6 = 14)
-        insn(BPF_JMP | BPF_JEQ | BPF_K, 6, 0, sys_process_vm_writev),
-        // 8: if nr == SYS_io_uring_setup -> 14 (8 + 1 + 5 = 14)
-        insn(BPF_JMP | BPF_JEQ | BPF_K, 5, 0, sys_io_uring_setup),
-        // 9: if nr == SYS_io_uring_enter -> 14 (9 + 1 + 4 = 14)
-        insn(BPF_JMP | BPF_JEQ | BPF_K, 4, 0, sys_io_uring_enter),
-        // 10: if nr == SYS_io_uring_register -> 14 (10 + 1 + 3 = 14)
-        insn(BPF_JMP | BPF_JEQ | BPF_K, 3, 0, sys_io_uring_register),
-        // 11: allow all other syscalls
-        insn(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW),
-        // 12: socket() check — load args[0] low 32 bits (offset 16 = domain)
-        insn(BPF_LD | BPF_W | BPF_ABS, 0, 0, 16),
-        // 13: if domain == AF_VSOCK -> 14 (+0), else -> 15 (+1)
-        insn(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, af_vsock),
-        // 14: deny
-        insn(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO_EPERM),
-        // 15: allow
-        insn(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW),
-    ]
+    #[cfg(target_arch = "x86_64")]
+    {
+        [
+            // 0: load seccomp_data.arch (offset 4)
+            insn(BPF_LD | BPF_W | BPF_ABS, 0, 0, 4),
+            // 1: verify expected arch; if match -> 3 (+1), else -> 2 (+0)
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 1, 0, AUDIT_ARCH),
+            // 2: deny mismatched arch
+            insn(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO_EPERM),
+            // 3: load seccomp_data.nr (offset 0)
+            insn(BPF_LD | BPF_W | BPF_ABS, 0, 0, 0),
+            // 4: reject x32 ABI syscalls (nr >= 0x4000_0000) -> 15 (4 + 1 + 10 = 15)
+            insn(BPF_JMP | BPF_JGE | BPF_K, 10, 0, X32_SYSCALL_BIT),
+            // 5: if nr == SYS_socket -> 13 (5 + 1 + 7 = 13)
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 7, 0, sys_socket),
+            // 6: if nr == SYS_ptrace -> 15 (6 + 1 + 8 = 15)
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 8, 0, sys_ptrace),
+            // 7: if nr == SYS_process_vm_readv -> 15 (7 + 1 + 7 = 15)
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 7, 0, sys_process_vm_readv),
+            // 8: if nr == SYS_process_vm_writev -> 15 (8 + 1 + 6 = 15)
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 6, 0, sys_process_vm_writev),
+            // 9: if nr == SYS_io_uring_setup -> 15 (9 + 1 + 5 = 15)
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 5, 0, sys_io_uring_setup),
+            // 10: if nr == SYS_io_uring_enter -> 15 (10 + 1 + 4 = 15)
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 4, 0, sys_io_uring_enter),
+            // 11: if nr == SYS_io_uring_register -> 15 (11 + 1 + 3 = 15)
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 3, 0, sys_io_uring_register),
+            // 12: allow all other syscalls
+            insn(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW),
+            // 13: socket() check — load args[0] low 32 bits (offset 16 = domain)
+            insn(BPF_LD | BPF_W | BPF_ABS, 0, 0, 16),
+            // 14: if domain == AF_VSOCK -> 15 (+0), else -> 16 (+1)
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, af_vsock),
+            // 15: deny
+            insn(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO_EPERM),
+            // 16: allow
+            insn(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW),
+        ]
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        [
+            // 0: load seccomp_data.arch (offset 4)
+            insn(BPF_LD | BPF_W | BPF_ABS, 0, 0, 4),
+            // 1: verify expected arch; if match -> 3 (+1), else -> 2 (+0)
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 1, 0, AUDIT_ARCH),
+            // 2: deny mismatched arch
+            insn(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO_EPERM),
+            // 3: load seccomp_data.nr (offset 0)
+            insn(BPF_LD | BPF_W | BPF_ABS, 0, 0, 0),
+            // 4: if nr == SYS_socket -> 12 (4 + 1 + 7 = 12)
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 7, 0, sys_socket),
+            // 5: if nr == SYS_ptrace -> 14 (5 + 1 + 8 = 14)
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 8, 0, sys_ptrace),
+            // 6: if nr == SYS_process_vm_readv -> 14 (6 + 1 + 7 = 14)
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 7, 0, sys_process_vm_readv),
+            // 7: if nr == SYS_process_vm_writev -> 14 (7 + 1 + 6 = 14)
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 6, 0, sys_process_vm_writev),
+            // 8: if nr == SYS_io_uring_setup -> 14 (8 + 1 + 5 = 14)
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 5, 0, sys_io_uring_setup),
+            // 9: if nr == SYS_io_uring_enter -> 14 (9 + 1 + 4 = 14)
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 4, 0, sys_io_uring_enter),
+            // 10: if nr == SYS_io_uring_register -> 14 (10 + 1 + 3 = 14)
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 3, 0, sys_io_uring_register),
+            // 11: allow all other syscalls
+            insn(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW),
+            // 12: socket() check — load args[0] low 32 bits (offset 16 = domain)
+            insn(BPF_LD | BPF_W | BPF_ABS, 0, 0, 16),
+            // 13: if domain == AF_VSOCK -> 14 (+0), else -> 15 (+1)
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, af_vsock),
+            // 14: deny
+            insn(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO_EPERM),
+            // 15: allow
+            insn(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW),
+        ]
+    }
 }
 
 #[allow(unsafe_code)]
@@ -1070,4 +1145,187 @@ fn write_file_mode(path: &Path, contents: &[u8], mode: u32) -> Result<(), Broker
     fs::write(path, contents)?;
     fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+    const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0000 | (libc::EPERM as u32);
+
+    #[cfg(target_arch = "x86_64")]
+    const EXPECTED_ARCH: u32 = 0xc000_003e;
+    #[cfg(target_arch = "aarch64")]
+    const EXPECTED_ARCH: u32 = 0xc000_00b7;
+
+    /// Minimal classic-BPF interpreter over `seccomp_data` (`nr`, `arch`, `arg0`).
+    fn eval_seccomp_bpf(prog: &[libc::sock_filter], arch: u32, nr: u32, arg0: u32) -> u32 {
+        const BPF_LD_W_ABS: u16 = 0x00 | 0x00 | 0x20;
+        const BPF_JMP_JEQ_K: u16 = 0x05 | 0x10 | 0x00;
+        const BPF_JMP_JGE_K: u16 = 0x05 | 0x30 | 0x00;
+        const BPF_RET_K: u16 = 0x06 | 0x00;
+
+        let mut acc: u32 = 0;
+        let mut pc: usize = 0;
+        let mut steps: usize = 0;
+
+        while pc < prog.len() {
+            steps += 1;
+            assert!(steps <= prog.len(), "BPF program looped or exceeded bounds");
+            let insn = prog[pc];
+            match insn.code {
+                BPF_LD_W_ABS => {
+                    acc = match insn.k {
+                        0 => nr,
+                        4 => arch,
+                        16 => arg0,
+                        other => panic!("unexpected seccomp_data offset {other}"),
+                    };
+                    pc += 1;
+                }
+                BPF_JMP_JEQ_K => {
+                    let offset = if acc == insn.k { insn.jt } else { insn.jf };
+                    pc = pc + 1 + usize::from(offset);
+                }
+                BPF_JMP_JGE_K => {
+                    let offset = if acc >= insn.k { insn.jt } else { insn.jf };
+                    pc = pc + 1 + usize::from(offset);
+                }
+                BPF_RET_K => return insn.k,
+                other => panic!("unexpected BPF opcode {other:#x} at pc={pc}"),
+            }
+        }
+        panic!("BPF program fell off the end at pc={pc}");
+    }
+
+    #[test]
+    fn chromium_seccomp_bpf_jump_offsets_and_x32_rejection() {
+        let bpf = build_chromium_seccomp_bpf();
+        assert_eq!(bpf.len(), CHROMIUM_SECCOMP_BPF_LEN);
+
+        // Mismatched architecture must be rejected with EPERM.
+        assert_eq!(
+            eval_seccomp_bpf(&bpf, 0x4000_0003, libc::SYS_read as u32, 0),
+            SECCOMP_RET_ERRNO_EPERM
+        );
+
+        // Native denied syscalls must jump cleanly to SECCOMP_RET_ERRNO_EPERM.
+        for denied_nr in [
+            libc::SYS_ptrace,
+            libc::SYS_process_vm_readv,
+            libc::SYS_process_vm_writev,
+            libc::SYS_io_uring_setup,
+            libc::SYS_io_uring_enter,
+            libc::SYS_io_uring_register,
+        ] {
+            assert_eq!(
+                eval_seccomp_bpf(&bpf, EXPECTED_ARCH, denied_nr as u32, 0),
+                SECCOMP_RET_ERRNO_EPERM,
+                "expected native syscall {denied_nr} to be denied"
+            );
+        }
+
+        // socket(AF_VSOCK, ...) denied; socket(AF_INET/AF_UNIX, ...) allowed.
+        assert_eq!(
+            eval_seccomp_bpf(
+                &bpf,
+                EXPECTED_ARCH,
+                libc::SYS_socket as u32,
+                libc::AF_VSOCK as u32
+            ),
+            SECCOMP_RET_ERRNO_EPERM
+        );
+        assert_eq!(
+            eval_seccomp_bpf(
+                &bpf,
+                EXPECTED_ARCH,
+                libc::SYS_socket as u32,
+                libc::AF_INET as u32
+            ),
+            SECCOMP_RET_ALLOW
+        );
+        assert_eq!(
+            eval_seccomp_bpf(
+                &bpf,
+                EXPECTED_ARCH,
+                libc::SYS_socket as u32,
+                libc::AF_UNIX as u32
+            ),
+            SECCOMP_RET_ALLOW
+        );
+
+        // Ordinary native syscalls are allowed.
+        assert_eq!(
+            eval_seccomp_bpf(&bpf, EXPECTED_ARCH, libc::SYS_read as u32, 0),
+            SECCOMP_RET_ALLOW
+        );
+        assert_eq!(
+            eval_seccomp_bpf(&bpf, EXPECTED_ARCH, libc::SYS_getpid as u32, 0),
+            SECCOMP_RET_ALLOW
+        );
+
+        // On x86_64, every x32 ABI syscall (nr >= 0x4000_0000) must be rejected with EPERM.
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(
+                eval_seccomp_bpf(&bpf, EXPECTED_ARCH, 0x3fff_ffff, 0),
+                SECCOMP_RET_ALLOW
+            );
+            assert_eq!(
+                eval_seccomp_bpf(&bpf, EXPECTED_ARCH, 0x4000_0000, 0),
+                SECCOMP_RET_ERRNO_EPERM
+            );
+            assert_eq!(
+                eval_seccomp_bpf(&bpf, EXPECTED_ARCH, 0x4000_0000 | (libc::SYS_read as u32), 0),
+                SECCOMP_RET_ERRNO_EPERM
+            );
+            assert_eq!(
+                eval_seccomp_bpf(
+                    &bpf,
+                    EXPECTED_ARCH,
+                    0x4000_0000 | (libc::SYS_socket as u32),
+                    libc::AF_INET as u32
+                ),
+                SECCOMP_RET_ERRNO_EPERM
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn accept_host_vsock_connection_drops_non_host_cids_and_waits_for_host() {
+        struct TrackedStream {
+            cid: u32,
+            dropped: Arc<AtomicUsize>,
+        }
+
+        impl Drop for TrackedStream {
+            fn drop(&mut self) {
+                self.dropped.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let mut incoming: VecDeque<u32> = VecDeque::from([0, 1, 3, VMADDR_CID_ANY, VMADDR_CID_HOST]);
+
+        let accepted = accept_host_vsock_connection(|| {
+            let cid = incoming.pop_front().expect("unexpected extra accept call");
+            let dropped = Arc::clone(&dropped);
+            async move { Ok((TrackedStream { cid, dropped }, cid)) }
+        })
+        .await
+        .expect("should accept host CID connection");
+
+        assert_eq!(accepted.cid, VMADDR_CID_HOST);
+        assert_eq!(
+            dropped.load(Ordering::SeqCst),
+            4,
+            "all four non-host connections must be dropped before accepting VMADDR_CID_HOST"
+        );
+        assert!(incoming.is_empty());
+    }
 }

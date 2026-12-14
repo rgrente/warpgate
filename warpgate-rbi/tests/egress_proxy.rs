@@ -1514,6 +1514,42 @@ async fn http_post_content_length_and_chunked_framing_and_hardening() {
     assert!(matches!(t5.await.unwrap(), Err(EgressProxyError::InvalidRequest(_))));
     assert!(String::from_utf8(r5).unwrap().starts_with("HTTP/1.1 400 Bad Request\r\n"));
 
+    // 5b. Reject chunk extension containing bare LF or bare CR -> 400 Bad Request (smuggling defense).
+    for (path, bad_chunk_body) in [
+        (
+            "/bad-chunk-ext-lf",
+            b"5;ext=foo\nbar\r\nhello\r\n0\r\n\r\n".as_slice(),
+        ),
+        (
+            "/bad-chunk-ext-cr",
+            b"5;ext=foo\rbar\r\nhello\r\n0\r\n\r\n".as_slice(),
+        ),
+    ] {
+        let (mut c_ext, s_ext) = tokio::io::duplex(4096);
+        let p_ext = Arc::clone(&proxy);
+        let t_ext = tokio::spawn(async move { p_ext.handle_stream(s_ext).await });
+        let mut req_bytes = format!(
+            "POST {path} HTTP/1.1\r\n\
+             Host: post.example.com\r\n\
+             Transfer-Encoding: chunked\r\n\r\n"
+        )
+        .into_bytes();
+        req_bytes.extend_from_slice(bad_chunk_body);
+        c_ext.write_all(&req_bytes).await.unwrap();
+        let mut r_ext = Vec::new();
+        c_ext.read_to_end(&mut r_ext).await.unwrap();
+        assert!(
+            matches!(t_ext.await.unwrap(), Err(EgressProxyError::InvalidRequest(_))),
+            "expected InvalidRequest for {path}"
+        );
+        assert!(
+            String::from_utf8(r_ext)
+                .unwrap()
+                .starts_with("HTTP/1.1 400 Bad Request\r\n"),
+            "expected 400 Bad Request for {path}"
+        );
+    }
+
     // 6. Stalled HTTP POST body times out with bounded http_body_timeout.
     let (mut c6, s6) = tokio::io::duplex(4096);
     let p6 = Arc::clone(&proxy);

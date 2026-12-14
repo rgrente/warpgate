@@ -1459,9 +1459,20 @@ async fn chromium_seccomp_bpf_enforced_in_child_blocks_af_vsock() {
     use std::os::unix::process::CommandExt;
 
     let bpf = warpgate_rbi_broker::build_chromium_seccomp_bpf();
-    assert_eq!(bpf.len(), 16);
+    assert_eq!(bpf.len(), warpgate_rbi_broker::CHROMIUM_SECCOMP_BPF_LEN);
 
     // Unprivileged processes can install PR_SET_NO_NEW_PRIVS + SECCOMP_MODE_FILTER in pre_exec.
+    let x32_check = if cfg!(target_arch = "x86_64") {
+        concat!(
+            "# 4. x32 ABI syscall (nr >= 0x4000_0000) must fail with EPERM\n",
+            "rc_x32 = libc_cdll.syscall(0x40000000 | {sys_getpid})\n",
+            "if rc_x32 != -1 or ctypes.get_errno() != errno.EPERM:\n",
+            "    sys.exit(5)\n",
+        )
+        .replace("{sys_getpid}", &libc::SYS_getpid.to_string())
+    } else {
+        String::new()
+    };
     let mut cmd = std::process::Command::new("/usr/bin/python3");
     cmd.args([
         "-c",
@@ -1484,9 +1495,11 @@ async fn chromium_seccomp_bpf_enforced_in_child_blocks_af_vsock() {
             "{sys_io_uring_setup}, 0, 0)\n",
             "if rc != -1 or ctypes.get_errno() != errno.EPERM:\n",
             "    sys.exit(4)\n",
+            "{x32_check}",
             "sys.exit(0)\n",
         )
-        .replace("{sys_io_uring_setup}", &libc::SYS_io_uring_setup.to_string()),
+        .replace("{sys_io_uring_setup}", &libc::SYS_io_uring_setup.to_string())
+        .replace("{x32_check}", &x32_check),
     ]);
     #[allow(unsafe_code)]
     unsafe {
