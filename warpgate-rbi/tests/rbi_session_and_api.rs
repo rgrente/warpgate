@@ -3857,3 +3857,1073 @@ async fn manager_h264_outbox_saturation_and_cursor_eviction_preserve_gop_integri
 
     session.abort();
 }
+
+// ---------------------------------------------------------------------------
+// Remote RBI Broker (QUIC+mTLS): multiplexed 0x01/0x02/0x03 & BrokerPool
+// ---------------------------------------------------------------------------
+
+struct RemoteBrokerTestPki {
+    ca_cert_pem: Vec<u8>,
+    server_cert_pem: Vec<u8>,
+    server_key_pem: Vec<u8>,
+    rogue_server_cert_pem: Vec<u8>,
+    rogue_server_key_pem: Vec<u8>,
+    client_cert_pem: Vec<u8>,
+    client_key_pem: Vec<u8>,
+}
+
+impl RemoteBrokerTestPki {
+    fn generate(server_name: &str) -> Self {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DistinguishedName, DnType,
+            ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose,
+        };
+
+        let make_ca = |cn: &str| {
+            let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+            let mut params = CertificateParams::new(Vec::new()).unwrap();
+            let mut dn = DistinguishedName::new();
+            dn.push(DnType::CommonName, cn);
+            params.distinguished_name = dn;
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+            let cert = params.self_signed(&key).unwrap();
+            let pem = cert.pem().into_bytes();
+            let issuer = Issuer::new(params, key);
+            (pem, issuer)
+        };
+
+        let (ca_cert_pem, ca_issuer) = make_ca("Warpgate RBI Remote Test CA");
+        let (_rogue_ca_pem, rogue_issuer) = make_ca("Rogue Worker CA");
+
+        let sign_leaf = |cn: &str,
+                         sans: Vec<String>,
+                         eku: ExtendedKeyUsagePurpose,
+                         issuer: &Issuer<'_, KeyPair>| {
+            let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+            let mut params = CertificateParams::new(sans).unwrap();
+            let mut dn = DistinguishedName::new();
+            dn.push(DnType::CommonName, cn);
+            params.distinguished_name = dn;
+            params.is_ca = IsCa::NoCa;
+            params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+            params.extended_key_usages = vec![eku];
+            let cert = params.signed_by(&key, issuer).unwrap();
+            (cert.pem().into_bytes(), key.serialize_pem().into_bytes())
+        };
+
+        let (server_cert_pem, server_key_pem) = sign_leaf(
+            server_name,
+            vec![server_name.to_owned()],
+            ExtendedKeyUsagePurpose::ServerAuth,
+            &ca_issuer,
+        );
+        let (rogue_server_cert_pem, rogue_server_key_pem) = sign_leaf(
+            server_name,
+            vec![server_name.to_owned()],
+            ExtendedKeyUsagePurpose::ServerAuth,
+            &rogue_issuer,
+        );
+        let (client_cert_pem, client_key_pem) = sign_leaf(
+            "warpgate-gateway.local",
+            vec!["warpgate-gateway.local".to_owned()],
+            ExtendedKeyUsagePurpose::ClientAuth,
+            &ca_issuer,
+        );
+
+        Self {
+            ca_cert_pem,
+            server_cert_pem,
+            server_key_pem,
+            rogue_server_cert_pem,
+            rogue_server_key_pem,
+            client_cert_pem,
+            client_key_pem,
+        }
+    }
+}
+
+#[tokio::test]
+async fn remote_quic_multiplexes_control_cdp_pipe_and_egress_tunnel_back_over_single_connection() {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::path::PathBuf;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+    use warpgate_rbi::{
+        DnsResolver, EgressPolicy, EgressProxy, EgressProxyError, RemoteBrokerEndpointConfig,
+        RemoteQuicBrokerClient, UpstreamConnector, build_guest_session_config,
+        perform_guest_handshake_on_stream,
+    };
+    use warpgate_rbi_broker::{
+        BrokerConfig, BrokerService, CgroupManager, DEFAULT_HEARTBEAT_TTL, DEFAULT_SOCKET_MODE,
+        GuestHandshakeAck, GuestSessionConfig, MockContainerRuntime, PeerAuthPolicy,
+        RemoteQuicBrokerListener, RemoteQuicTlsConfig, SessionProfile, read_frame, write_frame,
+    };
+
+    struct StaticDnsResolver {
+        records: HashMap<String, Vec<IpAddr>>,
+    }
+
+    #[async_trait]
+    impl DnsResolver for StaticDnsResolver {
+        async fn resolve(&self, host: &str, _port: u16) -> Result<Vec<IpAddr>, EgressProxyError> {
+            self.records
+                .get(&host.to_ascii_lowercase())
+                .cloned()
+                .ok_or_else(|| EgressProxyError::DnsResolutionFailed {
+                    host: host.to_owned(),
+                    message: "no static test record".to_owned(),
+                })
+        }
+    }
+
+    struct StaticRedirectConnector {
+        target_pinned: SocketAddr,
+        local_upstream: SocketAddr,
+    }
+
+    #[async_trait]
+    impl UpstreamConnector for StaticRedirectConnector {
+        async fn connect(&self, addr: SocketAddr) -> std::io::Result<TcpStream> {
+            assert_eq!(
+                addr, self.target_pinned,
+                "EgressProxy must connect to pinned public IP"
+            );
+            TcpStream::connect(self.local_upstream).await
+        }
+    }
+
+    // 1. Local mock HTTP upstream representing `http://app.internal` (pinned to 203.0.113.10:80).
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let upstream_task = tokio::spawn(async move {
+        let (mut stream, _) = upstream_listener.accept().await.unwrap();
+        let mut req_buf = [0u8; 1024];
+        let n = stream.read(&mut req_buf).await.unwrap();
+        let req_text = String::from_utf8_lossy(&req_buf[..n]);
+        assert!(
+            req_text.contains("GET /hello HTTP/1.1"),
+            "unexpected upstream request: {req_text}"
+        );
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\nConnection: close\r\n\r\nhello-from-target")
+            .await
+            .unwrap();
+        let _ = stream.shutdown().await;
+    });
+
+    // 2. Start remote QUIC+mTLS broker listener on localhost.
+    let pki = RemoteBrokerTestPki::generate("worker-mux.local");
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cgroup = CgroupManager::new(tmp.path().join("cgroups"));
+    let runtime = Arc::new(MockContainerRuntime::new());
+    let broker_cfg = BrokerConfig {
+        socket_path: tmp.path().join("broker.sock"),
+        socket_mode: DEFAULT_SOCKET_MODE,
+        peer_auth: PeerAuthPolicy::allow_uids(vec![0]),
+        vsock_dir: tmp.path().join("vsock"),
+        max_lease_ttl: Duration::from_secs(3600),
+        heartbeat_ttl: DEFAULT_HEARTBEAT_TTL,
+        reconcile_interval: Duration::from_secs(60),
+        max_sessions: 8,
+        warm_pool_size: 0,
+    };
+    let service = Arc::new(BrokerService::new(broker_cfg, cgroup, runtime));
+    let tls_cfg = RemoteQuicTlsConfig::from_pem_bytes(
+        pki.server_cert_pem.clone(),
+        pki.server_key_pem.clone(),
+        pki.ca_cert_pem.clone(),
+    );
+    let listener = RemoteQuicBrokerListener::bind(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        &tls_cfg,
+        Arc::clone(&service),
+    )
+    .unwrap();
+    let broker_addr = listener.local_addr();
+    let server_handle = listener.start_background();
+
+    // 3. Build Warpgate RemoteQuicBrokerClient and establish a single QUIC+mTLS connection.
+    let client_cfg = RemoteBrokerEndpointConfig {
+        name: "worker-mux".to_owned(),
+        addr: broker_addr,
+        server_name: "worker-mux.local".to_owned(),
+        ca_cert_pem: pki.ca_cert_pem.clone(),
+        client_cert_pem: pki.client_cert_pem.clone(),
+        client_key_pem: pki.client_key_pem.clone(),
+        management_ips: Vec::new(),
+    };
+    let client = Arc::new(RemoteQuicBrokerClient::new(client_cfg).unwrap());
+    let initial_conn = client.connect().await.unwrap();
+    let single_conn_id = initial_conn.stable_id();
+
+    // 4. Register Warpgate-resident EgressProxy for `session_id` (allows `http://app.internal`, denies `evil.example`).
+    let session_id = Uuid::new_v4();
+    let target_opts = TargetRemoteBrowserOptions {
+        url: "http://app.internal/".to_owned(),
+        allowed_origins: Vec::new(),
+        allow_private_egress: false,
+        tls: Tls::default(),
+        transfer_policy: RemoteBrowserTransferPolicy::default(),
+        session_limits: RemoteBrowserSessionLimits::default(),
+    };
+    let meta = SessionMetadata {
+        session_id: TargetSessionId(session_id),
+        user_id: UserId(Uuid::new_v4()),
+        target_id: TargetId(Uuid::new_v4()),
+        target_name: "remote-mux-app".to_owned(),
+    };
+    let policy = EgressPolicy::from_target_options(&target_opts, meta).unwrap();
+    let mut records = HashMap::new();
+    records.insert(
+        "app.internal".to_owned(),
+        vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))],
+    );
+    records.insert(
+        "evil.example".to_owned(),
+        vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 20))],
+    );
+    let proxy = Arc::new(
+        EgressProxy::with_resolver_and_connector(
+            policy,
+            Arc::new(StaticDnsResolver { records }),
+            Arc::new(StaticRedirectConnector {
+                target_pinned: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), 80),
+                local_upstream: upstream_addr,
+            }),
+        )
+        .unwrap(),
+    );
+    client.register_session_egress(session_id, proxy);
+
+    // 5. Stream 0x01 (Control/Heartbeat): SpawnSession + HeartbeatLease.
+    let spawned = client
+        .spawn_session(session_id, SessionProfile::Standard)
+        .await
+        .unwrap();
+    let cap = client.heartbeat_lease(session_id).await.unwrap();
+    assert_eq!(cap.active_sessions, 1);
+    assert_eq!(cap.max_sessions, 8);
+
+    // 6. Stream 0x02 (CDP Pipe): Mock guest handles single-shot handshake + 2 NUL-delimited CDP frames.
+    let guest_control_path = spawned.vsock_uds_path.clone();
+    if let Some(parent) = guest_control_path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    let _ = std::fs::remove_file(&guest_control_path);
+    let guest_listener = UnixListener::bind(&guest_control_path).unwrap();
+    let guest_task = tokio::spawn(async move {
+        let (mut stream, _) = guest_listener.accept().await.unwrap();
+        let cfg = read_frame::<_, GuestSessionConfig>(&mut stream)
+            .await
+            .unwrap()
+            .expect("expected GuestSessionConfig");
+        assert_eq!(cfg.session_id, session_id);
+        write_frame(
+            &mut stream,
+            &GuestHandshakeAck {
+                session_id,
+                policy_path: PathBuf::from("/tmp/rbi.json"),
+                ca_cert_path: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        // Serve 2 NUL-delimited CDP requests over the same persistent 0x02 stream.
+        for expected_id in [1u64, 2u64] {
+            let mut buf = Vec::new();
+            let mut b = [0u8; 1];
+            loop {
+                stream.read_exact(&mut b).await.unwrap();
+                if b[0] == 0 {
+                    break;
+                }
+                buf.push(b[0]);
+            }
+            let req: Value = serde_json::from_slice(&buf).unwrap();
+            assert_eq!(req["id"].as_u64(), Some(expected_id));
+            let reply = json!({
+                "id": expected_id,
+                "result": { "ok": true, "method": req["method"] }
+            })
+            .to_string();
+            stream.write_all(reply.as_bytes()).await.unwrap();
+            stream.write_all(&[0u8]).await.unwrap();
+            stream.flush().await.unwrap();
+        }
+    });
+
+    let guest_cfg = build_guest_session_config(session_id, &target_opts, (1280, 720), None);
+    let raw_cdp_stream = client.open_cdp_stream(session_id).await.unwrap();
+    let cdp_stream = perform_guest_handshake_on_stream(raw_cdp_stream, &guest_cfg)
+        .await
+        .unwrap();
+    let cdp_transport = NulDelimitedCdpTransport::from_stream(cdp_stream);
+
+    cdp_transport
+        .send(json!({"id": 1, "method": "Target.getTargets"}).to_string())
+        .await
+        .unwrap();
+    let cdp_reply_1: Value =
+        serde_json::from_str(&cdp_transport.recv().await.unwrap().unwrap()).unwrap();
+    assert_eq!(cdp_reply_1["id"], 1);
+    assert_eq!(cdp_reply_1["result"]["method"], "Target.getTargets");
+
+    // 7. Stream 0x03 (Egress Tunnel-Back -> EgressProxy::handle_stream) while 0x02 is still open!
+    let remote_egress_uds = service.remote_egress_uds_path(session_id);
+
+    // 7a. Allowed origin (`http://app.internal/hello`) -> 200 OK from Warpgate EgressProxy.
+    let mut allowed_guest_egress = UnixStream::connect(&remote_egress_uds).await.unwrap();
+    allowed_guest_egress
+        .write_all(b"GET http://app.internal/hello HTTP/1.1\r\nHost: app.internal\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut allowed_resp = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        allowed_guest_egress.read_to_end(&mut allowed_resp),
+    )
+    .await
+    .expect("allowed 0x03 egress tunnel timed out")
+    .unwrap();
+    let allowed_text = String::from_utf8_lossy(&allowed_resp);
+    assert!(
+        allowed_text.starts_with("HTTP/1.1 200 OK") && allowed_text.contains("hello-from-target"),
+        "expected 200 OK with target body via 0x03 egress tunnel, got: {allowed_text}"
+    );
+
+    // 7b. Disallowed origin (`http://evil.example/steal`) -> 403 Forbidden from Warpgate EgressProxy.
+    let mut blocked_guest_egress = UnixStream::connect(&remote_egress_uds).await.unwrap();
+    blocked_guest_egress
+        .write_all(b"GET http://evil.example/steal HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut blocked_resp = Vec::new();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        blocked_guest_egress.read_to_end(&mut blocked_resp),
+    )
+    .await
+    .expect("blocked 0x03 egress tunnel timed out")
+    .unwrap();
+    let blocked_text = String::from_utf8_lossy(&blocked_resp);
+    assert!(
+        blocked_text.starts_with("HTTP/1.1 403"),
+        "expected 403 Forbidden for disallowed origin over 0x03 egress tunnel, got: {blocked_text}"
+    );
+
+    // 8. Continue using 0x01 Heartbeat AND the same open 0x02 CDP pipe on the SAME QUIC connection.
+    let cap2 = client.heartbeat_lease(session_id).await.unwrap();
+    assert_eq!(cap2.active_sessions, 1);
+
+    cdp_transport
+        .send(json!({"id": 2, "method": "Page.reload"}).to_string())
+        .await
+        .unwrap();
+    let cdp_reply_2: Value =
+        serde_json::from_str(&cdp_transport.recv().await.unwrap().unwrap()).unwrap();
+    assert_eq!(cdp_reply_2["id"], 2);
+    assert_eq!(cdp_reply_2["result"]["method"], "Page.reload");
+
+    // Verify all 0x01, 0x02, and 0x03 streams ran over the single QUIC+mTLS connection.
+    assert_eq!(client.connect().await.unwrap().stable_id(), single_conn_id);
+
+    guest_task.await.unwrap();
+    upstream_task.await.unwrap();
+    let _ = cdp_transport.close().await;
+    client.destroy_session(session_id).await.unwrap();
+    client.unregister_session_egress(session_id);
+    client.shutdown().await;
+    server_handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn broker_pool_selects_least_loaded_healthy_worker_over_quic_mtls() {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use warpgate_rbi::{BrokerPool, BrokerTransport, RemoteBrokerEndpointConfig};
+    use warpgate_rbi_broker::{
+        BrokerConfig, BrokerError, BrokerService, CgroupManager, DEFAULT_HEARTBEAT_TTL,
+        DEFAULT_SOCKET_MODE, MockContainerRuntime, PeerAuthPolicy, RemoteQuicBrokerListener,
+        RemoteQuicTlsConfig, SessionProfile,
+    };
+
+    let pki = RemoteBrokerTestPki::generate("worker-pool.local");
+
+    let start_worker = |max_sessions: usize, use_rogue_cert: bool| {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cgroup = CgroupManager::new(tmp.path().join("cgroups"));
+        let runtime = Arc::new(MockContainerRuntime::new());
+        let cfg = BrokerConfig {
+            socket_path: tmp.path().join("broker.sock"),
+            socket_mode: DEFAULT_SOCKET_MODE,
+            peer_auth: PeerAuthPolicy::allow_uids(vec![0]),
+            vsock_dir: tmp.path().join("vsock"),
+            max_lease_ttl: Duration::from_secs(3600),
+            heartbeat_ttl: DEFAULT_HEARTBEAT_TTL,
+            reconcile_interval: Duration::from_secs(60),
+            max_sessions,
+            warm_pool_size: 0,
+        };
+        let service = Arc::new(BrokerService::new(cfg, cgroup, runtime));
+        let (cert, key) = if use_rogue_cert {
+            (
+                pki.rogue_server_cert_pem.clone(),
+                pki.rogue_server_key_pem.clone(),
+            )
+        } else {
+            (pki.server_cert_pem.clone(), pki.server_key_pem.clone())
+        };
+        let tls_cfg = RemoteQuicTlsConfig::from_pem_bytes(cert, key, pki.ca_cert_pem.clone());
+        let listener = RemoteQuicBrokerListener::bind(
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            &tls_cfg,
+            Arc::clone(&service),
+        )
+        .unwrap();
+        let addr = listener.local_addr();
+        let handle = listener.start_background();
+        (tmp, service, addr, handle)
+    };
+
+    // Worker A: unhealthy (untrusted server cert -> immediate mTLS verification failure).
+    let (_tmp_a, _svc_a, addr_a, handle_a) = start_worker(8, true);
+    // Worker B: saturated (1/1 active sessions, 0 available).
+    let (_tmp_b, svc_b, addr_b, handle_b) = start_worker(1, false);
+    svc_b
+        .spawn_session(Uuid::new_v4(), SessionProfile::Standard)
+        .await
+        .unwrap();
+    // Worker C: moderately loaded (2/4 active sessions, 2 available).
+    let (_tmp_c, svc_c, addr_c, handle_c) = start_worker(4, false);
+    for _ in 0..2 {
+        svc_c
+            .spawn_session(Uuid::new_v4(), SessionProfile::Standard)
+            .await
+            .unwrap();
+    }
+    // Worker D: least loaded (0/4 active sessions, 4 available).
+    let (_tmp_d, svc_d, addr_d, handle_d) = start_worker(4, false);
+
+    let make_transport = |name: &str, addr: SocketAddr, extra_mgmt: Vec<IpAddr>| {
+        BrokerTransport::RemoteQuicMtls(RemoteBrokerEndpointConfig {
+            name: name.to_owned(),
+            addr,
+            server_name: "worker-pool.local".to_owned(),
+            ca_cert_pem: pki.ca_cert_pem.clone(),
+            client_cert_pem: pki.client_cert_pem.clone(),
+            client_key_pem: pki.client_key_pem.clone(),
+            management_ips: extra_mgmt,
+        })
+    };
+
+    let extra_mgmt_ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42));
+    let pool = BrokerPool::from_transports(vec![
+        make_transport("worker-a-unhealthy", addr_a, Vec::new()),
+        make_transport("worker-b-saturated", addr_b, Vec::new()),
+        make_transport("worker-c-moderate", addr_c, Vec::new()),
+        make_transport("worker-d-least-loaded", addr_d, vec![extra_mgmt_ip]),
+    ])
+    .unwrap();
+
+    // Management IPs from all remote workers must be aggregated for ip_filter SSRF protection.
+    let mgmt_ips = pool.all_management_ips();
+    assert!(mgmt_ips.contains(&IpAddr::V4(Ipv4Addr::LOCALHOST)));
+    assert!(mgmt_ips.contains(&extra_mgmt_ip));
+
+    // 1. Pool must skip unhealthy worker A and saturated worker B, picking least-loaded worker D (4 avail vs C's 2).
+    let picked_1 = pool.select_healthy_worker().await.unwrap();
+    assert!(
+        picked_1.label().contains("worker-d-least-loaded"),
+        "expected worker-d-least-loaded (0/4), got {}",
+        picked_1.label()
+    );
+
+    // 2. Load worker D to 3/4 (1 avail) so worker C (2/4 -> 2 avail) becomes least-loaded.
+    for _ in 0..3 {
+        svc_d
+            .spawn_session(Uuid::new_v4(), SessionProfile::Standard)
+            .await
+            .unwrap();
+    }
+    let picked_2 = pool.select_healthy_worker().await.unwrap();
+    assert!(
+        picked_2.label().contains("worker-c-moderate"),
+        "expected worker-c-moderate (2/4) after worker-d reached 3/4, got {}",
+        picked_2.label()
+    );
+
+    // 3. Saturate remaining healthy workers (C -> 4/4, D -> 4/4) -> pool reports no available worker.
+    for _ in 0..2 {
+        svc_c
+            .spawn_session(Uuid::new_v4(), SessionProfile::Standard)
+            .await
+            .unwrap();
+    }
+    svc_d
+        .spawn_session(Uuid::new_v4(), SessionProfile::Standard)
+        .await
+        .unwrap();
+    let err = pool
+        .select_healthy_worker()
+        .await
+        .expect_err("all workers unhealthy or saturated must return an error");
+    assert!(
+        matches!(err, BrokerError::Runtime(_)),
+        "expected BrokerError::Runtime when no healthy worker has capacity, got {err:?}"
+    );
+
+    pool.shutdown().await;
+    handle_a.shutdown().await;
+    handle_b.shutdown().await;
+    handle_c.shutdown().await;
+    handle_d.shutdown().await;
+}
+
+#[tokio::test]
+async fn remote_quic_media_tunnel_is_single_shot_and_closes_receiver_for_wrbi_v1_fallback() {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use tokio::io::AsyncReadExt;
+    use warpgate_rbi::{RemoteBrokerEndpointConfig, RemoteQuicBrokerClient};
+    use warpgate_rbi_broker::{
+        BrokerConfig, BrokerService, CgroupManager, DEFAULT_HEARTBEAT_TTL, DEFAULT_SOCKET_MODE,
+        GuestMediaAuFrame, MockContainerRuntime, PeerAuthPolicy, RemoteQuicBrokerListener,
+        RemoteQuicTlsConfig, SessionProfile, write_media_au_frame,
+    };
+
+    let pki = RemoteBrokerTestPki::generate("worker-media.local");
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cgroup = CgroupManager::new(tmp.path().join("cgroups"));
+    let runtime = Arc::new(MockContainerRuntime::new());
+    let broker_cfg = BrokerConfig {
+        socket_path: tmp.path().join("broker.sock"),
+        socket_mode: DEFAULT_SOCKET_MODE,
+        peer_auth: PeerAuthPolicy::allow_uids(vec![0]),
+        vsock_dir: tmp.path().join("vsock"),
+        max_lease_ttl: Duration::from_secs(3600),
+        heartbeat_ttl: DEFAULT_HEARTBEAT_TTL,
+        reconcile_interval: Duration::from_secs(60),
+        max_sessions: 4,
+        warm_pool_size: 0,
+    };
+    let service = Arc::new(BrokerService::new(broker_cfg, cgroup, runtime));
+    let tls_cfg = RemoteQuicTlsConfig::from_pem_bytes(
+        pki.server_cert_pem.clone(),
+        pki.server_key_pem.clone(),
+        pki.ca_cert_pem.clone(),
+    );
+    let listener = RemoteQuicBrokerListener::bind(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        &tls_cfg,
+        Arc::clone(&service),
+    )
+    .unwrap();
+    let broker_addr = listener.local_addr();
+    let server_handle = listener.start_background();
+
+    let client_cfg = RemoteBrokerEndpointConfig {
+        name: "worker-media".to_owned(),
+        addr: broker_addr,
+        server_name: "worker-media.local".to_owned(),
+        ca_cert_pem: pki.ca_cert_pem.clone(),
+        client_cert_pem: pki.client_cert_pem.clone(),
+        client_key_pem: pki.client_key_pem.clone(),
+        management_ips: Vec::new(),
+    };
+    let client = Arc::new(RemoteQuicBrokerClient::new(client_cfg).unwrap());
+    let session_id = Uuid::new_v4();
+    let mut media_rx = client.register_session_media(session_id);
+    client
+        .spawn_session(session_id, SessionProfile::Standard)
+        .await
+        .unwrap();
+
+    // 1. First 0x04 MediaTunnel claims the session and delivers H.264 Access Units.
+    let (mut primary_guest, primary_broker_side) = tokio::io::duplex(4096);
+    let primary_task = service
+        .tunnel_media_stream(session_id, primary_broker_side)
+        .await
+        .unwrap();
+
+    let au_1 = GuestMediaAuFrame {
+        width: 1280,
+        height: 720,
+        timestamp_ms: 100,
+        annex_b: vec![0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x65, 0x88],
+    };
+    write_media_au_frame(&mut primary_guest, &au_1)
+        .await
+        .unwrap();
+    let received_1 = tokio::time::timeout(Duration::from_secs(3), media_rx.recv())
+        .await
+        .expect("timed out waiting for first 0x04 H.264 AU")
+        .expect("media_rx closed prematurely");
+    assert_eq!(received_1.timestamp_ms, 100);
+    assert_eq!(received_1.annex_b, au_1.annex_b);
+
+    // 2. Duplicate 0x04 MediaTunnel for the same session MUST be rejected (single-shot claim).
+    let (mut dup_guest, dup_broker_side) = tokio::io::duplex(4096);
+    let dup_task = service
+        .tunnel_media_stream(session_id, dup_broker_side)
+        .await
+        .unwrap();
+    let au_dup = GuestMediaAuFrame {
+        width: 1280,
+        height: 720,
+        timestamp_ms: 999,
+        annex_b: vec![0, 0, 0, 1, 0x65, 0x99],
+    };
+    let _ = write_media_au_frame(&mut dup_guest, &au_dup).await;
+    // Warpgate resets the duplicate 0x04 stream so the broker tunnel task exits promptly.
+    tokio::time::timeout(Duration::from_secs(3), dup_task)
+        .await
+        .expect("duplicate 0x04 media tunnel should be rejected and terminate promptly")
+        .unwrap();
+    let mut drain = [0u8; 16];
+    let dup_eof = tokio::time::timeout(Duration::from_secs(2), dup_guest.read(&mut drain))
+        .await
+        .expect("duplicate guest stream should reach EOF")
+        .unwrap();
+    assert_eq!(dup_eof, 0);
+
+    // Primary 0x04 stream still delivers frames unaffected, and the rejected frame (999) never arrived.
+    let au_2 = GuestMediaAuFrame {
+        width: 1280,
+        height: 720,
+        timestamp_ms: 200,
+        annex_b: vec![0, 0, 0, 1, 0x41, 0x9A],
+    };
+    write_media_au_frame(&mut primary_guest, &au_2)
+        .await
+        .unwrap();
+    let received_2 = tokio::time::timeout(Duration::from_secs(3), media_rx.recv())
+        .await
+        .expect("timed out waiting for second 0x04 H.264 AU")
+        .expect("media_rx should remain open while primary 0x04 is active");
+    assert_eq!(received_2.timestamp_ms, 200);
+
+    // 3. Closing the sole 0x04 stream drops the only mpsc::Sender so `media_rx.recv()` returns None
+    //    (triggering automatic WRBI v1 CDP screencast fallback in `manager.rs`).
+    drop(primary_guest);
+    tokio::time::timeout(Duration::from_secs(3), primary_task)
+        .await
+        .expect("primary 0x04 tunnel task should finish after guest closes")
+        .unwrap();
+    let fallback_eof = tokio::time::timeout(Duration::from_secs(3), media_rx.recv())
+        .await
+        .expect("closing 0x04 must drop sole sender so media_rx resolves to None");
+    assert!(
+        fallback_eof.is_none(),
+        "expected media_rx to close (None) for WRBI v1 fallback, got {fallback_eof:?}"
+    );
+
+    client.destroy_session(session_id).await.unwrap();
+    client.shutdown().await;
+    server_handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn remote_quic_reconnect_restores_egress_tunnel_and_kernel_egress_router_after_heartbeat() {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream, UnixStream};
+    use warpgate_rbi::{
+        DnsResolver, EgressPolicy, EgressProxy, EgressProxyError, RemoteBrokerEndpointConfig,
+        RemoteQuicBrokerClient, UpstreamConnector,
+    };
+    use warpgate_rbi_broker::{
+        BrokerConfig, BrokerService, CgroupManager, DEFAULT_HEARTBEAT_TTL, DEFAULT_SOCKET_MODE,
+        KernelEgressRouter, MockContainerRuntime, PeerAuthPolicy, RemoteQuicBrokerListener,
+        RemoteQuicTlsConfig, SessionProfile,
+    };
+
+    struct StaticDnsResolver {
+        records: HashMap<String, Vec<IpAddr>>,
+    }
+
+    #[async_trait]
+    impl DnsResolver for StaticDnsResolver {
+        async fn resolve(&self, host: &str, _port: u16) -> Result<Vec<IpAddr>, EgressProxyError> {
+            self.records
+                .get(&host.to_ascii_lowercase())
+                .cloned()
+                .ok_or_else(|| EgressProxyError::DnsResolutionFailed {
+                    host: host.to_owned(),
+                    message: "no static test record".to_owned(),
+                })
+        }
+    }
+
+    struct StaticRedirectConnector {
+        target_pinned: SocketAddr,
+        local_upstream: SocketAddr,
+    }
+
+    #[async_trait]
+    impl UpstreamConnector for StaticRedirectConnector {
+        async fn connect(&self, addr: SocketAddr) -> std::io::Result<TcpStream> {
+            assert_eq!(addr, self.target_pinned);
+            TcpStream::connect(self.local_upstream).await
+        }
+    }
+
+    // Local mock HTTP upstream serving requests before and after QUIC reconnect.
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let upstream_task = tokio::spawn(async move {
+        for _ in 0..3 {
+            let (mut stream, _) = upstream_listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let n = stream.read(&mut req_buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&req_buf[..n]);
+            let body = if req_text.contains("/before") {
+                "before-reconnect"
+            } else if req_text.contains("/after-uds") {
+                "after-reconnect-uds"
+            } else {
+                "after-reconnect-router"
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+            let _ = stream.shutdown().await;
+        }
+    });
+
+    let pki = RemoteBrokerTestPki::generate("worker-reconnect.local");
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cgroup = CgroupManager::new(tmp.path().join("cgroups"));
+    let runtime = Arc::new(MockContainerRuntime::new());
+    let broker_cfg = BrokerConfig {
+        socket_path: tmp.path().join("broker.sock"),
+        socket_mode: DEFAULT_SOCKET_MODE,
+        peer_auth: PeerAuthPolicy::allow_uids(vec![0]),
+        vsock_dir: tmp.path().join("vsock"),
+        max_lease_ttl: Duration::from_secs(3600),
+        heartbeat_ttl: DEFAULT_HEARTBEAT_TTL,
+        reconcile_interval: Duration::from_secs(60),
+        max_sessions: 4,
+        warm_pool_size: 0,
+    };
+    let service = Arc::new(BrokerService::new(broker_cfg, cgroup, runtime));
+    let tls_cfg = RemoteQuicTlsConfig::from_pem_bytes(
+        pki.server_cert_pem.clone(),
+        pki.server_key_pem.clone(),
+        pki.ca_cert_pem.clone(),
+    );
+    let listener = RemoteQuicBrokerListener::bind(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        &tls_cfg,
+        Arc::clone(&service),
+    )
+    .unwrap();
+    let broker_addr = listener.local_addr();
+    let server_handle = listener.start_background();
+
+    let client_cfg = RemoteBrokerEndpointConfig {
+        name: "worker-reconnect".to_owned(),
+        addr: broker_addr,
+        server_name: "worker-reconnect.local".to_owned(),
+        ca_cert_pem: pki.ca_cert_pem.clone(),
+        client_cert_pem: pki.client_cert_pem.clone(),
+        client_key_pem: pki.client_key_pem.clone(),
+        management_ips: Vec::new(),
+    };
+    let client = Arc::new(RemoteQuicBrokerClient::new(client_cfg).unwrap());
+    let conn1 = client.connect().await.unwrap();
+    let conn1_id = conn1.stable_id();
+
+    let session_id = Uuid::new_v4();
+    let target_opts = TargetRemoteBrowserOptions {
+        url: "http://app.internal/".to_owned(),
+        allowed_origins: Vec::new(),
+        allow_private_egress: false,
+        tls: Tls::default(),
+        transfer_policy: RemoteBrowserTransferPolicy::default(),
+        session_limits: RemoteBrowserSessionLimits::default(),
+    };
+    let meta = SessionMetadata {
+        session_id: TargetSessionId(session_id),
+        user_id: UserId(Uuid::new_v4()),
+        target_id: TargetId(Uuid::new_v4()),
+        target_name: "reconnect-app".to_owned(),
+    };
+    let policy = EgressPolicy::from_target_options(&target_opts, meta).unwrap();
+    let mut records = HashMap::new();
+    records.insert(
+        "app.internal".to_owned(),
+        vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))],
+    );
+    let proxy = Arc::new(
+        EgressProxy::with_resolver_and_connector(
+            policy,
+            Arc::new(StaticDnsResolver { records }),
+            Arc::new(StaticRedirectConnector {
+                target_pinned: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)), 80),
+                local_upstream: upstream_addr,
+            }),
+        )
+        .unwrap(),
+    );
+    client.register_session_egress(session_id, proxy.clone());
+
+    client
+        .spawn_session(session_id, SessionProfile::Standard)
+        .await
+        .unwrap();
+    let remote_egress_uds = service.remote_egress_uds_path(session_id);
+
+    // 1. Egress 0x03 works over initial QUIC connection (conn1).
+    let mut s1 = UnixStream::connect(&remote_egress_uds).await.unwrap();
+    s1.write_all(b"GET http://app.internal/before HTTP/1.1\r\nHost: app.internal\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp1 = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), s1.read_to_end(&mut resp1))
+        .await
+        .expect("0x03 egress before reconnect timed out")
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&resp1).contains("before-reconnect"),
+        "expected before-reconnect body, got: {}",
+        String::from_utf8_lossy(&resp1)
+    );
+
+    // 2. Drop conn1 (simulating transient QUIC link loss < 90s) and reconnect via HeartbeatLease.
+    conn1.close(1u32.into(), b"simulated network drop");
+    assert!(conn1.close_reason().is_some());
+
+    let cap = client.heartbeat_lease(session_id).await.unwrap();
+    assert_eq!(cap.active_sessions, 1);
+    let conn2 = client.connect().await.unwrap();
+    assert_ne!(
+        conn2.stable_id(),
+        conn1_id,
+        "client must have established a fresh QUIC connection after conn1 closed"
+    );
+
+    // 3. Egress 0x03 through the SAME remote egress UDS bridge seamlessly uses conn2!
+    let mut s2 = UnixStream::connect(&remote_egress_uds).await.unwrap();
+    s2.write_all(b"GET http://app.internal/after-uds HTTP/1.1\r\nHost: app.internal\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp2 = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), s2.read_to_end(&mut resp2))
+        .await
+        .expect("0x03 egress after reconnect timed out")
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&resp2).contains("after-reconnect-uds"),
+        "expected after-reconnect-uds body over reconnected QUIC link, got: {}",
+        String::from_utf8_lossy(&resp2)
+    );
+
+    // 4. Verify `KernelEgressRouter` with shared `RwLock<quinn::Connection>` also tunnels over a
+    //    swapped/reconnected server-side QUIC connection without re-registering the CID route.
+    let raw_server_cfg = tls_cfg.build_server_config().unwrap();
+    let raw_ep = quinn::Endpoint::server(
+        raw_server_cfg,
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+    )
+    .unwrap();
+    let raw_addr = raw_ep.local_addr().unwrap();
+    let raw_client = Arc::new(
+        RemoteQuicBrokerClient::new(RemoteBrokerEndpointConfig {
+            name: "worker-router-test".to_owned(),
+            addr: raw_addr,
+            server_name: "worker-reconnect.local".to_owned(),
+            ca_cert_pem: pki.ca_cert_pem.clone(),
+            client_cert_pem: pki.client_cert_pem.clone(),
+            client_key_pem: pki.client_key_pem.clone(),
+            management_ips: Vec::new(),
+        })
+        .unwrap(),
+    );
+    raw_client.register_session_egress(session_id, proxy);
+
+    let accept_pair = tokio::spawn({
+        let raw_ep = raw_ep.clone();
+        async move {
+            let s_conn1 = raw_ep.accept().await.unwrap().await.unwrap();
+            let s_conn2 = raw_ep.accept().await.unwrap().await.unwrap();
+            (s_conn1, s_conn2)
+        }
+    });
+
+    let c_conn1 = raw_client.connect().await.unwrap();
+    c_conn1.close(1u32.into(), b"drop first router link");
+    let _c_conn2 = raw_client.connect().await.unwrap();
+    let (s_conn1, s_conn2) = accept_pair.await.unwrap();
+
+    let shared_router_conn = Arc::new(std::sync::RwLock::new(s_conn1));
+    let router = KernelEgressRouter::new(4);
+    router.register_remote_quic(42, session_id, Arc::clone(&shared_router_conn));
+
+    // Propagate reconnected server connection into the shared RwLock (as heartbeat_lease_with_conn does).
+    *shared_router_conn.write().unwrap() = s_conn2;
+
+    let (mut guest_side, router_side) = tokio::io::duplex(4096);
+    let dispatch_task = router.dispatch_stream(42, router_side).unwrap();
+    guest_side
+        .write_all(b"GET http://app.internal/after-router HTTP/1.1\r\nHost: app.internal\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut resp3 = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), guest_side.read_to_end(&mut resp3))
+        .await
+        .expect("KernelEgressRouter 0x03 after reconnect timed out")
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&resp3).contains("after-reconnect-router"),
+        "expected after-reconnect-router body via KernelEgressRouter, got: {}",
+        String::from_utf8_lossy(&resp3)
+    );
+    drop(guest_side);
+    tokio::time::timeout(Duration::from_secs(3), dispatch_task)
+        .await
+        .expect("KernelEgressRouter dispatch task should finish after guest closes")
+        .unwrap();
+
+    upstream_task.await.unwrap();
+    raw_client.shutdown().await;
+    raw_ep.close(0u32.into(), b"done");
+    client.destroy_session(session_id).await.unwrap();
+    client.unregister_session_egress(session_id);
+    client.shutdown().await;
+    server_handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn manager_broker_transports_fails_closed_and_remote_client_drop_closes_connection() {
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::net::UnixListener;
+    use warpgate_rbi::{
+        BrokerTransport, RbiClientManager, RbiManagerConfig, RemoteBrokerEndpointConfig,
+        RemoteQuicBrokerClient,
+    };
+    use warpgate_rbi_broker::{
+        BrokerConfig, BrokerError, BrokerService, CgroupManager, DEFAULT_HEARTBEAT_TTL,
+        DEFAULT_SOCKET_MODE, MockContainerRuntime, PeerAuthPolicy, RemoteQuicBrokerListener,
+        RemoteQuicTlsConfig,
+    };
+
+    // 1. LOW-1: Invalid PEM in `broker_transports` MUST fail closed (no silent local UDS fallback).
+    let tmp = tempfile::TempDir::new().unwrap();
+    let local_uds_path = tmp.path().join("local-broker.sock");
+    let local_uds = UnixListener::bind(&local_uds_path).unwrap();
+    let local_uds_hit = Arc::new(AtomicBool::new(false));
+    let hit_flag = Arc::clone(&local_uds_hit);
+    let uds_watcher = tokio::spawn(async move {
+        if local_uds.accept().await.is_ok() {
+            hit_flag.store(true, Ordering::SeqCst);
+        }
+    });
+
+    let bad_cfg = RbiManagerConfig {
+        broker_socket_path: local_uds_path,
+        egress_socket_dir: tmp.path().join("egress"),
+        broker_transports: vec![BrokerTransport::RemoteQuicMtls(RemoteBrokerEndpointConfig {
+            name: "broken-worker".to_owned(),
+            addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9443),
+            server_name: "broken-worker.local".to_owned(),
+            ca_cert_pem: b"not-valid-pem".to_vec(),
+            client_cert_pem: b"not-valid-pem".to_vec(),
+            client_key_pem: b"not-valid-pem".to_vec(),
+            management_ips: Vec::new(),
+        })],
+        ..RbiManagerConfig::default()
+    };
+
+    let try_err = RbiClientManager::try_with_config(bad_cfg.clone())
+        .err()
+        .expect("try_with_config must fail on invalid broker_transports PEM");
+    assert!(
+        matches!(try_err, BrokerError::Transport(_)),
+        "expected BrokerError::Transport from try_with_config, got {try_err:?}"
+    );
+
+    let (_dir, services) = make_test_services().await;
+    let manager = RbiClientManager::with_config(bad_cfg);
+    let user_id = UserId(Uuid::new_v4());
+    let target = make_rbi_target("fail-closed-app", "https://app.internal");
+    let _sid = manager
+        .create_session(
+            &services,
+            make_rbi_auth(user_id, "alice", target),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Wait for background session launch to fail closed and remove the session.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while manager.total_sessions().await > 0 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("fail-closed session should fail and clean up promptly");
+    assert!(
+        !local_uds_hit.load(Ordering::SeqCst),
+        "RbiClientManager::with_config must NOT silently fall back to local UDS"
+    );
+    uds_watcher.abort();
+
+    // 2. LOW-2: Dropping RemoteQuicBrokerClient without explicit shutdown() closes the active
+    //    QUIC connection and aborts acceptor_task immediately (no Arc cycle leak).
+    let pki = RemoteBrokerTestPki::generate("worker-drop.local");
+    let cgroup = CgroupManager::new(tmp.path().join("cgroups"));
+    let runtime = Arc::new(MockContainerRuntime::new());
+    let broker_cfg = BrokerConfig {
+        socket_path: tmp.path().join("broker2.sock"),
+        socket_mode: DEFAULT_SOCKET_MODE,
+        peer_auth: PeerAuthPolicy::allow_uids(vec![0]),
+        vsock_dir: tmp.path().join("vsock"),
+        max_lease_ttl: Duration::from_secs(3600),
+        heartbeat_ttl: DEFAULT_HEARTBEAT_TTL,
+        reconcile_interval: Duration::from_secs(60),
+        max_sessions: 4,
+        warm_pool_size: 0,
+    };
+    let service = Arc::new(BrokerService::new(broker_cfg, cgroup, runtime));
+    let tls_cfg = RemoteQuicTlsConfig::from_pem_bytes(
+        pki.server_cert_pem.clone(),
+        pki.server_key_pem.clone(),
+        pki.ca_cert_pem.clone(),
+    );
+    let listener = RemoteQuicBrokerListener::bind(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        &tls_cfg,
+        Arc::clone(&service),
+    )
+    .unwrap();
+    let addr = listener.local_addr();
+    let server_handle = listener.start_background();
+
+    let client = RemoteQuicBrokerClient::new(RemoteBrokerEndpointConfig {
+        name: "worker-drop".to_owned(),
+        addr,
+        server_name: "worker-drop.local".to_owned(),
+        ca_cert_pem: pki.ca_cert_pem.clone(),
+        client_cert_pem: pki.client_cert_pem.clone(),
+        client_key_pem: pki.client_key_pem.clone(),
+        management_ips: Vec::new(),
+    })
+    .unwrap();
+    let conn = client.connect().await.unwrap();
+    assert!(conn.close_reason().is_none());
+
+    // Drop client WITHOUT calling shutdown(); Drop must close `conn` and abort `acceptor_task`.
+    drop(client);
+    assert!(
+        conn.close_reason().is_some(),
+        "dropping RemoteQuicBrokerClient must immediately close ActiveQuicConnection (no Arc cycle leak)"
+    );
+
+    server_handle.shutdown().await;
+}

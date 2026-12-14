@@ -22,6 +22,12 @@ clap = { version = "4.0", features = [
     "std",
     "usage",
 ], default-features = false }
+quinn = { version = "0.11", default-features = false, features = [
+    "runtime-tokio",
+    "rustls-aws-lc-rs",
+] }
+rustls.workspace = true
+rustls-pki-types.workspace = true
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true, features = ["std"] }
 thiserror = { workspace = true, features = ["std"] }
@@ -53,6 +59,7 @@ nix = { version = "0.31", default-features = false, features = [
 ] }
 
 [dev-dependencies]
+rcgen.workspace = true
 tempfile = "3"
 tracing-subscriber = { version = "0.3", default-features = false, features = [
     "registry",

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures::future::BoxFuture;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -21,7 +21,7 @@ use warpgate_common::{
 use warpgate_core::{AdmittedTarget, Services, TargetAuthorization};
 use warpgate_db_entities::Target::TargetKind;
 use warpgate_rbi_broker::{
-    BrokerClient, DEFAULT_CONTROL_VSOCK_PORT, GuestClipboardMode, GuestHandshakeAck,
+    BrokerError, DEFAULT_CONTROL_VSOCK_PORT, GuestClipboardMode, GuestHandshakeAck,
     GuestMediaAuFrame, GuestSessionConfig, GuestTransferPolicy, SessionProfile,
     read_frame, read_media_au_frame, write_frame,
 };
@@ -38,6 +38,7 @@ use crate::cdp::{
     CdpDriver, CdpDriverEvent, CdpTransport, InputDispatchOutcome, NulDelimitedCdpTransport,
 };
 use crate::error::RbiError;
+use crate::ip_filter::merge_host_management_ips;
 use crate::media::{
     AdaptiveMediaConfig, AdaptiveMediaController, DEFAULT_MAX_BUFFERED_FRAME_BYTES,
     DEFAULT_MAX_BUFFERED_FRAMES, GopShedder, clamp_viewport,
@@ -46,6 +47,9 @@ use crate::origin::NormalizedOrigin;
 use crate::policy::{EgressPolicy, SessionMetadata};
 use crate::protocol::{FrameFormat, RbiClientMessage, RbiServerMessage, is_h264_keyframe_au};
 use crate::proxy::{EgressProxy, UdsEgressListener};
+use crate::remote_broker::{
+    BrokerPool, BrokerPoolWorker, BrokerTransport, DEFAULT_HEARTBEAT_INTERVAL,
+};
 use crate::session::{INPUT_CHANNEL_CAPACITY, RbiSession, RbiSessionTimers, run_limit_timers};
 
 /// Default maximum concurrent RBI sessions per user.
@@ -103,6 +107,10 @@ const NAVIGATION_STATE_MIN_INTERVAL: Duration = Duration::from_millis(100);
 pub struct RbiManagerConfig {
     pub broker_socket_path: PathBuf,
     pub egress_socket_dir: PathBuf,
+    /// Optional multi-worker broker transports (local UDS and/or remote QUIC+mTLS workers).
+    /// When empty, defaults to a single `BrokerTransport::LocalUds` using `broker_socket_path`
+    /// and `egress_socket_dir`.
+    pub broker_transports: Vec<BrokerTransport>,
     pub host_management_ips: Vec<IpAddr>,
     pub profile: SessionProfile,
     pub max_sessions_per_user: usize,
@@ -122,6 +130,7 @@ impl Default for RbiManagerConfig {
         Self {
             broker_socket_path: PathBuf::from(DEFAULT_BROKER_SOCKET_PATH),
             egress_socket_dir: PathBuf::from(DEFAULT_EGRESS_SOCKET_DIR),
+            broker_transports: Vec::new(),
             host_management_ips: collect_local_host_management_ips(),
             profile: SessionProfile::Standard,
             max_sessions_per_user: DEFAULT_MAX_SESSIONS_PER_USER,
@@ -136,6 +145,16 @@ impl Default for RbiManagerConfig {
 }
 
 impl RbiManagerConfig {
+    /// Returns all host management IPs to block in `ip_filter`, including both local Warpgate
+    /// management IPs and all configured remote broker worker IPs.
+    pub fn effective_host_management_ips(&self) -> Vec<IpAddr> {
+        let mut extra = Vec::new();
+        for transport in &self.broker_transports {
+            extra.extend(transport.management_ips());
+        }
+        merge_host_management_ips(&self.host_management_ips, &extra)
+    }
+
     /// Builds configuration reading optional `WARPGATE_RBI_BROKER_SOCKET`,
     /// `WARPGATE_RBI_EGRESS_DIR`, and `WARPGATE_RBI_MANAGEMENT_IPS` environment variables.
     pub fn from_env() -> Self {
@@ -263,6 +282,8 @@ pub struct RbiSandboxInstance {
     pub cdp_transport: Arc<dyn CdpTransport>,
     /// Optional host UDS bridged to guest `vsock:3130` for WRBI v2 H.264 Access Unit streaming.
     pub media_uds_path: Option<PathBuf>,
+    /// Optional pre-wired H.264 Access Unit receiver (used for remote QUIC `0x04` media tunnels).
+    pub media_rx: Option<mpsc::Receiver<GuestMediaAuFrame>>,
     pub launch_timings: Option<SandboxLaunchTimings>,
     teardown: Option<Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send>>,
 }
@@ -275,6 +296,7 @@ impl RbiSandboxInstance {
         Self {
             cdp_transport,
             media_uds_path: None,
+            media_rx: None,
             launch_timings: None,
             teardown: Some(Box::new(teardown)),
         }
@@ -284,6 +306,7 @@ impl RbiSandboxInstance {
         Self {
             cdp_transport,
             media_uds_path: None,
+            media_rx: None,
             launch_timings: None,
             teardown: None,
         }
@@ -292,6 +315,12 @@ impl RbiSandboxInstance {
     #[must_use]
     pub fn with_media_uds_path(mut self, media_uds_path: Option<PathBuf>) -> Self {
         self.media_uds_path = media_uds_path;
+        self
+    }
+
+    #[must_use]
+    pub fn with_media_rx(mut self, media_rx: Option<mpsc::Receiver<GuestMediaAuFrame>>) -> Self {
+        self.media_rx = media_rx;
         self
     }
 
@@ -344,14 +373,15 @@ pub trait RbiSandboxLauncher: Send + Sync {
     }
 }
 
-/// Default production sandbox launcher backed by `warpgate-rbi-broker` and host `EgressProxy`.
+/// Default production sandbox launcher backed by `warpgate-rbi-broker` (local UDS and/or remote
+/// QUIC+mTLS worker pool) and Warpgate-resident `EgressProxy`.
 #[derive(Debug, Clone)]
 pub struct BrokerSandboxLauncher {
-    broker: BrokerClient,
-    egress_socket_dir: PathBuf,
+    pool: BrokerPool,
     profile: SessionProfile,
     host_management_ips: Vec<IpAddr>,
     enable_h264_capture: bool,
+    heartbeat_interval: Duration,
 }
 
 impl BrokerSandboxLauncher {
@@ -360,22 +390,53 @@ impl BrokerSandboxLauncher {
         egress_socket_dir: impl Into<PathBuf>,
         profile: SessionProfile,
     ) -> Self {
-        Self {
-            broker: BrokerClient::new(broker_socket_path),
-            egress_socket_dir: egress_socket_dir.into(),
+        Self::from_pool(
+            BrokerPool::single_local(broker_socket_path, egress_socket_dir),
             profile,
-            host_management_ips: collect_local_host_management_ips(),
+        )
+    }
+
+    /// Creates a launcher backed by a [`BrokerPool`] (local UDS and/or remote QUIC+mTLS workers),
+    /// automatically adding all configured worker management IPs to `host_management_ips`.
+    pub fn from_pool(pool: BrokerPool, profile: SessionProfile) -> Self {
+        let local_mgmt = collect_local_host_management_ips();
+        let host_management_ips = merge_host_management_ips(&local_mgmt, &pool.all_management_ips());
+        Self {
+            pool,
+            profile,
+            host_management_ips,
             enable_h264_capture: true,
+            heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
         }
     }
 
+    /// Creates a launcher from an explicit list of [`BrokerTransport`] endpoints.
+    pub fn with_transports(
+        transports: Vec<BrokerTransport>,
+        profile: SessionProfile,
+    ) -> Result<Self, BrokerError> {
+        let pool = BrokerPool::from_transports(transports)?;
+        Ok(Self::from_pool(pool, profile))
+    }
+
+    /// Returns a reference to the underlying [`BrokerPool`].
+    pub const fn pool(&self) -> &BrokerPool {
+        &self.pool
+    }
+
     pub fn with_host_management_ips(mut self, host_management_ips: Vec<IpAddr>) -> Self {
-        self.host_management_ips = host_management_ips;
+        self.host_management_ips =
+            merge_host_management_ips(&host_management_ips, &self.pool.all_management_ips());
         self
     }
 
     pub const fn with_enable_h264_capture(mut self, enable: bool) -> Self {
         self.enable_h264_capture = enable;
+        self
+    }
+
+    pub const fn with_heartbeat_interval(mut self, interval: Duration) -> Self {
+        self.heartbeat_interval = interval;
         self
     }
 }
@@ -407,8 +468,10 @@ impl RbiSandboxLauncher for BrokerSandboxLauncher {
         viewport: (u16, u16),
         cancel: CancellationToken,
     ) -> Result<RbiSandboxInstance, RbiError> {
+        let effective_mgmt_ips =
+            merge_host_management_ips(&self.host_management_ips, &self.pool.all_management_ips());
         let policy = EgressPolicy::from_target_options(options, metadata.clone())?
-            .with_host_management_ips(self.host_management_ips.clone());
+            .with_host_management_ips(effective_mgmt_ips);
         let proxy = EgressProxy::new(policy)?;
 
         let mut custom_ca_parts: Vec<String> = Vec::new();
@@ -427,104 +490,221 @@ impl RbiSandboxLauncher for BrokerSandboxLauncher {
             Some(custom_ca_parts.join("\n"))
         };
 
-        fs::create_dir_all(&self.egress_socket_dir)?;
-        #[cfg(unix)]
-        fs::set_permissions(&self.egress_socket_dir, fs::Permissions::from_mode(0o700))?;
-
         if cancel.is_cancelled() {
             return Err(RbiError::Handshake(
                 "session cancelled before broker spawn_session".to_owned(),
             ));
         }
 
-        let egress_socket_path = self
-            .egress_socket_dir
-            .join(format!("rbi-egress-{session_id}.sock"));
-        let egress_handle = UdsEgressListener::bind(&egress_socket_path, Arc::new(proxy))?.spawn();
+        let worker = self.pool.select_worker_for_launch().await?;
+        match worker {
+            BrokerPoolWorker::LocalUds {
+                client,
+                egress_socket_dir,
+                ..
+            } => {
+                fs::create_dir_all(egress_socket_dir)?;
+                #[cfg(unix)]
+                fs::set_permissions(egress_socket_dir, fs::Permissions::from_mode(0o700))?;
 
-        let broker = self.broker.clone();
-        let spawn_started = Instant::now();
-        let spawned = tokio::select! {
-            res = tokio::time::timeout(
-                SANDBOX_LAUNCH_TIMEOUT,
-                broker.spawn_session(session_id, self.profile),
-            ) => match res {
-                Ok(Ok(info)) => info,
-                Ok(Err(err)) => {
-                    egress_handle.shutdown().await;
-                    return Err(RbiError::Broker(err));
-                }
-                Err(_) => {
-                    let _ = broker.destroy_session(session_id).await;
-                    egress_handle.shutdown().await;
-                    return Err(RbiError::Handshake(
-                        "timed out waiting for broker spawn_session".to_owned(),
-                    ));
-                }
-            },
-            () = cancel.cancelled() => {
-                let _ = broker.destroy_session(session_id).await;
-                egress_handle.shutdown().await;
-                return Err(RbiError::Handshake(
-                    "session cancelled during broker spawn_session".to_owned(),
-                ));
+                let egress_socket_path =
+                    egress_socket_dir.join(format!("rbi-egress-{session_id}.sock"));
+                let egress_handle =
+                    UdsEgressListener::bind(&egress_socket_path, Arc::new(proxy))?.spawn();
+
+                let broker = client.clone();
+                let spawn_started = Instant::now();
+                let spawned = tokio::select! {
+                    res = tokio::time::timeout(
+                        SANDBOX_LAUNCH_TIMEOUT,
+                        broker.spawn_session(session_id, self.profile),
+                    ) => match res {
+                        Ok(Ok(info)) => info,
+                        Ok(Err(err)) => {
+                            egress_handle.shutdown().await;
+                            return Err(RbiError::Broker(err));
+                        }
+                        Err(_) => {
+                            let _ = broker.destroy_session(session_id).await;
+                            egress_handle.shutdown().await;
+                            return Err(RbiError::Handshake(
+                                "timed out waiting for broker spawn_session".to_owned(),
+                            ));
+                        }
+                    },
+                    () = cancel.cancelled() => {
+                        let _ = broker.destroy_session(session_id).await;
+                        egress_handle.shutdown().await;
+                        return Err(RbiError::Handshake(
+                            "session cancelled during broker spawn_session".to_owned(),
+                        ));
+                    }
+                };
+                let spawn_ms = duration_ms(spawn_started.elapsed());
+
+                // Single-shot host-to-guest control handshake over the broker's vsock UDS channel.
+                let mut guest_cfg =
+                    build_guest_session_config(session_id, options, viewport, custom_ca_pem);
+                guest_cfg.h264_capture = self.enable_h264_capture;
+                let handshake_started = Instant::now();
+                let cdp_stream = tokio::select! {
+                    res = tokio::time::timeout(
+                        SANDBOX_LAUNCH_TIMEOUT,
+                        perform_guest_handshake(&spawned.vsock_uds_path, &guest_cfg),
+                    ) => match res {
+                        Ok(Ok(stream)) => stream,
+                        Ok(Err(err)) => {
+                            let _ = broker.destroy_session(session_id).await;
+                            egress_handle.shutdown().await;
+                            return Err(err);
+                        }
+                        Err(_) => {
+                            let _ = broker.destroy_session(session_id).await;
+                            egress_handle.shutdown().await;
+                            return Err(RbiError::Handshake(
+                                "timed out waiting for guest control handshake".to_owned(),
+                            ));
+                        }
+                    },
+                    () = cancel.cancelled() => {
+                        let _ = broker.destroy_session(session_id).await;
+                        egress_handle.shutdown().await;
+                        return Err(RbiError::Handshake(
+                            "session cancelled during guest control handshake".to_owned(),
+                        ));
+                    }
+                };
+                let handshake_ms = duration_ms(handshake_started.elapsed());
+
+                let transport: Arc<dyn CdpTransport> =
+                    Arc::new(NulDelimitedCdpTransport::from_stream(cdp_stream));
+
+                Ok(RbiSandboxInstance::new(transport, move || {
+                    Box::pin(async move {
+                        if let Err(err) = broker.destroy_session(session_id).await {
+                            warn!(
+                                session_id = %session_id,
+                                error = %err,
+                                "Failed to destroy RBI sandbox via broker"
+                            );
+                        }
+                        egress_handle.shutdown().await;
+                    })
+                })
+                .with_media_uds_path(spawned.media_uds_path)
+                .with_launch_timings(SandboxLaunchTimings {
+                    spawn_ms,
+                    handshake_ms,
+                }))
             }
-        };
-        let spawn_ms = duration_ms(spawn_started.elapsed());
+            BrokerPoolWorker::RemoteQuic { client, .. } => {
+                let client = Arc::clone(client);
+                // Register Warpgate-resident EgressProxy and media channel BEFORE spawning so any
+                // immediate `0x03` / `0x04` tunnel-back stream from the remote worker is accepted.
+                client.register_session_egress(session_id, Arc::new(proxy));
+                let media_rx = client.register_session_media(session_id);
 
-        // Single-shot host-to-guest control handshake over the broker's vsock UDS channel.
-        let mut guest_cfg = build_guest_session_config(session_id, options, viewport, custom_ca_pem);
-        guest_cfg.h264_capture = self.enable_h264_capture;
-        let handshake_started = Instant::now();
-        let cdp_stream = tokio::select! {
-            res = tokio::time::timeout(
-                SANDBOX_LAUNCH_TIMEOUT,
-                perform_guest_handshake(&spawned.vsock_uds_path, &guest_cfg),
-            ) => match res {
-                Ok(Ok(stream)) => stream,
-                Ok(Err(err)) => {
-                    let _ = broker.destroy_session(session_id).await;
-                    egress_handle.shutdown().await;
-                    return Err(err);
-                }
-                Err(_) => {
-                    let _ = broker.destroy_session(session_id).await;
-                    egress_handle.shutdown().await;
-                    return Err(RbiError::Handshake(
-                        "timed out waiting for guest control handshake".to_owned(),
-                    ));
-                }
-            },
-            () = cancel.cancelled() => {
-                let _ = broker.destroy_session(session_id).await;
-                egress_handle.shutdown().await;
-                return Err(RbiError::Handshake(
-                    "session cancelled during guest control handshake".to_owned(),
-                ));
+                let spawn_started = Instant::now();
+                let _spawned = tokio::select! {
+                    res = tokio::time::timeout(
+                        SANDBOX_LAUNCH_TIMEOUT,
+                        client.spawn_session(session_id, self.profile),
+                    ) => match res {
+                        Ok(Ok(info)) => info,
+                        Ok(Err(err)) => {
+                            client.unregister_session_egress(session_id);
+                            client.unregister_session_media(session_id);
+                            return Err(RbiError::Broker(err));
+                        }
+                        Err(_) => {
+                            let _ = client.destroy_session(session_id).await;
+                            client.unregister_session_egress(session_id);
+                            client.unregister_session_media(session_id);
+                            return Err(RbiError::Handshake(
+                                "timed out waiting for remote broker spawn_session".to_owned(),
+                            ));
+                        }
+                    },
+                    () = cancel.cancelled() => {
+                        let _ = client.destroy_session(session_id).await;
+                        client.unregister_session_egress(session_id);
+                        client.unregister_session_media(session_id);
+                        return Err(RbiError::Handshake(
+                            "session cancelled during remote broker spawn_session".to_owned(),
+                        ));
+                    }
+                };
+                let spawn_ms = duration_ms(spawn_started.elapsed());
+
+                // Run periodic 30s `HeartbeatLease` task (`AbortOnDrop`) for the active remote session.
+                let heartbeat_guard = client.spawn_heartbeat_task(session_id, self.heartbeat_interval);
+
+                let mut guest_cfg =
+                    build_guest_session_config(session_id, options, viewport, custom_ca_pem);
+                guest_cfg.h264_capture = self.enable_h264_capture;
+                let handshake_started = Instant::now();
+                let cdp_stream = tokio::select! {
+                    res = tokio::time::timeout(
+                        SANDBOX_LAUNCH_TIMEOUT,
+                        async {
+                            let stream = client.open_cdp_stream(session_id).await?;
+                            perform_guest_handshake_on_stream(stream, &guest_cfg).await
+                        },
+                    ) => match res {
+                        Ok(Ok(stream)) => stream,
+                        Ok(Err(err)) => {
+                            drop(heartbeat_guard);
+                            let _ = client.destroy_session(session_id).await;
+                            client.unregister_session_egress(session_id);
+                            client.unregister_session_media(session_id);
+                            return Err(err);
+                        }
+                        Err(_) => {
+                            drop(heartbeat_guard);
+                            let _ = client.destroy_session(session_id).await;
+                            client.unregister_session_egress(session_id);
+                            client.unregister_session_media(session_id);
+                            return Err(RbiError::Handshake(
+                                "timed out waiting for remote guest control handshake".to_owned(),
+                            ));
+                        }
+                    },
+                    () = cancel.cancelled() => {
+                        drop(heartbeat_guard);
+                        let _ = client.destroy_session(session_id).await;
+                        client.unregister_session_egress(session_id);
+                        client.unregister_session_media(session_id);
+                        return Err(RbiError::Handshake(
+                            "session cancelled during remote guest control handshake".to_owned(),
+                        ));
+                    }
+                };
+                let handshake_ms = duration_ms(handshake_started.elapsed());
+
+                let transport: Arc<dyn CdpTransport> =
+                    Arc::new(NulDelimitedCdpTransport::from_stream(cdp_stream));
+
+                Ok(RbiSandboxInstance::new(transport, move || {
+                    Box::pin(async move {
+                        drop(heartbeat_guard);
+                        if let Err(err) = client.destroy_session(session_id).await {
+                            warn!(
+                                session_id = %session_id,
+                                error = %err,
+                                "Failed to destroy remote RBI sandbox via broker"
+                            );
+                        }
+                        client.unregister_session_egress(session_id);
+                        client.unregister_session_media(session_id);
+                    })
+                })
+                .with_media_rx(Some(media_rx))
+                .with_launch_timings(SandboxLaunchTimings {
+                    spawn_ms,
+                    handshake_ms,
+                }))
             }
-        };
-        let handshake_ms = duration_ms(handshake_started.elapsed());
-
-        let transport: Arc<dyn CdpTransport> =
-            Arc::new(NulDelimitedCdpTransport::from_stream(cdp_stream));
-
-        Ok(RbiSandboxInstance::new(transport, move || {
-            Box::pin(async move {
-                if let Err(err) = broker.destroy_session(session_id).await {
-                    warn!(
-                        session_id = %session_id,
-                        error = %err,
-                        "Failed to destroy RBI sandbox via broker"
-                    );
-                }
-                egress_handle.shutdown().await;
-            })
-        })
-        .with_media_uds_path(spawned.media_uds_path)
-        .with_launch_timings(SandboxLaunchTimings {
-            spawn_ms,
-            handshake_ms,
-        }))
+        }
     }
 }
 
@@ -565,7 +745,7 @@ async fn perform_guest_handshake(
     guest_cfg: &GuestSessionConfig,
 ) -> Result<UnixStream, RbiError> {
     let is_hvsock = is_kata_hvsock_path(vsock_uds_path);
-    let mut stream = if is_hvsock {
+    let stream = if is_hvsock {
         // Retry CONNECT 3127\n briefly while the Kata guest kernel + PID 1 finish booting.
         loop {
             match UnixStream::connect(vsock_uds_path).await {
@@ -606,6 +786,18 @@ async fn perform_guest_handshake(
         })?
     };
 
+    perform_guest_handshake_on_stream(stream, guest_cfg).await
+}
+
+/// Performs the single-shot `GuestSessionConfig` / `GuestHandshakeAck` exchange over any async
+/// control stream (local UDS or remote QUIC `0x02` stream).
+pub async fn perform_guest_handshake_on_stream<S>(
+    mut stream: S,
+    guest_cfg: &GuestSessionConfig,
+) -> Result<S, RbiError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     write_frame(&mut stream, guest_cfg)
         .await
         .map_err(|e| RbiError::Handshake(format!("failed to send guest session config: {e}")))?;
@@ -646,6 +838,25 @@ impl Deref for RbiClientManager {
     }
 }
 
+struct FailClosedSandboxLauncher {
+    error_message: String,
+}
+
+#[async_trait]
+impl RbiSandboxLauncher for FailClosedSandboxLauncher {
+    async fn launch(
+        &self,
+        _session_id: Uuid,
+        _options: &TargetRemoteBrowserOptions,
+        _metadata: &SessionMetadata,
+        _viewport: (u16, u16),
+    ) -> Result<RbiSandboxInstance, RbiError> {
+        Err(RbiError::Broker(BrokerError::Transport(
+            self.error_message.clone(),
+        )))
+    }
+}
+
 impl RbiClientManager {
     pub fn new() -> Self {
         Self::with_config(RbiManagerConfig::default())
@@ -655,16 +866,70 @@ impl RbiClientManager {
         Self::with_config(RbiManagerConfig::from_env())
     }
 
-    pub fn with_config(config: RbiManagerConfig) -> Self {
-        let launcher = Arc::new(
+    /// Constructs an [`RbiClientManager`] from `config`, returning any initialization error when
+    /// non-empty `broker_transports` fail to initialize (for example, invalid PEM or UDP bind
+    /// errors).
+    pub fn try_with_config(config: RbiManagerConfig) -> Result<Self, BrokerError> {
+        let effective_mgmt = config.effective_host_management_ips();
+        let launcher_base = if !config.broker_transports.is_empty() {
+            BrokerSandboxLauncher::with_transports(
+                config.broker_transports.clone(),
+                config.profile,
+            )?
+        } else {
             BrokerSandboxLauncher::new(
                 config.broker_socket_path.clone(),
                 config.egress_socket_dir.clone(),
                 config.profile,
             )
-            .with_host_management_ips(config.host_management_ips.clone())
-            .with_enable_h264_capture(config.enable_h264_capture),
+        };
+        let launcher = Arc::new(
+            launcher_base
+                .with_host_management_ips(effective_mgmt)
+                .with_enable_h264_capture(config.enable_h264_capture),
         );
+        Ok(Self::with_launcher(config, launcher))
+    }
+
+    /// Constructs an [`RbiClientManager`] from `config`.
+    ///
+    /// When `config.broker_transports` is non-empty and fails to initialize, this fails closed by
+    /// preserving the initialization error in a fail-closed launcher instead of silently falling
+    /// back to local UDS, so `launch()` returns the real configuration error.
+    pub fn with_config(config: RbiManagerConfig) -> Self {
+        let effective_mgmt = config.effective_host_management_ips();
+        let launcher: Arc<dyn RbiSandboxLauncher> = if !config.broker_transports.is_empty() {
+            match BrokerSandboxLauncher::with_transports(
+                config.broker_transports.clone(),
+                config.profile,
+            ) {
+                Ok(base) => Arc::new(
+                    base.with_host_management_ips(effective_mgmt)
+                        .with_enable_h264_capture(config.enable_h264_capture),
+                ),
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "Failed to initialize configured broker_transports pool; failing closed (refusing local UDS fallback)"
+                    );
+                    Arc::new(FailClosedSandboxLauncher {
+                        error_message: format!(
+                            "failed to initialize configured broker_transports: {err}"
+                        ),
+                    })
+                }
+            }
+        } else {
+            Arc::new(
+                BrokerSandboxLauncher::new(
+                    config.broker_socket_path.clone(),
+                    config.egress_socket_dir.clone(),
+                    config.profile,
+                )
+                .with_host_management_ips(effective_mgmt)
+                .with_enable_h264_capture(config.enable_h264_capture),
+            )
+        };
         Self::with_launcher(config, launcher)
     }
 
@@ -812,7 +1077,7 @@ async fn drive_admitted_session(
 
     let cancel = session.cancellation();
     let launch_started = Instant::now();
-    let sandbox = match launcher
+    let mut sandbox = match launcher
         .launch_cancellable(
             session.id().0,
             &options,
@@ -878,9 +1143,11 @@ async fn drive_admitted_session(
     let mut target_attach_ms: Option<u64> = None;
     let mut first_frame_ms: Option<u64> = None;
 
+    let mut remote_media_rx = sandbox.media_rx.take();
+
     let run_result: Result<(), RbiError> = async {
         let egress_policy = EgressPolicy::from_target_options(&options, metadata.clone())?
-            .with_host_management_ips(config.host_management_ips.clone());
+            .with_host_management_ips(config.effective_host_management_ips());
 
         driver.apply_initial_policies(&options.transfer_policy).await?;
 
@@ -1021,13 +1288,15 @@ async fn drive_admitted_session(
                         RbiClientMessage::MediaCapabilities { h264_webcodecs } => {
                             client_h264_webcodecs = h264_webcodecs;
                             if h264_webcodecs {
-                                if media_rx.is_none()
-                                    && let Some(media_path) = sandbox.media_uds_path.clone()
-                                {
-                                    let (tx, rx) = mpsc::channel::<GuestMediaAuFrame>(8);
-                                    let task = spawn_guest_media_reader(media_path, tx);
-                                    media_rx = Some(rx);
-                                    media_reader_task.set(task);
+                                if media_rx.is_none() {
+                                    if let Some(rx) = remote_media_rx.take() {
+                                        media_rx = Some(rx);
+                                    } else if let Some(media_path) = sandbox.media_uds_path.clone() {
+                                        let (tx, rx) = mpsc::channel::<GuestMediaAuFrame>(8);
+                                        let task = spawn_guest_media_reader(media_path, tx);
+                                        media_rx = Some(rx);
+                                        media_reader_task.set(task);
+                                    }
                                 }
                             } else {
                                 media_reader_task.abort();

@@ -7,6 +7,8 @@ pub enum OrphanReapReason {
     NotInActiveLeases,
     /// Session lease exceeded its maximum configured TTL.
     LeaseExpired,
+    /// Remote session lease heartbeat was not renewed within `heartbeat_ttl`.
+    HeartbeatExpired,
 }
 
 impl OrphanReapReason {
@@ -14,6 +16,7 @@ impl OrphanReapReason {
         match self {
             Self::NotInActiveLeases => "not_in_active_leases",
             Self::LeaseExpired => "lease_expired",
+            Self::HeartbeatExpired => "heartbeat_expired",
         }
     }
 }
@@ -66,5 +69,17 @@ pub fn emit_peer_denied(uid: u32, gid: u32, pid: Option<i32>) {
         peer_gid = gid,
         peer_pid = pid,
         "Rejected unauthorized RBI broker UDS peer"
+    );
+}
+
+/// Emits a secret-free structured audit event when a remote QUIC+mTLS peer fails authentication.
+pub fn emit_remote_peer_denied(remote_addr: std::net::SocketAddr, reason: &str) {
+    tracing::warn!(
+        target: "audit",
+        _type = "rbi_broker_remote_peer_denied",
+        event = "rbi_broker_remote_peer_denied",
+        remote_addr = %remote_addr,
+        reason = reason,
+        "Rejected unauthenticated or unauthorized remote RBI broker QUIC+mTLS peer"
     );
 }

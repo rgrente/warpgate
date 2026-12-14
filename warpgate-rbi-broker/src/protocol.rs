@@ -8,8 +8,56 @@ use uuid::Uuid;
 use crate::cgroup::CgroupLimits;
 use crate::error::BrokerError;
 
-/// Maximum serialized JSON frame size accepted over the broker UDS or guest handshake stream.
+/// Maximum serialized JSON frame size accepted over the broker UDS/QUIC or guest handshake stream.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
+
+/// ALPN protocol identifier negotiated over the remote QUIC+mTLS broker transport.
+pub const REMOTE_BROKER_ALPN: &[u8] = b"warpgate-rbi-broker/1";
+
+/// Stream-kind prefix byte for Control & Lease Heartbeat streams (`0x01`).
+pub const STREAM_KIND_CONTROL: u8 = 0x01;
+/// Stream-kind prefix byte for Guest Handshake & CDP Pipe streams (`0x02`).
+pub const STREAM_KIND_CDP_PIPE: u8 = 0x02;
+/// Stream-kind prefix byte for broker-initiated Egress Tunnel-Back streams (`0x03`).
+pub const STREAM_KIND_EGRESS_TUNNEL: u8 = 0x03;
+/// Stream-kind prefix byte for broker-initiated Media Tunnel-Back streams (`0x04`).
+pub const STREAM_KIND_MEDIA_TUNNEL: u8 = 0x04;
+
+/// Typed 1-byte stream-kind header carried at the start of every multiplexed QUIC stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum RemoteStreamKind {
+    /// Length-prefixed JSON `BrokerRequest` / `BrokerResponse` control & heartbeat stream.
+    Control = STREAM_KIND_CONTROL,
+    /// Bidirectional `session_id` + single-shot `GuestSessionConfig` handshake + NUL-delimited CDP pipe.
+    CdpPipe = STREAM_KIND_CDP_PIPE,
+    /// Broker-initiated guest egress stream (`vsock:3129`) tunneled back to Warpgate `EgressProxy`.
+    EgressTunnel = STREAM_KIND_EGRESS_TUNNEL,
+    /// Broker-initiated guest H.264 media stream (`vsock:3130`) tunneled back to Warpgate.
+    MediaTunnel = STREAM_KIND_MEDIA_TUNNEL,
+}
+
+impl RemoteStreamKind {
+    pub const fn as_byte(self) -> u8 {
+        self as u8
+    }
+}
+
+impl TryFrom<u8> for RemoteStreamKind {
+    type Error = BrokerError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            STREAM_KIND_CONTROL => Ok(Self::Control),
+            STREAM_KIND_CDP_PIPE => Ok(Self::CdpPipe),
+            STREAM_KIND_EGRESS_TUNNEL => Ok(Self::EgressTunnel),
+            STREAM_KIND_MEDIA_TUNNEL => Ok(Self::MediaTunnel),
+            other => Err(BrokerError::Protocol(format!(
+                "unknown remote broker stream kind: 0x{other:02x}"
+            ))),
+        }
+    }
+}
 
 /// Closed set of broker-approved session resource profiles.
 ///
@@ -70,6 +118,9 @@ pub enum BrokerRequest {
         session_id: Uuid,
     },
     ListSessions,
+    HeartbeatLease {
+        session_id: Uuid,
+    },
 }
 
 /// Internal wire representation using a struct variant for `ListSessions {}` so
@@ -85,6 +136,9 @@ enum RawBrokerRequest {
         session_id: Uuid,
     },
     ListSessions {},
+    HeartbeatLease {
+        session_id: Uuid,
+    },
 }
 
 impl From<RawBrokerRequest> for BrokerRequest {
@@ -99,6 +153,7 @@ impl From<RawBrokerRequest> for BrokerRequest {
             },
             RawBrokerRequest::DestroySession { session_id } => Self::DestroySession { session_id },
             RawBrokerRequest::ListSessions {} => Self::ListSessions,
+            RawBrokerRequest::HeartbeatLease { session_id } => Self::HeartbeatLease { session_id },
         }
     }
 }
@@ -137,7 +192,24 @@ pub enum ErrorCode {
     InternalError,
 }
 
-/// Response returned from `warpgate-rbi-broker` to Warpgate over UDS.
+/// Worker capacity snapshot reported by `ListSessions` and `HeartbeatAck` for least-loaded
+/// multi-worker scheduling (`BrokerPool`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrokerCapacity {
+    pub active_sessions: usize,
+    pub max_sessions: usize,
+    pub warm_ready: usize,
+}
+
+impl BrokerCapacity {
+    /// Returns the number of additional sessions this broker can currently accept.
+    pub const fn available_sessions(self) -> usize {
+        self.max_sessions.saturating_sub(self.active_sessions)
+    }
+}
+
+/// Response returned from `warpgate-rbi-broker` to Warpgate over UDS or remote QUIC+mTLS.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BrokerResponse {
@@ -149,6 +221,17 @@ pub enum BrokerResponse {
     },
     SessionList {
         sessions: Vec<SessionInfo>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capacity: Option<BrokerCapacity>,
+    },
+    HeartbeatAck {
+        session_id: Uuid,
+        capacity: BrokerCapacity,
+    },
+    BrokerCapacity {
+        active_sessions: usize,
+        max_sessions: usize,
+        warm_ready: usize,
     },
     Error {
         code: ErrorCode,

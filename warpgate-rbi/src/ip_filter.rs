@@ -187,3 +187,16 @@ pub fn validate_all_ips(
     }
     Ok(validated)
 }
+
+/// Merges base host management IPs with additional management IPs (such as configured remote
+/// RBI broker worker IPs), canonicalizing and deduplicating entries.
+pub fn merge_host_management_ips(base: &[IpAddr], extra: &[IpAddr]) -> Vec<IpAddr> {
+    let mut merged = Vec::with_capacity(base.len().saturating_add(extra.len()));
+    for &ip in base.iter().chain(extra.iter()) {
+        let canonical = ip.to_canonical();
+        if !merged.contains(&canonical) {
+            merged.push(canonical);
+        }
+    }
+    merged
+}

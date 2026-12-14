@@ -37,4 +37,7 @@ pub enum BrokerError {
 
     #[error("guest configuration error: {0}")]
     GuestConfig(String),
+
+    #[error("remote TLS/QUIC transport error: {0}")]
+    Transport(String),
 }
