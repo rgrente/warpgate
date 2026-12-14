@@ -14,6 +14,10 @@ http.workspace = true
 httparse = { version = "1.10", default-features = false, features = ["std"] }
 ipnet.workspace = true
 poem.workspace = true
+quinn = { version = "0.11", default-features = false, features = [
+    "runtime-tokio",
+    "rustls-aws-lc-rs",
+] }
 rcgen.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true

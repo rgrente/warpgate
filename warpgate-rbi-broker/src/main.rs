@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -7,7 +8,8 @@ use clap::Parser;
 use tracing_subscriber::EnvFilter;
 use warpgate_rbi_broker::{
     BrokerConfig, BrokerService, CgroupManager, CtrKataConfig, CtrKataRuntime,
-    DEFAULT_IMAGE_REF_PLACEHOLDER, DEFAULT_MAX_SESSIONS, DEFAULT_SOCKET_MODE, PeerAuthPolicy,
+    DEFAULT_HEARTBEAT_TTL, DEFAULT_IMAGE_REF_PLACEHOLDER, DEFAULT_MAX_SESSIONS,
+    DEFAULT_SOCKET_MODE, PeerAuthPolicy, RemoteQuicBrokerListener, RemoteQuicTlsConfig,
 };
 
 #[derive(Debug, Parser)]
@@ -29,7 +31,7 @@ struct Cli {
     cgroup_parent: PathBuf,
 
     /// Peer UID(s) authorized via SO_PEERCRED (repeatable; empty list fails closed).
-    #[arg(long = "allowed-uid", required = true)]
+    #[arg(long = "allowed-uid", required_unless_present = "listen_quic")]
     allowed_uid: Vec<u32>,
 
     /// Optional peer GID(s) additionally required via SO_PEERCRED (repeatable).
@@ -90,6 +92,10 @@ struct Cli {
     #[arg(long, default_value_t = 14_400)]
     max_lease_ttl_secs: u64,
 
+    /// Remote session lease heartbeat TTL in seconds before orphan reconciliation reaps the session.
+    #[arg(long, default_value_t = DEFAULT_HEARTBEAT_TTL.as_secs())]
+    heartbeat_ttl_secs: u64,
+
     /// Periodic orphan reconciliation interval in seconds.
     #[arg(long, default_value_t = 30)]
     reconcile_interval_secs: u64,
@@ -101,6 +107,22 @@ struct Cli {
     /// Number of secret-free pre-booted standby sandboxes to keep warm (default: 0, max: 8).
     #[arg(long, default_value_t = 0)]
     warm_pool_size: usize,
+
+    /// Optional UDP socket address for the remote QUIC+mTLS broker listener (e.g., `0.0.0.0:8443`).
+    #[arg(long)]
+    listen_quic: Option<SocketAddr>,
+
+    /// Path to PEM-encoded TLS server certificate chain (required when `--listen-quic` is set).
+    #[arg(long)]
+    tls_cert: Option<PathBuf>,
+
+    /// Path to PEM-encoded TLS server private key (required when `--listen-quic` is set).
+    #[arg(long)]
+    tls_key: Option<PathBuf>,
+
+    /// Path to PEM-encoded client CA bundle for strict mTLS verification (required when `--listen-quic` is set).
+    #[arg(long)]
+    tls_client_ca: Option<PathBuf>,
 }
 
 fn parse_octal_mode(raw: &str) -> Result<u32, String> {
@@ -158,9 +180,30 @@ async fn main() -> ExitCode {
         peer_auth,
         vsock_dir: cli.vsock_dir,
         max_lease_ttl: Duration::from_secs(cli.max_lease_ttl_secs),
+        heartbeat_ttl: Duration::from_secs(cli.heartbeat_ttl_secs.max(1)),
         reconcile_interval: Duration::from_secs(cli.reconcile_interval_secs.max(1)),
         max_sessions: cli.max_sessions,
         warm_pool_size: cli.warm_pool_size.min(8),
+    };
+
+    let remote_quic_tls = if cli.listen_quic.is_some() {
+        let (Some(cert), Some(key), Some(client_ca)) =
+            (cli.tls_cert.as_deref(), cli.tls_key.as_deref(), cli.tls_client_ca.as_deref())
+        else {
+            tracing::error!(
+                "--listen-quic requires --tls-cert, --tls-key, and --tls-client-ca; failing closed"
+            );
+            return ExitCode::FAILURE;
+        };
+        match RemoteQuicTlsConfig::from_pem_files(cert, key, client_ca) {
+            Ok(cfg) => Some(cfg),
+            Err(err) => {
+                tracing::error!(error = %err, "Failed to load remote QUIC+mTLS PEM files");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
     };
 
     let runtime_config = CtrKataConfig {
@@ -176,12 +219,36 @@ async fn main() -> ExitCode {
     let runtime = Arc::new(CtrKataRuntime::new(runtime_config));
     let service = Arc::new(BrokerService::new(broker_config, cgroup, runtime));
 
-    let handle = match service.start_background().await {
+    let handle = match Arc::clone(&service).start_background().await {
         Ok(handle) => handle,
         Err(err) => {
             tracing::error!(error = %err, "Failed to start warpgate-rbi-broker");
             return ExitCode::FAILURE;
         }
+    };
+
+    let remote_handle = if let (Some(bind_addr), Some(tls_cfg)) = (cli.listen_quic, remote_quic_tls) {
+        match RemoteQuicBrokerListener::bind(bind_addr, &tls_cfg, Arc::clone(&service)) {
+            Ok(listener) => {
+                let rh = listener.start_background();
+                tracing::info!(
+                    quic_addr = %rh.local_addr(),
+                    "warpgate-rbi-broker remote QUIC+mTLS listener active"
+                );
+                Some(rh)
+            }
+            Err(err) => {
+                tracing::error!(
+                    addr = %bind_addr,
+                    error = %err,
+                    "Failed to bind remote QUIC+mTLS listener; shutting down"
+                );
+                handle.shutdown().await;
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
     };
 
     tracing::info!(
@@ -194,6 +261,9 @@ async fn main() -> ExitCode {
     }
 
     tracing::info!("Shutting down warpgate-rbi-broker");
+    if let Some(rh) = remote_handle {
+        rh.shutdown().await;
+    }
     handle.shutdown().await;
     ExitCode::SUCCESS
 }

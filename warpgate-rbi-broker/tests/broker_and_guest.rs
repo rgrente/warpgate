@@ -95,6 +95,7 @@ fn make_broker_config(
         peer_auth,
         vsock_dir: tmp.path().join("vsock"),
         max_lease_ttl,
+        heartbeat_ttl: warpgate_rbi_broker::DEFAULT_HEARTBEAT_TTL,
         reconcile_interval,
         max_sessions: 16,
         warm_pool_size: 0,
@@ -2301,4 +2302,654 @@ async fn broker_exposes_media_uds_bridge_for_ch_hvsock_and_cleans_up_on_destroy_
     assert_eq!(reaped.len(), 1);
     assert!(!orphan_media.exists());
     assert!(!orphan_info.vsock_uds_path.exists());
+}
+
+// ---------------------------------------------------------------------------
+// 13. Remote QUIC+mTLS broker: strict mTLS rejection & heartbeat_ttl reaping
+// ---------------------------------------------------------------------------
+
+struct TestMtlsPki {
+    ca_cert_pem: Vec<u8>,
+    server_cert_pem: Vec<u8>,
+    server_key_pem: Vec<u8>,
+    client_cert_pem: Vec<u8>,
+    client_key_pem: Vec<u8>,
+    untrusted_client_cert_pem: Vec<u8>,
+    untrusted_client_key_pem: Vec<u8>,
+}
+
+impl TestMtlsPki {
+    fn generate(server_name: &str) -> Self {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DistinguishedName, DnType,
+            ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose,
+        };
+
+        let make_ca = |cn: &str| {
+            let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+            let mut params = CertificateParams::new(Vec::new()).unwrap();
+            let mut dn = DistinguishedName::new();
+            dn.push(DnType::CommonName, cn);
+            params.distinguished_name = dn;
+            params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+            params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+            let cert = params.self_signed(&key).unwrap();
+            let pem = cert.pem().into_bytes();
+            let issuer = Issuer::new(params, key);
+            (pem, issuer)
+        };
+
+        let (ca_cert_pem, ca_issuer) = make_ca("Warpgate RBI Test Root CA");
+        let (_untrusted_ca_pem, untrusted_issuer) = make_ca("Untrusted Rogue CA");
+
+        let sign_leaf = |cn: &str, sans: Vec<String>, eku: ExtendedKeyUsagePurpose, issuer: &Issuer<'_, KeyPair>| {
+            let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+            let mut params = CertificateParams::new(sans).unwrap();
+            let mut dn = DistinguishedName::new();
+            dn.push(DnType::CommonName, cn);
+            params.distinguished_name = dn;
+            params.is_ca = IsCa::NoCa;
+            params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+            params.extended_key_usages = vec![eku];
+            let cert = params.signed_by(&key, issuer).unwrap();
+            (cert.pem().into_bytes(), key.serialize_pem().into_bytes())
+        };
+
+        let (server_cert_pem, server_key_pem) = sign_leaf(
+            server_name,
+            vec![server_name.to_owned()],
+            ExtendedKeyUsagePurpose::ServerAuth,
+            &ca_issuer,
+        );
+        let (client_cert_pem, client_key_pem) = sign_leaf(
+            "warpgate-client.local",
+            vec!["warpgate-client.local".to_owned()],
+            ExtendedKeyUsagePurpose::ClientAuth,
+            &ca_issuer,
+        );
+        let (untrusted_client_cert_pem, untrusted_client_key_pem) = sign_leaf(
+            "rogue-client.local",
+            vec!["rogue-client.local".to_owned()],
+            ExtendedKeyUsagePurpose::ClientAuth,
+            &untrusted_issuer,
+        );
+
+        Self {
+            ca_cert_pem,
+            server_cert_pem,
+            server_key_pem,
+            client_cert_pem,
+            client_key_pem,
+            untrusted_client_cert_pem,
+            untrusted_client_key_pem,
+        }
+    }
+}
+
+fn build_test_quic_client_endpoint(
+    server_ca_pem: &[u8],
+    client_identity: Option<(&[u8], &[u8])>,
+) -> quinn::Endpoint {
+    use rustls::RootCertStore;
+    use rustls_pki_types::pem::PemObject;
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+    use warpgate_rbi_broker::REMOTE_BROKER_ALPN;
+
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut roots = RootCertStore::empty();
+    for cert in CertificateDer::pem_slice_iter(server_ca_pem) {
+        roots.add(cert.unwrap()).unwrap();
+    }
+
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots);
+
+    let mut tls_config = match client_identity {
+        Some((cert_pem, key_pem)) => {
+            let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            let key = PrivateKeyDer::from_pem_slice(key_pem).unwrap();
+            builder.with_client_auth_cert(certs, key).unwrap()
+        }
+        None => builder.with_no_client_auth(),
+    };
+    tls_config.alpn_protocols = vec![REMOTE_BROKER_ALPN.to_vec()];
+
+    let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config).unwrap();
+    let client_config = quinn::ClientConfig::new(Arc::new(quic_crypto));
+    let mut endpoint =
+        quinn::Endpoint::client(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)).unwrap();
+    endpoint.set_default_client_config(client_config);
+    endpoint
+}
+
+async fn quic_control_request(
+    conn: &quinn::Connection,
+    req: &BrokerRequest,
+) -> Result<BrokerResponse, String> {
+    use warpgate_rbi_broker::STREAM_KIND_CONTROL;
+
+    let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
+    send.write_all(&[STREAM_KIND_CONTROL])
+        .await
+        .map_err(|e| e.to_string())?;
+    write_frame(&mut send, req)
+        .await
+        .map_err(|e| e.to_string())?;
+    let _ = send.finish();
+    let resp = read_frame::<_, BrokerResponse>(&mut recv)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "EOF before response".to_owned())?;
+    Ok(resp)
+}
+
+#[tokio::test]
+async fn remote_quic_broker_enforces_strict_mtls_and_rejects_missing_or_untrusted_client_cert() {
+    use warpgate_rbi_broker::{RemoteQuicBrokerListener, RemoteQuicTlsConfig};
+
+    let captured = CapturedAuditEvents::default();
+    let subscriber = Registry::default().with(captured.clone());
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let pki = TestMtlsPki::generate("rbi-worker.local");
+
+    // Empty client CA bundle MUST fail closed at config build time.
+    let empty_ca_cfg = RemoteQuicTlsConfig::from_pem_bytes(
+        pki.server_cert_pem.clone(),
+        pki.server_key_pem.clone(),
+        Vec::new(),
+    );
+    assert!(
+        empty_ca_cfg.build_server_config().is_err(),
+        "listener must refuse to start fail-open without a trusted client CA"
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let (uid, _) = current_uid_gid();
+    let cgroup = CgroupManager::new(tmp.path().join("cgroups"));
+    let runtime = Arc::new(MockContainerRuntime::new());
+    let config = make_broker_config(
+        &tmp,
+        PeerAuthPolicy::allow_uids(vec![uid]),
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+    );
+    let service = Arc::new(BrokerService::new(config, cgroup, runtime));
+    let tls_cfg = RemoteQuicTlsConfig::from_pem_bytes(
+        pki.server_cert_pem.clone(),
+        pki.server_key_pem.clone(),
+        pki.ca_cert_pem.clone(),
+    );
+    let listener = RemoteQuicBrokerListener::bind(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        &tls_cfg,
+        Arc::clone(&service),
+    )
+    .unwrap();
+    let server_addr = listener.local_addr();
+    let server_handle = listener.start_background();
+
+    // 1. Missing client certificate MUST fail the QUIC+mTLS handshake.
+    let no_cert_ep = build_test_quic_client_endpoint(&pki.ca_cert_pem, None);
+    let no_cert_outcome = tokio::time::timeout(Duration::from_secs(5), async {
+        let conn = no_cert_ep
+            .connect(server_addr, "rbi-worker.local")
+            .unwrap()
+            .await
+            .map_err(|e| e.to_string())?;
+        quic_control_request(&conn, &BrokerRequest::ListSessions).await
+    })
+    .await
+    .expect("no-client-cert handshake attempt must not hang");
+    assert!(
+        no_cert_outcome.is_err(),
+        "missing client cert must be rejected by strict mTLS, got {no_cert_outcome:?}"
+    );
+    no_cert_ep.close(0u32.into(), b"done");
+
+    // 2. Client certificate signed by an untrusted CA MUST fail the QUIC+mTLS handshake.
+    let untrusted_ep = build_test_quic_client_endpoint(
+        &pki.ca_cert_pem,
+        Some((&pki.untrusted_client_cert_pem, &pki.untrusted_client_key_pem)),
+    );
+    let untrusted_outcome = tokio::time::timeout(Duration::from_secs(5), async {
+        let conn = untrusted_ep
+            .connect(server_addr, "rbi-worker.local")
+            .unwrap()
+            .await
+            .map_err(|e| e.to_string())?;
+        quic_control_request(&conn, &BrokerRequest::ListSessions).await
+    })
+    .await
+    .expect("untrusted-client-cert handshake attempt must not hang");
+    assert!(
+        untrusted_outcome.is_err(),
+        "untrusted client cert must be rejected by strict mTLS, got {untrusted_outcome:?}"
+    );
+    untrusted_ep.close(0u32.into(), b"done");
+
+    // Verify both failed handshakes emitted secret-free `rbi_broker_remote_peer_denied` audit events.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let count = captured
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.get("event").map(String::as_str) == Some("rbi_broker_remote_peer_denied"))
+                .count();
+            if count >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expected 2 rbi_broker_remote_peer_denied audit events");
+
+    // 3. Trusted client certificate succeeds and serves a 0x01 ListSessions request.
+    let trusted_ep = build_test_quic_client_endpoint(
+        &pki.ca_cert_pem,
+        Some((&pki.client_cert_pem, &pki.client_key_pem)),
+    );
+    let trusted_conn = tokio::time::timeout(
+        Duration::from_secs(5),
+        trusted_ep.connect(server_addr, "rbi-worker.local").unwrap(),
+    )
+    .await
+    .expect("trusted mTLS handshake timed out")
+    .expect("trusted client cert must complete QUIC+mTLS handshake");
+    let resp = quic_control_request(&trusted_conn, &BrokerRequest::ListSessions)
+        .await
+        .expect("ListSessions over trusted mTLS connection must succeed");
+    assert!(
+        matches!(resp, BrokerResponse::SessionList { ref sessions, capacity: Some(_) } if sessions.is_empty()),
+        "expected empty SessionList with capacity, got {resp:?}"
+    );
+
+    trusted_conn.close(0u32.into(), b"done");
+    trusted_ep.close(0u32.into(), b"done");
+    server_handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn remote_quic_heartbeat_ttl_expiry_reaps_orphan_vm_cgroup_and_frees_max_sessions() {
+    use warpgate_rbi_broker::{RemoteQuicBrokerListener, RemoteQuicTlsConfig};
+
+    let captured = CapturedAuditEvents::default();
+    let subscriber = Registry::default().with(captured.clone());
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let pki = TestMtlsPki::generate("rbi-worker-hb.local");
+    let tmp = TempDir::new().unwrap();
+    let (uid, _) = current_uid_gid();
+    let cgroup = CgroupManager::new(tmp.path().join("cgroups"));
+    let runtime = Arc::new(MockContainerRuntime::new());
+    let mut config = make_broker_config(
+        &tmp,
+        PeerAuthPolicy::allow_uids(vec![uid]),
+        Duration::from_secs(3600),
+        Duration::from_secs(60),
+    );
+    config.max_sessions = 1;
+    config.heartbeat_ttl = Duration::from_millis(120);
+
+    let service = Arc::new(BrokerService::new(config, cgroup.clone(), runtime.clone()));
+    let tls_cfg = RemoteQuicTlsConfig::from_pem_bytes(
+        pki.server_cert_pem.clone(),
+        pki.server_key_pem.clone(),
+        pki.ca_cert_pem.clone(),
+    );
+    let listener = RemoteQuicBrokerListener::bind(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        &tls_cfg,
+        Arc::clone(&service),
+    )
+    .unwrap();
+    let server_addr = listener.local_addr();
+    let server_handle = listener.start_background();
+
+    let client_ep = build_test_quic_client_endpoint(
+        &pki.ca_cert_pem,
+        Some((&pki.client_cert_pem, &pki.client_key_pem)),
+    );
+    let conn = client_ep
+        .connect(server_addr, "rbi-worker-hb.local")
+        .unwrap()
+        .await
+        .unwrap();
+
+    // 1. Spawn session 1 -> fills max_sessions = 1.
+    let sid1 = Uuid::new_v4();
+    let spawn1 = quic_control_request(
+        &conn,
+        &BrokerRequest::SpawnSession {
+            session_id: sid1,
+            profile: SessionProfile::Standard,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(spawn1, BrokerResponse::SessionSpawned { .. }));
+    assert!(runtime.active_session_ids().contains(&sid1));
+    assert_eq!(runtime.active_session_ids().len(), 1);
+    assert_eq!(cgroup.list_session_cgroups().unwrap(), vec![sid1]);
+
+    // 2. Spawning a second session is rejected with LimitReached while sid1 holds the slot.
+    let sid2 = Uuid::new_v4();
+    let spawn2_blocked = quic_control_request(
+        &conn,
+        &BrokerRequest::SpawnSession {
+            session_id: sid2,
+            profile: SessionProfile::Standard,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(
+            spawn2_blocked,
+            BrokerResponse::Error {
+                code: ErrorCode::LimitReached,
+                ..
+            }
+        ),
+        "expected LimitReached while max_sessions=1 is occupied, got {spawn2_blocked:?}"
+    );
+
+    // 3. Renewing HeartbeatLease extends deadline so reap_orphans() does NOT reap sid1 yet.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let hb = quic_control_request(&conn, &BrokerRequest::HeartbeatLease { session_id: sid1 })
+        .await
+        .unwrap();
+    match hb {
+        BrokerResponse::HeartbeatAck {
+            session_id,
+            capacity,
+        } => {
+            assert_eq!(session_id, sid1);
+            assert_eq!(capacity.active_sessions, 1);
+            assert_eq!(capacity.max_sessions, 1);
+        }
+        other => panic!("expected HeartbeatAck, got {other:?}"),
+    }
+    assert!(
+        service.reap_orphans().await.unwrap().is_empty(),
+        "session with freshly renewed heartbeat must not be reaped"
+    );
+
+    // 4. Let heartbeat_ttl expire without renewal -> reap_orphans() cleans VM/cgroup & frees slot.
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    let reaped = service.reap_orphans().await.unwrap();
+    assert_eq!(reaped.len(), 1);
+    assert_eq!(reaped[0].session_id, sid1);
+    assert_eq!(reaped[0].reason, OrphanReapReason::HeartbeatExpired);
+    assert_eq!(reaped[0].source, OrphanReapSource::Both);
+
+    assert!(runtime.active_session_ids().is_empty());
+    assert!(cgroup.list_session_cgroups().unwrap().is_empty());
+    assert!(service.list_sessions().await.is_empty());
+    assert_eq!(service.capacity().await.active_sessions, 0);
+
+    let events = captured.events.lock().unwrap();
+    assert!(
+        events.iter().any(|e| {
+            e.get("event").map(String::as_str) == Some("rbi_orphan_reaped")
+                && e.get("reason").map(String::as_str) == Some("heartbeat_expired")
+                && e.get("session_id").map(String::as_str) == Some(sid1.to_string().as_str())
+        }),
+        "expected rbi_orphan_reaped audit event with reason=heartbeat_expired, got {events:?}"
+    );
+    drop(events);
+
+    // 5. max_sessions slot is now free -> sid2 succeeds cleanly.
+    let spawn2_ok = quic_control_request(
+        &conn,
+        &BrokerRequest::SpawnSession {
+            session_id: sid2,
+            profile: SessionProfile::Standard,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(spawn2_ok, BrokerResponse::SessionSpawned { .. }),
+        "expected sid2 to succeed after heartbeat_ttl reap freed max_sessions, got {spawn2_ok:?}"
+    );
+
+    let _ = quic_control_request(&conn, &BrokerRequest::DestroySession { session_id: sid2 }).await;
+    conn.close(0u32.into(), b"done");
+    client_ep.close(0u32.into(), b"done");
+    server_handle.shutdown().await;
+}
+
+struct BlockingDestroyRuntime {
+    inner: MockContainerRuntime,
+    destroy_entered: Arc<tokio::sync::Notify>,
+    destroy_release: Arc<tokio::sync::Notify>,
+    block_next_destroy: std::sync::atomic::AtomicBool,
+}
+
+impl BlockingDestroyRuntime {
+    fn new() -> Self {
+        Self {
+            inner: MockContainerRuntime::new(),
+            destroy_entered: Arc::new(tokio::sync::Notify::new()),
+            destroy_release: Arc::new(tokio::sync::Notify::new()),
+            block_next_destroy: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ContainerRuntime for BlockingDestroyRuntime {
+    async fn spawn(&self, spec: &RuntimeSpawnSpec) -> Result<RuntimeTaskInfo, BrokerError> {
+        self.inner.spawn(spec).await
+    }
+
+    async fn destroy(&self, session_id: Uuid) -> Result<(), BrokerError> {
+        if self
+            .block_next_destroy
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            self.destroy_entered.notify_one();
+            self.destroy_release.notified().await;
+        }
+        self.inner.destroy(session_id).await
+    }
+
+    async fn list_tasks(&self) -> Result<Vec<Uuid>, BrokerError> {
+        self.inner.list_tasks().await
+    }
+}
+
+#[tokio::test]
+async fn remote_quic_cdp_pipe_rejects_double_claim_unknown_and_destroying_sessions() {
+    use warpgate_rbi_broker::{
+        RemoteQuicBrokerListener, RemoteQuicTlsConfig, STREAM_KIND_CDP_PIPE,
+    };
+
+    let pki = TestMtlsPki::generate("rbi-worker-cdp.local");
+    let tmp = TempDir::new().unwrap();
+    let (uid, _) = current_uid_gid();
+    let cgroup = CgroupManager::new(tmp.path().join("cgroups"));
+    let runtime = Arc::new(BlockingDestroyRuntime::new());
+    let config = make_broker_config(
+        &tmp,
+        PeerAuthPolicy::allow_uids(vec![uid]),
+        Duration::from_secs(3600),
+        Duration::from_secs(60),
+    );
+    let service = Arc::new(BrokerService::new(config, cgroup, runtime.clone()));
+    let tls_cfg = RemoteQuicTlsConfig::from_pem_bytes(
+        pki.server_cert_pem.clone(),
+        pki.server_key_pem.clone(),
+        pki.ca_cert_pem.clone(),
+    );
+    let listener = RemoteQuicBrokerListener::bind(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        &tls_cfg,
+        Arc::clone(&service),
+    )
+    .unwrap();
+    let server_addr = listener.local_addr();
+    let server_handle = listener.start_background();
+
+    let client_ep = build_test_quic_client_endpoint(
+        &pki.ca_cert_pem,
+        Some((&pki.client_cert_pem, &pki.client_key_pem)),
+    );
+    let conn = client_ep
+        .connect(server_addr, "rbi-worker-cdp.local")
+        .unwrap()
+        .await
+        .unwrap();
+
+    let open_cdp_raw = |conn: quinn::Connection, sid: Uuid| async move {
+        let (mut send, recv) = conn.open_bi().await.unwrap();
+        let mut header = [0u8; 17];
+        header[0] = STREAM_KIND_CDP_PIPE;
+        header[1..17].copy_from_slice(sid.as_bytes());
+        send.write_all(&header).await.unwrap();
+        (send, recv)
+    };
+
+    // 1. Unknown session ID MUST be rejected with stream reset code 4.
+    let (_send_unknown, mut recv_unknown) = open_cdp_raw(conn.clone(), Uuid::new_v4()).await;
+    let mut probe = [0u8; 16];
+    let unknown_res = tokio::time::timeout(Duration::from_secs(3), recv_unknown.read(&mut probe))
+        .await
+        .expect("unknown 0x02 stream must be rejected promptly");
+    assert!(
+        matches!(unknown_res, Err(quinn::ReadError::Reset(code)) if code == 4u32.into()),
+        "expected QUIC reset(4) for unknown session 0x02 claim, got {unknown_res:?}"
+    );
+
+    // 2. Active session: first 0x02 claim succeeds and proxies to guest UDS; second claim is rejected.
+    let sid1 = Uuid::new_v4();
+    let spawned1 = match quic_control_request(
+        &conn,
+        &BrokerRequest::SpawnSession {
+            session_id: sid1,
+            profile: SessionProfile::Standard,
+        },
+    )
+    .await
+    .unwrap()
+    {
+        BrokerResponse::SessionSpawned { session } => session,
+        other => panic!("expected SessionSpawned, got {other:?}"),
+    };
+    if let Some(parent) = spawned1.vsock_uds_path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let _ = fs::remove_file(&spawned1.vsock_uds_path);
+    let guest_listener = UnixListener::bind(&spawned1.vsock_uds_path).unwrap();
+    let guest_echo = tokio::spawn(async move {
+        let (mut s, _) = guest_listener.accept().await.unwrap();
+        let mut buf = [0u8; 4];
+        s.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+        s.write_all(b"pong").await.unwrap();
+    });
+
+    let (mut send_first, mut recv_first) = open_cdp_raw(conn.clone(), sid1).await;
+    send_first.write_all(b"ping").await.unwrap();
+    let mut reply = [0u8; 4];
+    tokio::time::timeout(Duration::from_secs(3), recv_first.read_exact(&mut reply))
+        .await
+        .expect("first 0x02 claim timed out")
+        .unwrap();
+    assert_eq!(&reply, b"pong");
+    guest_echo.await.unwrap();
+
+    // Double-claim on sid1 MUST be rejected with stream reset code 4.
+    let (_send_dup, mut recv_dup) = open_cdp_raw(conn.clone(), sid1).await;
+    let dup_res = tokio::time::timeout(Duration::from_secs(3), recv_dup.read(&mut probe))
+        .await
+        .expect("double-claimed 0x02 stream must be rejected promptly");
+    assert!(
+        matches!(dup_res, Err(quinn::ReadError::Reset(code)) if code == 4u32.into()),
+        "expected QUIC reset(4) for double-claimed 0x02 stream, got {dup_res:?}"
+    );
+    drop((send_first, recv_first));
+    let _ = quic_control_request(&conn, &BrokerRequest::DestroySession { session_id: sid1 }).await;
+
+    // 3. Session in `SessionState::Destroying` MUST reject 0x02 claim with reset code 4.
+    let sid2 = Uuid::new_v4();
+    let spawn2 = quic_control_request(
+        &conn,
+        &BrokerRequest::SpawnSession {
+            session_id: sid2,
+            profile: SessionProfile::Standard,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(spawn2, BrokerResponse::SessionSpawned { .. }));
+
+    runtime
+        .block_next_destroy
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let svc_destroy = Arc::clone(&service);
+    let destroy_task = tokio::spawn(async move { svc_destroy.destroy_session(sid2).await });
+
+    tokio::time::timeout(Duration::from_secs(2), runtime.destroy_entered.notified())
+        .await
+        .expect("destroy_session should enter runtime.destroy()");
+
+    let listed = service.list_sessions().await;
+    assert!(
+        listed
+            .iter()
+            .any(|s| s.session_id == sid2 && s.state == SessionState::Destroying),
+        "expected sid2 to be in Destroying state, got {listed:?}"
+    );
+
+    let (_send_destroying, mut recv_destroying) = open_cdp_raw(conn.clone(), sid2).await;
+    let destroying_res =
+        tokio::time::timeout(Duration::from_secs(3), recv_destroying.read(&mut probe))
+            .await
+            .expect("Destroying session 0x02 claim must be rejected promptly");
+    assert!(
+        matches!(destroying_res, Err(quinn::ReadError::Reset(code)) if code == 4u32.into()),
+        "expected QUIC reset(4) for Destroying session 0x02 claim, got {destroying_res:?}"
+    );
+
+    runtime.destroy_release.notify_one();
+    destroy_task.await.unwrap().unwrap();
+
+    // 4. Cancelling/destroying a session while 0x02 connect retries are in-flight aborts promptly.
+    let sid3 = Uuid::new_v4();
+    let spawn3 = quic_control_request(
+        &conn,
+        &BrokerRequest::SpawnSession {
+            session_id: sid3,
+            profile: SessionProfile::Standard,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(spawn3, BrokerResponse::SessionSpawned { .. }));
+
+    // Do NOT bind sid3's guest UDS so broker enters the connect retry loop; then destroy sid3.
+    let (_send_retry, mut recv_retry) = open_cdp_raw(conn.clone(), sid3).await;
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    service.destroy_session(sid3).await.unwrap();
+
+    let cancel_res = tokio::time::timeout(Duration::from_secs(3), recv_retry.read(&mut probe))
+        .await
+        .expect("destroying session must cancel in-flight 0x02 connect retry promptly");
+    assert!(
+        matches!(cancel_res, Err(quinn::ReadError::Reset(code)) if code == 4u32.into()),
+        "expected QUIC reset(4) on cancelled 0x02 connect retry, got {cancel_res:?}"
+    );
+
+    conn.close(0u32.into(), b"done");
+    client_ep.close(0u32.into(), b"done");
+    server_handle.shutdown().await;
 }

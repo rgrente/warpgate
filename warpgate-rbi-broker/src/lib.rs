@@ -20,14 +20,19 @@ pub mod error;
 pub mod guest;
 pub mod peer_cred;
 pub mod protocol;
+pub mod remote;
 pub mod runtime;
 pub mod vsock;
 
-pub use audit::{OrphanReapReason, OrphanReapSource, emit_orphan_reaped, emit_peer_denied};
+pub use audit::{
+    OrphanReapReason, OrphanReapSource, emit_orphan_reaped, emit_peer_denied,
+    emit_remote_peer_denied,
+};
 pub use broker::{
-    BrokerClient, BrokerConfig, BrokerServerHandle, BrokerService, DEFAULT_MAX_LEASE_TTL,
-    DEFAULT_MAX_SESSIONS, DEFAULT_MAX_VSOCK_EGRESS_CONNS_PER_CID, DEFAULT_RECONCILE_INTERVAL,
-    DEFAULT_SOCKET_MODE, KernelEgressRejectReason, KernelEgressRouter, ReapedOrphan,
+    BrokerClient, BrokerConfig, BrokerServerHandle, BrokerService, DEFAULT_HEARTBEAT_TTL,
+    DEFAULT_MAX_LEASE_TTL, DEFAULT_MAX_SESSIONS, DEFAULT_MAX_VSOCK_EGRESS_CONNS_PER_CID,
+    DEFAULT_RECONCILE_INTERVAL, DEFAULT_SOCKET_MODE, GuestControlTarget, KernelEgressRejectReason,
+    KernelEgressRouter, ReapedOrphan,
 };
 pub use cgroup::{CgroupKillMethod, CgroupLimits, CgroupManager, SESSION_CGROUP_PREFIX};
 pub use error::BrokerError;
@@ -57,8 +62,13 @@ pub use vsock::{
 };
 pub use peer_cred::{PeerAuthPolicy, PeerIdentity, verify_peer_cred};
 pub use protocol::{
-    BrokerRequest, BrokerResponse, ErrorCode, MAX_FRAME_BYTES, SessionInfo, SessionProfile,
-    SessionState, read_frame, write_frame,
+    BrokerCapacity, BrokerRequest, BrokerResponse, ErrorCode, MAX_FRAME_BYTES, REMOTE_BROKER_ALPN,
+    RemoteStreamKind, STREAM_KIND_CDP_PIPE, STREAM_KIND_CONTROL, STREAM_KIND_EGRESS_TUNNEL,
+    STREAM_KIND_MEDIA_TUNNEL, SessionInfo, SessionProfile, SessionState, read_frame, write_frame,
+};
+pub use remote::{
+    QuicBiStream, REMOTE_CONTROL_READ_TIMEOUT, RemoteQuicBrokerListener, RemoteQuicServerHandle,
+    RemoteQuicTlsConfig, open_remote_tunnel_stream,
 };
 pub use runtime::{
     CONTAINER_ID_PREFIX, ContainerRuntime, CtrKataConfig, CtrKataRuntime,

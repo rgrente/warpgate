@@ -21,6 +21,7 @@ pub mod origin;
 pub mod policy;
 pub mod protocol;
 pub mod proxy;
+pub mod remote_broker;
 pub mod session;
 pub mod tls_ca;
 pub mod tls_sni;
@@ -39,14 +40,16 @@ pub use cdp::{
 pub use dns::{DEFAULT_DNS_TIMEOUT, DnsResolver, TokioDnsResolver, resolve_and_pin};
 pub use error::{EgressProxyError, RbiError};
 pub use ip_filter::{
-    IpBlockReason, PRIVATE_NETS, UNCONDITIONALLY_FORBIDDEN_NETS, check_ip, validate_all_ips,
+    IpBlockReason, PRIVATE_NETS, UNCONDITIONALLY_FORBIDDEN_NETS, check_ip,
+    merge_host_management_ips, validate_all_ips,
 };
 pub use manager::{
     BrokerSandboxLauncher, DEFAULT_BROKER_SOCKET_PATH, DEFAULT_EGRESS_SOCKET_DIR,
     DEFAULT_MAX_SESSIONS_PER_USER, DEFAULT_MAX_TOTAL_SESSIONS, ENV_BROKER_SOCKET_PATH,
     ENV_EGRESS_SOCKET_DIR, RbiClientManager, RbiManagerConfig, RbiSandboxInstance,
     RbiSandboxLauncher, SandboxLaunchTimings, TARGET_POLL_BACKOFF_SCHEDULE, TARGET_POLL_INTERVAL,
-    TARGET_POLL_MAX_ATTEMPTS, build_guest_session_config, target_poll_delay,
+    TARGET_POLL_MAX_ATTEMPTS, build_guest_session_config, perform_guest_handshake_on_stream,
+    target_poll_delay,
 };
 pub use media::{
     AdaptiveMediaConfig, AdaptiveMediaController, BoundedFrameQueue, DEFAULT_INITIAL_QUALITY,
@@ -68,6 +71,11 @@ pub use protocol::{
 pub use proxy::{EgressProxy, TcpUpstreamConnector, UpstreamConnector};
 #[cfg(unix)]
 pub use proxy::{DEFAULT_MAX_CONCURRENT_CONNECTIONS, UdsEgressHandle, UdsEgressListener};
+pub use remote_broker::{
+    BrokerPool, BrokerPoolWorker, BrokerTransport, DEFAULT_HEARTBEAT_INTERVAL,
+    RemoteBrokerEndpointConfig, RemoteHeartbeatGuard, RemoteQuicBrokerClient, WorkerCandidate,
+    select_least_loaded_worker,
+};
 pub use session::{INPUT_CHANNEL_CAPACITY, RbiSession, RbiSessionTimers, run_limit_timers};
 pub use tls_ca::{SessionTlsCa, build_insecure_upstream_client_config};
 pub use tls_sni::{
