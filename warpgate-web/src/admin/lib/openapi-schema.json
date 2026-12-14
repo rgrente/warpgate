@@ -5539,6 +5539,35 @@
         ],
         "operationId": "get_gitops_history_latest"
       }
+    },
+    "/network/connection-security": {
+      "get": {
+        "summary": "TLS params of this request's connection",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConnectionSecurity"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": ""
+          }
+        },
+        "security": [
+          {
+            "TokenSecurityScheme": []
+          },
+          {
+            "CookieSecurityScheme": []
+          }
+        ],
+        "operationId": "get_connection_security"
+      }
     }
   },
   "components": {
@@ -5878,7 +5907,7 @@
           },
           "serve_through_warpgate": {
             "type": "boolean",
-            "description": "Stream recordings through Warpgate instead of redirecting the browser to\na SAS URL.\n\nRedirecting is cheaper — the bytes never touch Warpgate — but it needs\nthe container to carry a CORS policy allowing this origin to issue Range\nrequests, and it needs the browser to be able to reach the storage\naccount at all, which it cannot when the account sits behind a private\nendpoint.",
+            "description": "Stream recordings through Warpgate instead of redirecting the browser to\na SAS URL.\n\nRedirecting is cheaper \u2014 the bytes never touch Warpgate \u2014 but it needs\nthe container to carry a CORS policy allowing this origin to issue Range\nrequests, and it needs the browser to be able to reach the storage\naccount at all, which it cannot when the account sits behind a private\nendpoint.",
             "default": false
           }
         }
@@ -9341,6 +9370,9 @@
           },
           {
             "$ref": "#/components/schemas/TargetOptions_TargetRdpOptions"
+          },
+          {
+            "$ref": "#/components/schemas/TargetOptions_TargetRemoteBrowserOptions"
           }
         ],
         "discriminator": {
@@ -9352,7 +9384,8 @@
             "MySql": "#/components/schemas/TargetOptions_TargetMySqlOptions",
             "Postgres": "#/components/schemas/TargetOptions_TargetPostgresOptions",
             "Vnc": "#/components/schemas/TargetOptions_TargetVncOptions",
-            "Rdp": "#/components/schemas/TargetOptions_TargetRdpOptions"
+            "Rdp": "#/components/schemas/TargetOptions_TargetRdpOptions",
+            "RemoteBrowser": "#/components/schemas/TargetOptionsTargetRemoteBrowserOptions"
           }
         }
       },
@@ -10456,6 +10489,274 @@
       "WorkloadIdentityCredentials": {
         "type": "object",
         "title": "WorkloadIdentityCredentials"
+      },
+      "ConnectionSecurity": {
+        "type": "object",
+        "title": "ConnectionSecurity",
+        "required": [
+          "tls_version",
+          "post_quantum"
+        ],
+        "properties": {
+          "tls_version": {
+            "type": "string"
+          },
+          "key_exchange": {
+            "type": "string"
+          },
+          "post_quantum": {
+            "type": "boolean"
+          }
+        }
+      },
+      "PostQuantumService": {
+        "type": "string",
+        "description": "A service that Warpgate itself connects to",
+        "enum": [
+          "Ldap",
+          "Sso",
+          "SecretBackends",
+          "RecordingStorage",
+          "Aws",
+          "Gitops",
+          "Analytics"
+        ]
+      },
+      "PostQuantumTargetProtocol": {
+        "type": "string",
+        "description": "A protocol whose target connections can be required to use a\npost-quantum key exchange",
+        "enum": [
+          "Http",
+          "Ssh",
+          "MySql",
+          "Postgres",
+          "Kubernetes",
+          "Rdp"
+        ]
+      },
+      "Protocol": {
+        "type": "string",
+        "enum": [
+          "Http",
+          "Ssh",
+          "MySql",
+          "Postgres",
+          "Kubernetes",
+          "Vnc",
+          "Rdp",
+          "RemoteBrowser"
+        ]
+      },
+      "RemoteBrowserClipboardMode": {
+        "type": "string",
+        "enum": [
+          "disabled",
+          "copy_only",
+          "paste_only",
+          "bidirectional"
+        ]
+      },
+      "RemoteBrowserSessionLimits": {
+        "type": "object",
+        "title": "RemoteBrowserSessionLimits",
+        "properties": {
+          "max_duration_seconds": {
+            "type": "integer",
+            "format": "uint32",
+            "description": "Maximum session duration in seconds",
+            "minimum": 60.0
+          },
+          "idle_timeout_seconds": {
+            "type": "integer",
+            "format": "uint32",
+            "description": "Idle timeout in seconds",
+            "minimum": 30.0
+          },
+          "viewport_max": {
+            "description": "Maximum viewport dimensions",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/RemoteBrowserViewport"
+              },
+              {
+                "description": "Maximum viewport dimensions"
+              }
+            ]
+          }
+        }
+      },
+      "RemoteBrowserTransferPolicy": {
+        "type": "object",
+        "title": "RemoteBrowserTransferPolicy",
+        "required": [
+          "clipboard"
+        ],
+        "properties": {
+          "clipboard": {
+            "$ref": "#/components/schemas/RemoteBrowserClipboardMode"
+          },
+          "upload": {
+            "type": "boolean",
+            "default": false
+          },
+          "download": {
+            "type": "boolean",
+            "default": false
+          },
+          "print": {
+            "type": "boolean",
+            "default": false
+          }
+        }
+      },
+      "RemoteBrowserViewport": {
+        "type": "object",
+        "title": "RemoteBrowserViewport",
+        "required": [
+          "width",
+          "height"
+        ],
+        "properties": {
+          "width": {
+            "type": "integer",
+            "format": "uint16",
+            "maximum": 7680.0,
+            "minimum": 320.0
+          },
+          "height": {
+            "type": "integer",
+            "format": "uint16",
+            "maximum": 4320.0,
+            "minimum": 240.0
+          }
+        }
+      },
+      "SshCryptoLevel": {
+        "type": "string",
+        "enum": [
+          "AllowLegacy",
+          "Modern",
+          "PostQuantumOnly"
+        ]
+      },
+      "TargetOptions_TargetRemoteBrowserOptions": {
+        "allOf": [
+          {
+            "type": "object",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "RemoteBrowser"
+                ],
+                "example": "RemoteBrowser"
+              }
+            }
+          },
+          {
+            "$ref": "#/components/schemas/TargetRemoteBrowserOptions"
+          }
+        ]
+      },
+      "TargetRemoteBrowserOptions": {
+        "type": "object",
+        "title": "TargetRemoteBrowserOptions",
+        "required": [
+          "url"
+        ],
+        "properties": {
+          "url": {
+            "type": "string"
+          },
+          "allowed_origins": {
+            "type": "array",
+            "default": [],
+            "items": {
+              "type": "string"
+            }
+          },
+          "allow_private_egress": {
+            "type": "boolean",
+            "default": false
+          },
+          "tls": {
+            "default": {
+              "ca": null,
+              "crypto_level": "Normal",
+              "mode": "Preferred",
+              "verify": true
+            },
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/Tls"
+              },
+              {
+                "default": {
+                  "ca": null,
+                  "crypto_level": "Normal",
+                  "mode": "Preferred",
+                  "verify": true
+                }
+              }
+            ]
+          },
+          "transfer_policy": {
+            "default": {
+              "clipboard": "disabled",
+              "download": false,
+              "print": false,
+              "upload": false
+            },
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/RemoteBrowserTransferPolicy"
+              },
+              {
+                "default": {
+                  "clipboard": "disabled",
+                  "download": false,
+                  "print": false,
+                  "upload": false
+                }
+              }
+            ]
+          },
+          "session_limits": {
+            "default": {
+              "idle_timeout_seconds": 900,
+              "max_duration_seconds": 3600,
+              "viewport_max": {
+                "height": 1080,
+                "width": 1920
+              }
+            },
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/RemoteBrowserSessionLimits"
+              },
+              {
+                "default": {
+                  "idle_timeout_seconds": 900,
+                  "max_duration_seconds": 3600,
+                  "viewport_max": {
+                    "height": 1080,
+                    "width": 1920
+                  }
+                }
+              }
+            ]
+          }
+        }
+      },
+      "TlsCryptoLevel": {
+        "type": "string",
+        "enum": [
+          "Normal",
+          "PostQuantumOnly"
+        ]
       }
     },
     "securitySchemes": {
