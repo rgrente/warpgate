@@ -223,6 +223,17 @@ impl Default for AdaptiveMediaConfig {
     }
 }
 
+/// Steady-state frame delivery counters tracked by [`AdaptiveMediaController`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MediaStats {
+    /// Total screencast frames forwarded to the session outbox.
+    pub frames_sent: u64,
+    /// Total frame payload bytes forwarded to the session outbox.
+    pub bytes_sent: u64,
+    /// Total frames shed by the bounded session outbox due to slow-client backpressure.
+    pub outbox_drops: u64,
+}
+
 /// Adaptive frame-pacing controller for `Page.startScreencast`.
 ///
 /// Steps down JPEG/WebP quality and increases `every_nth_frame` when the bounded outbound queue
@@ -236,6 +247,7 @@ pub struct AdaptiveMediaController {
     viewport_height: u16,
     healthy_streak: u32,
     next_seq: u64,
+    stats: MediaStats,
 }
 
 impl AdaptiveMediaController {
@@ -258,7 +270,13 @@ impl AdaptiveMediaController {
             viewport_height: viewport_height.max(MIN_VIEWPORT_HEIGHT),
             healthy_streak: 0,
             next_seq: 1,
+            stats: MediaStats::default(),
         }
+    }
+
+    /// Returns cumulative steady-state frame delivery counters for this session.
+    pub const fn stats(&self) -> MediaStats {
+        self.stats
     }
 
     #[must_use]
@@ -294,10 +312,24 @@ impl AdaptiveMediaController {
         self.current_params()
     }
 
+    /// Records a forwarded frame (`frame_bytes` payload size) together with any outbox drops
+    /// (`dropped_delta`) caused by enqueueing it, updating cumulative [`MediaStats`] and returning
+    /// updated [`ScreencastParams`] if quality or frame-skip parameters changed.
+    pub fn record_frame_delivery(
+        &mut self,
+        frame_bytes: usize,
+        dropped_delta: u64,
+    ) -> Option<ScreencastParams> {
+        self.stats.frames_sent = self.stats.frames_sent.saturating_add(1);
+        self.stats.bytes_sent = self.stats.bytes_sent.saturating_add(frame_bytes as u64);
+        self.on_frame_delivery(dropped_delta)
+    }
+
     /// Records congestion (`dropped_delta > 0` frames shed). Returns updated [`ScreencastParams`]
     /// if the quality or frame-skip parameters changed and screencast should be reconfigured.
     pub fn on_frame_delivery(&mut self, dropped_delta: u64) -> Option<ScreencastParams> {
         if dropped_delta > 0 {
+            self.stats.outbox_drops = self.stats.outbox_drops.saturating_add(dropped_delta);
             self.healthy_streak = 0;
             let prev_quality = self.quality;
             let prev_skip = self.every_nth_frame;
@@ -340,5 +372,29 @@ impl AdaptiveMediaController {
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_media_controller_tracks_steady_state_stats() {
+        let mut ctrl = AdaptiveMediaController::new(AdaptiveMediaConfig::default(), 1280, 720);
+        assert_eq!(ctrl.stats(), MediaStats::default());
+
+        let _ = ctrl.record_frame_delivery(1024, 0);
+        let _ = ctrl.record_frame_delivery(2048, 2);
+        let _ = ctrl.record_frame_delivery(512, 1);
+
+        assert_eq!(
+            ctrl.stats(),
+            MediaStats {
+                frames_sent: 3,
+                bytes_sent: 3584,
+                outbox_drops: 3,
+            }
+        );
     }
 }

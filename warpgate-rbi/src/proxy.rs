@@ -1202,7 +1202,14 @@ async fn forward_chunked_body<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 
         let line_str = std::str::from_utf8(&line)
             .map_err(|_| EgressProxyError::InvalidRequest("non-UTF-8 chunk size line".to_owned()))?;
-        let trimmed = line_str.trim_end_matches("\r\n");
+        let trimmed = line_str.strip_suffix("\r\n").ok_or_else(|| {
+            EgressProxyError::InvalidRequest("chunk size line missing CRLF".to_owned())
+        })?;
+        if trimmed.bytes().any(|b| b == b'\r' || b == b'\n') {
+            return Err(EgressProxyError::InvalidRequest(
+                "bare CR or LF inside chunk size or extension line".to_owned(),
+            ));
+        }
         let hex_size = trimmed
             .split(';')
             .next()
@@ -1217,12 +1224,23 @@ async fn forward_chunked_body<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
             EgressProxyError::InvalidRequest("invalid hex chunk size".to_owned())
         })?;
 
-        writer.write_all(&line).await?;
+        // Canonically re-serialize the validated chunk size (dropping any chunk extensions) so
+        // downstream chunk-extension quirks can never desynchronize upstream parsers.
+        let canonical_line = format!("{chunk_size:x}\r\n");
+        writer.write_all(canonical_line.as_bytes()).await?;
 
         if chunk_size == 0 {
             // Forward optional trailer headers until empty CRLF line.
             loop {
                 let trailer = read_crlf_line(reader, &mut buf, MAX_CHUNK_LINE_BYTES).await?;
+                let trailer_body = trailer.strip_suffix(b"\r\n").ok_or_else(|| {
+                    EgressProxyError::InvalidRequest("chunk trailer line missing CRLF".to_owned())
+                })?;
+                if trailer_body.iter().any(|&b| b == b'\r' || b == b'\n') {
+                    return Err(EgressProxyError::InvalidRequest(
+                        "bare CR or LF inside chunk trailer line".to_owned(),
+                    ));
+                }
                 writer.write_all(&trailer).await?;
                 if trailer.as_ref() == b"\r\n" {
                     return Ok(());

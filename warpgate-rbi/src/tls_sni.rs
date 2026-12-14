@@ -13,6 +13,7 @@ pub const DEFAULT_TLS_PEEK_TIMEOUT: Duration = Duration::from_secs(5);
 const TLS_CONTENT_TYPE_HANDSHAKE: u8 = 0x16;
 const TLS_HANDSHAKE_CLIENT_HELLO: u8 = 0x01;
 const TLS_EXT_SERVER_NAME: u16 = 0x0000;
+const TLS_EXT_ENCRYPTED_CLIENT_HELLO: u16 = 0xfe0d;
 const TLS_SNI_HOST_NAME_TYPE: u8 = 0x00;
 const TLS_RECORD_HEADER_LEN: usize = 5;
 const TLS_MAX_RECORD_PAYLOAD: usize = 16_384;
@@ -38,6 +39,9 @@ pub enum TlsPeekError {
     #[error("TLS ClientHello did not include an SNI host_name extension")]
     MissingSni,
 
+    #[error("TLS 1.3 Encrypted Client Hello (ECH) extension is forbidden")]
+    EncryptedClientHelloForbidden,
+
     #[error("I/O error while reading TLS ClientHello: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -48,6 +52,9 @@ impl TlsPeekError {
             Self::Timeout => EgressBlockReason::TlsPeekTimeout,
             Self::ClientHelloTooLarge { .. } => EgressBlockReason::TlsClientHelloTooLarge,
             Self::MissingSni => EgressBlockReason::TlsSniMissing,
+            Self::EncryptedClientHelloForbidden => {
+                EgressBlockReason::TlsEncryptedClientHelloForbidden
+            }
             Self::NotTls | Self::UnexpectedEof | Self::InvalidClientHello(_) | Self::Io(_) => {
                 EgressBlockReason::TlsNotDetected
             }
@@ -304,6 +311,10 @@ fn parse_client_hello_sni_with_policy(
         let ext_len = usize::from(ext_cursor.read_u16()?);
         let ext_data = ext_cursor.read_exact(ext_len)?;
 
+        if ext_type == TLS_EXT_ENCRYPTED_CLIENT_HELLO {
+            return Err(TlsPeekError::EncryptedClientHelloForbidden);
+        }
+
         if ext_type == TLS_EXT_SERVER_NAME {
             if found_sni.is_some() {
                 return Err(TlsPeekError::InvalidClientHello(
@@ -411,5 +422,93 @@ impl<'a> ByteCursor<'a> {
             .try_into()
             .map_err(|_| TlsPeekError::InvalidClientHello("truncated u24"))?;
         Ok(((usize::from(b0)) << 16) | ((usize::from(b1)) << 8) | usize::from(b2))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_client_hello_handshake(sni: Option<&str>, extra_exts: &[(u16, &[u8])]) -> Vec<u8> {
+        let mut body = Vec::new();
+        // legacy_version TLS 1.2 (0x0303)
+        body.extend_from_slice(&[0x03, 0x03]);
+        // 32-byte random
+        body.extend_from_slice(&[0x11; 32]);
+        // legacy_session_id length = 0
+        body.push(0x00);
+        // cipher_suites: 1 suite (0x1301)
+        body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]);
+        // legacy_compression_methods: 1 null method
+        body.extend_from_slice(&[0x01, 0x00]);
+
+        let mut exts = Vec::new();
+        if let Some(host) = sni {
+            let host_bytes = host.as_bytes();
+            let entry_len = 1 + 2 + host_bytes.len();
+            let sni_ext_len = 2 + entry_len;
+            exts.extend_from_slice(&TLS_EXT_SERVER_NAME.to_be_bytes());
+            exts.extend_from_slice(&(sni_ext_len as u16).to_be_bytes());
+            exts.extend_from_slice(&(entry_len as u16).to_be_bytes());
+            exts.push(TLS_SNI_HOST_NAME_TYPE);
+            exts.extend_from_slice(&(host_bytes.len() as u16).to_be_bytes());
+            exts.extend_from_slice(host_bytes);
+        }
+        for &(ext_type, ext_data) in extra_exts {
+            exts.extend_from_slice(&ext_type.to_be_bytes());
+            exts.extend_from_slice(&(ext_data.len() as u16).to_be_bytes());
+            exts.extend_from_slice(ext_data);
+        }
+        if !exts.is_empty() {
+            body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+            body.extend_from_slice(&exts);
+        }
+
+        let mut handshake = Vec::with_capacity(4 + body.len());
+        handshake.push(TLS_HANDSHAKE_CLIENT_HELLO);
+        let len = body.len();
+        handshake.push(((len >> 16) & 0xff) as u8);
+        handshake.push(((len >> 8) & 0xff) as u8);
+        handshake.push((len & 0xff) as u8);
+        handshake.extend_from_slice(&body);
+        handshake
+    }
+
+    #[test]
+    fn rejects_encrypted_client_hello_extension_even_with_outer_sni() {
+        // Synthetic ECH extension payload (type = outer (0x00), dummy cipher/config/enc/payload).
+        let ech_payload = [0x00, 0x00, 0x01, 0x00, 0x01, 0xaa, 0x00, 0x02, 0xbb, 0xcc];
+
+        // 1. ClientHello with both valid outer SNI and ECH (0xfe0d) must be rejected.
+        let with_sni_and_ech = build_client_hello_handshake(
+            Some("outer.example.com"),
+            &[(TLS_EXT_ENCRYPTED_CLIENT_HELLO, &ech_payload)],
+        );
+        let err = parse_client_hello_sni(&with_sni_and_ech).unwrap_err();
+        assert!(matches!(err, TlsPeekError::EncryptedClientHelloForbidden));
+        assert_eq!(
+            err.to_block_reason(),
+            EgressBlockReason::TlsEncryptedClientHelloForbidden
+        );
+
+        // 2. ClientHello with ECH (0xfe0d) and require_sni = false (IP literal target) must also be rejected.
+        let err_no_sni_req =
+            parse_client_hello_sni_with_policy(&with_sni_and_ech, false).unwrap_err();
+        assert!(matches!(
+            err_no_sni_req,
+            TlsPeekError::EncryptedClientHelloForbidden
+        ));
+
+        // 3. ClientHello with ECH (0xfe0d) alone (no SNI) must be rejected with EncryptedClientHelloForbidden.
+        let ech_only =
+            build_client_hello_handshake(None, &[(TLS_EXT_ENCRYPTED_CLIENT_HELLO, &ech_payload)]);
+        assert!(matches!(
+            parse_client_hello_sni(&ech_only),
+            Err(TlsPeekError::EncryptedClientHelloForbidden)
+        ));
+
+        // 4. Normal ClientHello with SNI and a benign non-ECH extension still succeeds.
+        let benign = build_client_hello_handshake(Some("app.example.com"), &[(0x002b, &[0x02, 0x03, 0x04])]);
+        assert_eq!(parse_client_hello_sni(&benign).unwrap(), "app.example.com");
     }
 }

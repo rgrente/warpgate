@@ -13,7 +13,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
-use tracing::{Instrument, debug, info_span, warn};
+use tracing::{Instrument, debug, info, info_span, warn};
 use uuid::Uuid;
 use warpgate_common::{
     Protocol, RemoteBrowserClipboardMode, TargetRemoteBrowserOptions, UserSessionId, WarpgateError,
@@ -63,10 +63,33 @@ pub const ENV_EGRESS_SOCKET_DIR: &str = "WARPGATE_RBI_EGRESS_DIR";
 pub const ENV_MANAGEMENT_IPS: &str = "WARPGATE_RBI_MANAGEMENT_IPS";
 /// Bounded timeout for sandbox spawn + single-shot guest handshake.
 pub const SANDBOX_LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
-/// Interval between fallback `Target.getTargets` polls while awaiting initial page attachment.
-pub const TARGET_POLL_INTERVAL: Duration = Duration::from_millis(500);
-/// Maximum number of fallback `Target.getTargets` poll attempts (40 x 500ms = 20s).
-pub const TARGET_POLL_MAX_ATTEMPTS: usize = 40;
+/// Bounded fast backoff schedule for fallback `Target.getTargets` polls while awaiting initial
+/// page attachment (`50ms`, `100ms`, `150ms`, then capped at `250ms`).
+pub const TARGET_POLL_BACKOFF_SCHEDULE: [Duration; 4] = [
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+    Duration::from_millis(150),
+    Duration::from_millis(250),
+];
+/// Initial interval between fallback `Target.getTargets` polls while awaiting initial page attachment.
+pub const TARGET_POLL_INTERVAL: Duration = TARGET_POLL_BACKOFF_SCHEDULE[0];
+/// Maximum number of fallback `Target.getTargets` poll attempts (~20s total budget with bounded
+/// fast backoff: `50 + 100 + 150 + 78 * 250 = 19.8s`).
+pub const TARGET_POLL_MAX_ATTEMPTS: usize = 81;
+/// Interval between periodic steady-state media summary logs for active sessions.
+const MEDIA_STATS_LOG_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Returns the bounded backoff delay before the next fallback `Target.getTargets` poll
+/// (`attempt` is 0-indexed: `50ms`, `100ms`, `150ms`, `250ms`, capped at `250ms`).
+pub const fn target_poll_delay(attempt: usize) -> Duration {
+    let last = TARGET_POLL_BACKOFF_SCHEDULE.len() - 1;
+    let idx = if attempt < last { attempt } else { last };
+    TARGET_POLL_BACKOFF_SCHEDULE[idx]
+}
+
+fn duration_ms(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
 /// Minimum interval between consecutive `NavigationState` messages pushed to the viewer client.
 /// Rapid bursts (e.g., `history.pushState` loops) are coalesced and the latest state is flushed
 /// once the interval elapses.
@@ -210,9 +233,19 @@ pub fn build_guest_session_config(
     }
 }
 
+/// Stage timing breakdown captured while launching an isolated sandbox.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SandboxLaunchTimings {
+    /// Milliseconds spent in broker `spawn_session` (cold spawn or warm-pool claim).
+    pub spawn_ms: u64,
+    /// Milliseconds spent completing the host-to-guest control handshake.
+    pub handshake_ms: u64,
+}
+
 /// Running isolated sandbox instance returned by [`RbiSandboxLauncher`].
 pub struct RbiSandboxInstance {
     pub cdp_transport: Arc<dyn CdpTransport>,
+    pub launch_timings: Option<SandboxLaunchTimings>,
     teardown: Option<Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send>>,
 }
 
@@ -223,6 +256,7 @@ impl RbiSandboxInstance {
     ) -> Self {
         Self {
             cdp_transport,
+            launch_timings: None,
             teardown: Some(Box::new(teardown)),
         }
     }
@@ -230,8 +264,15 @@ impl RbiSandboxInstance {
     pub fn without_teardown(cdp_transport: Arc<dyn CdpTransport>) -> Self {
         Self {
             cdp_transport,
+            launch_timings: None,
             teardown: None,
         }
+    }
+
+    #[must_use]
+    pub const fn with_launch_timings(mut self, timings: SandboxLaunchTimings) -> Self {
+        self.launch_timings = Some(timings);
+        self
     }
 
     /// Tears down the sandbox (egress proxy + broker `DestroySession`) unconditionally.
@@ -355,6 +396,7 @@ impl RbiSandboxLauncher for BrokerSandboxLauncher {
         let egress_handle = UdsEgressListener::bind(&egress_socket_path, Arc::new(proxy))?.spawn();
 
         let broker = self.broker.clone();
+        let spawn_started = Instant::now();
         let spawned = tokio::select! {
             res = tokio::time::timeout(
                 SANDBOX_LAUNCH_TIMEOUT,
@@ -381,9 +423,11 @@ impl RbiSandboxLauncher for BrokerSandboxLauncher {
                 ));
             }
         };
+        let spawn_ms = duration_ms(spawn_started.elapsed());
 
         // Single-shot host-to-guest control handshake over the broker's vsock UDS channel.
         let guest_cfg = build_guest_session_config(session_id, options, viewport, custom_ca_pem);
+        let handshake_started = Instant::now();
         let cdp_stream = tokio::select! {
             res = tokio::time::timeout(
                 SANDBOX_LAUNCH_TIMEOUT,
@@ -411,6 +455,7 @@ impl RbiSandboxLauncher for BrokerSandboxLauncher {
                 ));
             }
         };
+        let handshake_ms = duration_ms(handshake_started.elapsed());
 
         let transport: Arc<dyn CdpTransport> =
             Arc::new(NulDelimitedCdpTransport::from_stream(cdp_stream));
@@ -426,6 +471,10 @@ impl RbiSandboxLauncher for BrokerSandboxLauncher {
                 }
                 egress_handle.shutdown().await;
             })
+        })
+        .with_launch_timings(SandboxLaunchTimings {
+            spawn_ms,
+            handshake_ms,
         }))
     }
 }
@@ -712,6 +761,7 @@ async fn drive_admitted_session(
     let initial_viewport = clamp_viewport(initial_req.0, initial_req.1, &options.session_limits);
 
     let cancel = session.cancellation();
+    let launch_started = Instant::now();
     let sandbox = match launcher
         .launch_cancellable(
             session.id().0,
@@ -747,6 +797,17 @@ async fn drive_admitted_session(
         }
     };
 
+    let launch_timings = sandbox.launch_timings.unwrap_or_else(|| SandboxLaunchTimings {
+        spawn_ms: duration_ms(launch_started.elapsed()),
+        handshake_ms: 0,
+    });
+    info!(
+        session_id = %target_session_id,
+        spawn_ms = launch_timings.spawn_ms,
+        handshake_ms = launch_timings.handshake_ms,
+        "RBI sandbox launched"
+    );
+
     let timers = config
         .timer_override
         .unwrap_or_else(|| RbiSessionTimers::from_limits(&options.session_limits));
@@ -763,6 +824,10 @@ async fn drive_admitted_session(
     )
     .with_format(config.frame_format);
 
+    let attach_started = Instant::now();
+    let mut target_attach_ms: Option<u64> = None;
+    let mut first_frame_ms: Option<u64> = None;
+
     let run_result: Result<(), RbiError> = async {
         let egress_policy = EgressPolicy::from_target_options(&options, metadata.clone())?
             .with_host_management_ips(config.host_management_ips.clone());
@@ -773,6 +838,14 @@ async fn drive_admitted_session(
         let mut page_navigated = false;
 
         if driver.primary_page_session_id().await.is_some() {
+            let attach_ms = duration_ms(attach_started.elapsed());
+            target_attach_ms = Some(attach_ms);
+            info!(
+                session_id = %target_session_id,
+                target_attach_ms = attach_ms,
+                poll_attempts = 0usize,
+                "RBI primary page target attached"
+            );
             driver
                 .set_viewport(current_viewport.0, current_viewport.1)
                 .await?;
@@ -790,15 +863,15 @@ async fn drive_admitted_session(
         session.set_phase(LiveSessionPhase::Connected).await;
 
         let cancel = session.cancellation();
-        let mut target_poll_interval = (!page_navigated).then(|| {
-            let mut interval = tokio::time::interval_at(
-                tokio::time::Instant::now() + TARGET_POLL_INTERVAL,
-                TARGET_POLL_INTERVAL,
-            );
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            interval
-        });
+        let target_poll_sleep = tokio::time::sleep(target_poll_delay(0));
+        tokio::pin!(target_poll_sleep);
+        let mut target_poll_armed = !page_navigated;
         let mut target_poll_attempts: usize = 0;
+        let mut media_stats_interval = tokio::time::interval_at(
+            tokio::time::Instant::now() + MEDIA_STATS_LOG_INTERVAL,
+            MEDIA_STATS_LOG_INTERVAL,
+        );
+        media_stats_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut last_nav_pushed_at: Option<tokio::time::Instant> = None;
         let mut pending_nav_state: Option<(String, bool, bool)> = None;
         let nav_flush_sleep = tokio::time::sleep(Duration::ZERO);
@@ -824,13 +897,7 @@ async fn drive_admitted_session(
                     }
                 }
 
-                _ = async {
-                    if let Some(interval) = target_poll_interval.as_mut() {
-                        interval.tick().await;
-                    } else {
-                        std::future::pending::<tokio::time::Instant>().await;
-                    }
-                }, if !page_navigated && target_poll_interval.is_some() => {
+                () = &mut target_poll_sleep, if !page_navigated && target_poll_armed => {
                     target_poll_attempts += 1;
                     if let Err(err) = driver.request_targets().await {
                         warn!(
@@ -846,8 +913,26 @@ async fn drive_admitted_session(
                             attempts = target_poll_attempts,
                             "Exhausted CDP Target.getTargets poll budget without primary page attachment"
                         );
-                        target_poll_interval = None;
+                        target_poll_armed = false;
+                    } else {
+                        target_poll_sleep
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + target_poll_delay(target_poll_attempts));
                     }
+                }
+
+                _ = media_stats_interval.tick() => {
+                    let stats = media.stats();
+                    let params = media.current_params();
+                    info!(
+                        session_id = %target_session_id,
+                        frames_sent = stats.frames_sent,
+                        bytes_sent = stats.bytes_sent,
+                        outbox_drops = stats.outbox_drops,
+                        quality = params.quality,
+                        every_nth_frame = params.every_nth_frame,
+                        "RBI steady-state media stats"
+                    );
                 }
 
                 maybe_input = input_rx.recv() => {
@@ -916,8 +1001,22 @@ async fn drive_admitted_session(
                     };
                     match cdp_event {
                         CdpDriverEvent::Frame(frame) => {
+                            let frame_bytes = frame.payload_bytes();
                             let dropped_delta = session.push_frame(frame).await;
-                            if let Some(updated_params) = media.on_frame_delivery(dropped_delta)
+                            if first_frame_ms.is_none() {
+                                let ttff_ms = duration_ms(started_at.elapsed());
+                                first_frame_ms = Some(ttff_ms);
+                                info!(
+                                    session_id = %target_session_id,
+                                    spawn_ms = launch_timings.spawn_ms,
+                                    handshake_ms = launch_timings.handshake_ms,
+                                    target_attach_ms = target_attach_ms.unwrap_or(0),
+                                    first_frame_ms = ttff_ms,
+                                    "RBI first frame delivered"
+                                );
+                            }
+                            if let Some(updated_params) =
+                                media.record_frame_delivery(frame_bytes, dropped_delta)
                                 && driver.primary_page_session_id().await.is_some()
                             {
                                 driver.start_screencast(updated_params).await?;
@@ -969,13 +1068,23 @@ async fn drive_admitted_session(
                                 .await;
                         }
                         CdpDriverEvent::ChildTargetAttached { is_primary_page: true, .. } => {
+                            if target_attach_ms.is_none() {
+                                let attach_ms = duration_ms(attach_started.elapsed());
+                                target_attach_ms = Some(attach_ms);
+                                info!(
+                                    session_id = %target_session_id,
+                                    target_attach_ms = attach_ms,
+                                    poll_attempts = target_poll_attempts,
+                                    "RBI primary page target attached"
+                                );
+                            }
                             driver
                                 .set_viewport(current_viewport.0, current_viewport.1)
                                 .await?;
                             if !page_navigated {
                                 driver.navigate(&options.url).await?;
                                 page_navigated = true;
-                                target_poll_interval = None;
+                                target_poll_armed = false;
                             }
                             driver.start_screencast(media.current_params()).await?;
                         }
@@ -1012,6 +1121,21 @@ async fn drive_admitted_session(
         SessionCloseReason::BackendClosed
     };
 
+    let stats = media.stats();
+    info!(
+        session_id = %target_session_id,
+        reason = close_reason.as_str(),
+        duration_ms = duration_ms(started_at.elapsed()),
+        spawn_ms = launch_timings.spawn_ms,
+        handshake_ms = launch_timings.handshake_ms,
+        target_attach_ms,
+        first_frame_ms,
+        frames_sent = stats.frames_sent,
+        bytes_sent = stats.bytes_sent,
+        outbox_drops = stats.outbox_drops,
+        "RBI session summary"
+    );
+
     emit_session_closed(&metadata, close_reason, started_at.elapsed().as_secs());
     run_result
 }
@@ -1044,4 +1168,19 @@ fn validate_navigation_url(
         return Err((EgressBlockReason::OriginNotAllowed, audit_host));
     }
     Ok(parsed.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_poll_delay_uses_bounded_fast_backoff() {
+        assert_eq!(target_poll_delay(0), Duration::from_millis(50));
+        assert_eq!(target_poll_delay(1), Duration::from_millis(100));
+        assert_eq!(target_poll_delay(2), Duration::from_millis(150));
+        assert_eq!(target_poll_delay(3), Duration::from_millis(250));
+        assert_eq!(target_poll_delay(4), Duration::from_millis(250));
+        assert_eq!(target_poll_delay(100), Duration::from_millis(250));
+    }
 }

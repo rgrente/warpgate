@@ -63,6 +63,7 @@ pub enum EgressBlockReason {
     TlsNotDetected,
     TlsSniMissing,
     TlsSniMismatch,
+    TlsEncryptedClientHelloForbidden,
     TlsPeekTimeout,
     TlsClientHelloTooLarge,
 }
@@ -83,6 +84,7 @@ impl EgressBlockReason {
             Self::TlsNotDetected => "tls_not_detected",
             Self::TlsSniMissing => "tls_sni_missing",
             Self::TlsSniMismatch => "tls_sni_mismatch",
+            Self::TlsEncryptedClientHelloForbidden => "tls_ech_forbidden",
             Self::TlsPeekTimeout => "tls_peek_timeout",
             Self::TlsClientHelloTooLarge => "tls_client_hello_too_large",
         }

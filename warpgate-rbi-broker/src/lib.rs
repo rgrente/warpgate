@@ -32,7 +32,8 @@ pub use broker::{
 pub use cgroup::{CgroupKillMethod, CgroupLimits, CgroupManager, SESSION_CGROUP_PREFIX};
 pub use error::BrokerError;
 pub use guest::{
-    AsyncByteStream, CHROMIUM_CDP_READ_FD, CHROMIUM_CDP_WRITE_FD, CdpBridgeOutcome,
+    AsyncByteStream, CHROMIUM_CDP_READ_FD, CHROMIUM_CDP_WRITE_FD, CHROMIUM_SECCOMP_BPF_LEN,
+    CdpBridgeOutcome,
     ChromiumLaunchConfig, ChromiumLaunchSpec, DEFAULT_CA_CERT_PATH, DEFAULT_CDP_BRIDGE_DRAIN_TIMEOUT,
     DEFAULT_CHROMIUM_GID, DEFAULT_CHROMIUM_UID, DEFAULT_GUEST_PROXY_ADDR,
     DEFAULT_LOOPBACK_PROXY_MAX_CONNS, DEFAULT_POLICY_DIR, EgressDialer,
