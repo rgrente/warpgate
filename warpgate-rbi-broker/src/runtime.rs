@@ -273,7 +273,21 @@ impl CtrKataRuntime {
                 }
                 return Ok((kata_sock, None));
             }
-            if allow_proc_cid && clh_sock.exists() {
+            if allow_proc_cid
+                && std::fs::symlink_metadata(&clh_sock)
+                    .map(|m| {
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::FileTypeExt;
+                            m.file_type().is_socket()
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            false
+                        }
+                    })
+                    .unwrap_or(false)
+            {
                 return Ok((clh_sock, None));
             }
             if allow_proc_cid {

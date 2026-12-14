@@ -164,31 +164,20 @@ impl BrokerService {
             .checked_add(self.config.max_lease_ttl)
             .unwrap_or(now);
 
-        let warm_slot = if profile == SessionProfile::Standard {
-            let slot = self.warm_pool.lock().await.pop_front();
-            if slot.is_some() {
-                self.warm_notify.notify_one();
-            }
-            slot
-        } else {
-            None
-        };
-        let runtime_id = warm_slot.as_ref().map_or(session_id, |s| s.slot_id);
-
-        {
+        let (warm_slot, runtime_id) = {
             let mut leases = self.leases.lock().await;
             if leases.contains_key(&session_id) {
-                if let Some(slot) = warm_slot {
-                    self.warm_pool.lock().await.push_front(slot);
-                }
                 return Err(BrokerError::SessionAlreadyExists(session_id));
             }
             if leases.len() >= self.config.max_sessions {
-                if let Some(slot) = warm_slot {
-                    self.warm_pool.lock().await.push_front(slot);
-                }
                 return Err(BrokerError::MaxSessionsReached(self.config.max_sessions));
             }
+            let warm_slot = if profile == SessionProfile::Standard {
+                self.warm_pool.lock().await.pop_front()
+            } else {
+                None
+            };
+            let runtime_id = warm_slot.as_ref().map_or(session_id, |s| s.slot_id);
             leases.insert(
                 session_id,
                 SessionLease {
@@ -199,6 +188,10 @@ impl BrokerService {
                     expires_at,
                 },
             );
+            (warm_slot, runtime_id)
+        };
+        if warm_slot.is_some() {
+            self.warm_notify.notify_one();
         }
 
         let task_info = if let Some(slot) = warm_slot {
@@ -354,6 +347,11 @@ impl BrokerService {
             let Some(lease) = leases.get_mut(&session_id) else {
                 return Err(BrokerError::SessionNotFound(session_id));
             };
+            if lease.state == SessionState::Starting {
+                return Err(BrokerError::Runtime(format!(
+                    "session {session_id} is still starting"
+                )));
+            }
             lease.state = SessionState::Destroying;
             (lease.runtime_id, lease.vsock_uds_path.clone())
         };
@@ -368,6 +366,7 @@ impl BrokerService {
         }
 
         self.leases.lock().await.remove(&session_id);
+        self.warm_notify.notify_one();
 
         runtime_res?;
         cgroup_res
@@ -586,16 +585,20 @@ impl BrokerService {
         let warm_service = Arc::clone(&self);
         let mut warm_shutdown = shutdown_rx.clone();
         let warm_pool_task = tokio::spawn(async move {
-            let target = warm_service.config.warm_pool_size.min(8);
-            if target == 0 {
+            let max_warm = warm_service.config.warm_pool_size.min(8);
+            if max_warm == 0 {
                 return;
             }
             loop {
                 if *warm_shutdown.borrow() {
                     break;
                 }
+                let active_leases = warm_service.leases.lock().await.len();
+                let headroom = warm_service.config.max_sessions.saturating_sub(active_leases);
+                let target = max_warm.min(headroom);
                 let current = warm_service.warm_pool.lock().await.len();
-                if current < target {
+                let inflight = warm_service.warm_inflight.lock().await.len();
+                if current + inflight < target {
                     if let Err(err) = warm_service.spawn_warm_slot().await {
                         tracing::warn!(error = %err, "Failed to pre-warm RBI sandbox slot");
                         tokio::select! {
@@ -614,7 +617,6 @@ impl BrokerService {
                     }
                 }
             }
-            warm_service.drain_warm_pool().await;
         });
 
         let accept_service = Arc::clone(&self);
@@ -661,6 +663,7 @@ impl BrokerService {
             reconcile_task,
             warm_pool_task,
             kernel_egress_listener: Arc::clone(&self.kernel_egress_listener),
+            service: Arc::clone(&self),
         })
     }
 
@@ -779,13 +782,31 @@ fn spawn_hvsock_egress_bridge(
     bridge_path: &Path,
     target_egress: &Path,
 ) -> Result<JoinHandle<()>, BrokerError> {
-    let _ = fs::remove_file(bridge_path);
+    BrokerService::remove_stale_socket_only(bridge_path)?;
     let listener = UnixListener::bind(bridge_path)?;
-    let _ = fs::set_permissions(bridge_path, fs::Permissions::from_mode(0o660));
+    if let Err(err) = fs::set_permissions(bridge_path, fs::Permissions::from_mode(0o660)) {
+        drop(listener);
+        BrokerService::remove_stale_file(bridge_path);
+        return Err(err.into());
+    }
+    let broker_uid = unsafe { libc::geteuid() };
+    let egress_peer_policy = PeerAuthPolicy::allow_uids(if broker_uid == 0 {
+        vec![0]
+    } else {
+        vec![0, broker_uid]
+    });
     let target = target_egress.to_path_buf();
     let sem = Arc::new(tokio::sync::Semaphore::new(256));
-        Ok(tokio::spawn(async move {
+    Ok(tokio::spawn(async move {
         while let Ok((mut hvsock_stream, _)) = listener.accept().await {
+            if let Err(err) = verify_peer_cred(&hvsock_stream, &egress_peer_policy) {
+                if let BrokerError::UnauthorizedPeer { uid, gid } = err {
+                    let pid = hvsock_stream.peer_cred().ok().and_then(|c| c.pid());
+                    emit_peer_denied(uid, gid, pid);
+                }
+                drop(hvsock_stream);
+                continue;
+            }
             let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
                 tracing::warn!("Kata hybrid-vsock egress bridge concurrency limit reached; dropping stream");
                 drop(hvsock_stream);
@@ -992,13 +1013,18 @@ impl BrokerService {
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent)?;
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o750))?;
         }
-        Self::remove_stale_file(control_uds_path);
+        Self::remove_stale_socket_only(control_uds_path)?;
         let control_listener = UnixListener::bind(control_uds_path)?;
-        let _ = fs::set_permissions(
+        if let Err(err) = fs::set_permissions(
             control_uds_path,
             fs::Permissions::from_mode(self.config.socket_mode),
-        );
+        ) {
+            drop(control_listener);
+            Self::remove_stale_file(control_uds_path);
+            return Err(err.into());
+        }
 
         let peer_auth = self.config.peer_auth.clone();
         let control_path_owned = control_uds_path.to_path_buf();
@@ -1008,6 +1034,11 @@ impl BrokerService {
                 match control_listener.accept().await {
                     Ok((stream, _)) => match verify_peer_cred(&stream, &peer_auth) {
                         Ok(_) => break stream,
+                        Err(BrokerError::UnauthorizedPeer { uid, gid }) => {
+                            let pid = stream.peer_cred().ok().and_then(|c| c.pid());
+                            emit_peer_denied(uid, gid, pid);
+                            drop(stream);
+                        }
                         Err(err) => {
                             tracing::warn!(
                                 session_id = %session_id,
@@ -1032,33 +1063,30 @@ impl BrokerService {
 
             let mut target_stream = None;
             for _ in 0..200 {
-                if let Ok(mut s) = UnixStream::connect(&hvsock_owned).await {
+                let attempt_res = tokio::time::timeout(Duration::from_secs(2), async {
+                    let mut s = UnixStream::connect(&hvsock_owned).await.ok()?;
                     let cmd = format!("CONNECT {DEFAULT_CONTROL_VSOCK_PORT}\n");
-                    if s.write_all(cmd.as_bytes()).await.is_ok() {
-                        let mut line = Vec::with_capacity(64);
-                        let mut b = [0u8; 1];
-                        let mut ok = false;
-                        while line.len() < 128 {
-                            match s.read_exact(&mut b).await {
-                                Ok(_) => {
-                                    if b[0] == b'\n' {
-                                        if let Ok(text) = std::str::from_utf8(&line)
-                                            && text.starts_with("OK ")
-                                        {
-                                            ok = true;
-                                        }
-                                        break;
-                                    }
-                                    line.push(b[0]);
-                                }
-                                Err(_) => break,
+                    s.write_all(cmd.as_bytes()).await.ok()?;
+                    let mut line = Vec::with_capacity(64);
+                    let mut b = [0u8; 1];
+                    while line.len() < 128 {
+                        s.read_exact(&mut b).await.ok()?;
+                        if b[0] == b'\n' {
+                            if let Ok(text) = std::str::from_utf8(&line)
+                                && text.starts_with("OK ")
+                            {
+                                return Some(s);
                             }
+                            return None;
                         }
-                        if ok {
-                            target_stream = Some(s);
-                            break;
-                        }
+                        line.push(b[0]);
                     }
+                    None
+                })
+                .await;
+                if let Ok(Some(s)) = attempt_res {
+                    target_stream = Some(s);
+                    break;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
@@ -1137,6 +1165,7 @@ pub struct BrokerServerHandle {
     reconcile_task: JoinHandle<()>,
     warm_pool_task: JoinHandle<()>,
     kernel_egress_listener: Arc<Mutex<Option<JoinHandle<()>>>>,
+    service: Arc<BrokerService>,
 }
 
 impl BrokerServerHandle {
@@ -1146,12 +1175,13 @@ impl BrokerServerHandle {
     }
 
     /// Gracefully stops the UDS accept loop, periodic orphan reconciler, and any kernel
-    /// `AF_VSOCK` egress listener, removing the socket.
+    /// `AF_VSOCK` egress listener, drains the warm pool, and removes the socket.
     pub async fn shutdown(self) {
         let _ = self.shutdown_tx.send(true);
         let _ = self.accept_task.await;
         let _ = self.reconcile_task.await;
         let _ = self.warm_pool_task.await;
+        self.service.drain_warm_pool().await;
         if let Some(handle) = self.kernel_egress_listener.lock().await.take() {
             handle.abort();
             let _ = handle.await;
