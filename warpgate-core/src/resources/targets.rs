@@ -7,8 +7,9 @@ use sea_orm::{
 use uuid::Uuid;
 pub use warpgate_common::TargetDataRequest;
 use warpgate_common::{
-    RoleId, RowId, SSHTargetAuth, SshClientKeyId, StoredSecrets, Target as TargetConfig,
-    TargetGroupId, TargetId, TargetOptions, TargetSecrets, WarpgateError,
+    FORBIDDEN_WILDCARD_SUFFIXES, RoleId, RowId, SSHTargetAuth, SshClientKeyId, StoredSecrets,
+    Target as TargetConfig, TargetGroupId, TargetId, TargetOptions, TargetRemoteBrowserOptions,
+    TargetSecrets, WarpgateError,
 };
 use warpgate_db_entities::{
     KnownHost, Role, SshClientKey, Target, TargetGroup, TargetRoleAssignment, TargetSession,
@@ -41,10 +42,146 @@ fn serialize_options_for_storage(
     Ok(serde_json::to_value(options)?)
 }
 
+fn validate_wildcard_allowed_origin_host(origin: &str, domain: &str) -> Result<(), ResourceError> {
+    let host = domain.to_ascii_lowercase();
+    let Some(suffix) = host.strip_prefix("*.") else {
+        return Err(ResourceError::InvalidAllowedOrigin(format!(
+            "{origin:?}: wildcard '*' is only allowed as a single leading '*.' label"
+        )));
+    };
+
+    if suffix.contains('*') {
+        return Err(ResourceError::InvalidAllowedOrigin(format!(
+            "{origin:?}: wildcard '*' is only allowed as a single leading '*.' label"
+        )));
+    }
+
+    if suffix.is_empty()
+        || suffix.starts_with('.')
+        || suffix.ends_with('.')
+        || !suffix.contains('.')
+        || suffix.split('.').any(str::is_empty)
+    {
+        return Err(ResourceError::InvalidAllowedOrigin(format!(
+            "{origin:?}: wildcard domain suffix must have at least two non-empty labels"
+        )));
+    }
+
+    if suffix.parse::<std::net::IpAddr>().is_ok()
+        || suffix.contains(':')
+        || suffix.contains('[')
+        || suffix.contains(']')
+    {
+        return Err(ResourceError::InvalidAllowedOrigin(format!(
+            "{origin:?}: wildcard origin must not target an IP literal"
+        )));
+    }
+
+    let parsed_suffix = url::Url::parse(&format!("https://{suffix}")).map_err(|_| {
+        ResourceError::InvalidAllowedOrigin(format!(
+            "{origin:?}: wildcard domain suffix is invalid"
+        ))
+    })?;
+
+    let canonical_suffix = match parsed_suffix.host() {
+        Some(url::Host::Domain(canonical)) => canonical.to_ascii_lowercase(),
+        Some(url::Host::Ipv4(_) | url::Host::Ipv6(_)) => {
+            return Err(ResourceError::InvalidAllowedOrigin(format!(
+                "{origin:?}: wildcard origin must not target an IP literal"
+            )));
+        }
+        None => {
+            return Err(ResourceError::InvalidAllowedOrigin(format!(
+                "{origin:?}: wildcard domain suffix is invalid"
+            )));
+        }
+    };
+
+    if canonical_suffix.contains('*')
+        || canonical_suffix.starts_with('.')
+        || canonical_suffix.ends_with('.')
+        || !canonical_suffix.contains('.')
+        || canonical_suffix.split('.').any(str::is_empty)
+    {
+        return Err(ResourceError::InvalidAllowedOrigin(format!(
+            "{origin:?}: wildcard domain suffix must have at least two non-empty labels"
+        )));
+    }
+
+    if FORBIDDEN_WILDCARD_SUFFIXES.contains(&canonical_suffix.as_str()) {
+        return Err(ResourceError::InvalidAllowedOrigin(format!(
+            "{origin:?}: wildcard origin is not allowed for public-suffix or multi-tenant domain '{canonical_suffix}'"
+        )));
+    }
+
+    Ok(())
+}
+
+fn validate_remote_browser_options(
+    options: &TargetRemoteBrowserOptions,
+) -> Result<(), ResourceError> {
+    let parsed = url::Url::parse(&options.url)
+        .map_err(|err| ResourceError::InvalidTargetUrl(err.to_string()))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(ResourceError::InvalidTargetUrl(
+            "URL must use http or https scheme".into(),
+        ));
+    }
+    if !parsed.has_host() {
+        return Err(ResourceError::InvalidTargetUrl(
+            "URL must include a host".into(),
+        ));
+    }
+
+    for origin in &options.allowed_origins {
+        let parsed = url::Url::parse(origin)
+            .map_err(|err| ResourceError::InvalidAllowedOrigin(format!("{origin:?}: {err}")))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(ResourceError::InvalidAllowedOrigin(format!(
+                "{origin:?}: origin must use http or https scheme"
+            )));
+        }
+        if !parsed.has_host() {
+            return Err(ResourceError::InvalidAllowedOrigin(format!(
+                "{origin:?}: origin must include a host"
+            )));
+        }
+        if parsed.port() == Some(0) {
+            return Err(ResourceError::InvalidAllowedOrigin(format!(
+                "{origin:?}: port must be non-zero"
+            )));
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(ResourceError::InvalidAllowedOrigin(format!(
+                "{origin:?}: origin must not contain credentials"
+            )));
+        }
+        if parsed.path() != "/"
+            || origin.ends_with('/')
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
+            return Err(ResourceError::InvalidAllowedOrigin(format!(
+                "{origin:?}: origin must not include a path, query, or fragment"
+            )));
+        }
+        if let Some(url::Host::Domain(domain)) = parsed.host()
+            && domain.contains('*')
+        {
+            validate_wildcard_allowed_origin_host(origin, domain)?;
+        }
+    }
+
+    Ok(())
+}
+
 fn set_data(
     model: &mut Target::ActiveModel,
     data: &TargetDataRequest,
 ) -> Result<(), ResourceError> {
+    if let TargetOptions::RemoteBrowser(options) = &data.options {
+        validate_remote_browser_options(options)?;
+    }
     model.name = Set(data.name.clone());
     model.description = Set(data.description.clone().unwrap_or_default());
     model.options = Set(serialize_options_for_storage(data.options.clone())?);

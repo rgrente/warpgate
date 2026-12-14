@@ -190,6 +190,21 @@ impl Services {
             .await
     }
 
+    /// Close every open session targeting `target_id` across the cluster so
+    /// live target-policy edits take effect immediately.
+    pub async fn close_sessions_for_target(&self, target_id: TargetId) -> Result<(), WarpgateError> {
+        let ids: Vec<UserSessionId> = TargetSession::Entity::find()
+            .filter(TargetSession::Column::TargetId.eq(target_id))
+            .filter(TargetSession::Column::Ended.is_null())
+            .select_only()
+            .column(TargetSession::Column::UserSessionId)
+            .distinct()
+            .into_tuple()
+            .all(&self.db)
+            .await?;
+        self.close_admitted_sessions(AdmittedSessions(ids)).await
+    }
+
     pub async fn new(
         config: WarpgateConfig,
         admin_token: Option<String>,
@@ -446,5 +461,131 @@ impl Services {
         state_arc: &Arc<Mutex<AuthState>>,
     ) -> Result<bool, WarpgateError> {
         crate::approvals::try_web_approval_bypass(&self.db, &self.cluster, state_arc).await
+    }
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+pub(crate) mod tests {
+    use std::path::PathBuf;
+
+    use sea_orm::{Database, Set};
+    use warpgate_common::{NodeId, TargetSessionId, WarpgateConfigStore};
+    use warpgate_db_entities::Parameters::{ConfigMigrationValues, set_config_migration_values};
+    use warpgate_db_migrations::migrate_database;
+
+    use super::*;
+
+    pub(crate) async fn test_services(db: &DatabaseConnection) -> Services {
+        let params = GlobalParams::new(PathBuf::from("/warpgate.yaml"), false).unwrap();
+        let rate_limiter_registry = Arc::new(Mutex::new(RateLimiterRegistry::new(db.clone())));
+        let cluster = Arc::new(Cluster::new(db.clone(), 0).await.unwrap());
+        let secret_backends = Arc::new(SecretBackendRegistry::new(db.clone()));
+        Services {
+            db: db.clone(),
+            recordings: Arc::new(SessionRecordings::new(db.clone(), &params, cluster.node_id)),
+            config: Arc::new(Mutex::new(WarpgateConfig {
+                store: WarpgateConfigStore::default(),
+            })),
+            state: State::new(db, &rate_limiter_registry, cluster.node_id),
+            cluster,
+            rate_limiter_registry,
+            config_provider: Arc::new(DatabaseConfigProvider::new(db).into()),
+            auth_state_store: Arc::new(Mutex::new(AuthStateStore::without_request_recording())),
+            admin_token: Arc::new(None),
+            login_protection: Arc::new(LoginProtectionService::new(db.clone()).await.unwrap()),
+            global_params: Arc::new(params),
+            listener_status: Default::default(),
+            secret_backends,
+        }
+    }
+
+    pub(crate) async fn insert_open_target_session(
+        db: &DatabaseConnection,
+        target_id: TargetId,
+        node_id: NodeId,
+        protocol: Protocol,
+    ) -> (UserSessionId, TargetSessionId) {
+        let user_session_id = UserSessionId(Uuid::new_v4());
+        UserSession::Entity::insert(UserSession::ActiveModel {
+            id: Set(user_session_id),
+            username: Set(Some("alice".into())),
+            user_id: Set(Some(UserId(Uuid::new_v4()))),
+            remote_address: Set("127.0.0.1:12345".into()),
+            started: Set(OffsetDateTime::now_utc()),
+            ended: Set(None),
+            protocol: Set(protocol.to_string()),
+            node_id: Set(Some(node_id)),
+            auth_state_node_id: Set(None),
+        })
+        .exec_without_returning(db)
+        .await
+        .unwrap();
+
+        let target_session_id = TargetSessionId(Uuid::new_v4());
+        TargetSession::Entity::insert(TargetSession::ActiveModel {
+            id: Set(target_session_id),
+            user_session_id: Set(user_session_id),
+            target_snapshot: Set(r#"{"name":"target"}"#.into()),
+            target_id: Set(target_id),
+            started: Set(OffsetDateTime::now_utc()),
+            ended: Set(None),
+            ticket_id: Set(None),
+            node_id: Set(Some(node_id)),
+        })
+        .exec_without_returning(db)
+        .await
+        .unwrap();
+
+        (user_session_id, target_session_id)
+    }
+
+    #[tokio::test]
+    async fn close_sessions_for_target_ends_only_matching_target_sessions() {
+        set_config_migration_values(ConfigMigrationValues::default());
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        migrate_database(&db).await.unwrap();
+
+        let services = test_services(&db).await;
+        let node_id = services.cluster.node_id;
+        let target_a = TargetId(Uuid::new_v4());
+        let target_b = TargetId(Uuid::new_v4());
+
+        let (_, ts_a1) =
+            insert_open_target_session(&db, target_a, node_id, Protocol::RemoteBrowser).await;
+        let (_, ts_a2) =
+            insert_open_target_session(&db, target_a, node_id, Protocol::RemoteBrowser).await;
+        let (_, ts_b) =
+            insert_open_target_session(&db, target_b, node_id, Protocol::RemoteBrowser).await;
+
+        services.close_sessions_for_target(target_a).await.unwrap();
+
+        let row_a1 = TargetSession::Entity::find_by_id(ts_a1)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let row_a2 = TargetSession::Entity::find_by_id(ts_a2)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let row_b = TargetSession::Entity::find_by_id(ts_b)
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(
+            row_a1.ended.is_some(),
+            "first open session for target_a should be ended"
+        );
+        assert!(
+            row_a2.ended.is_some(),
+            "second open session for target_a should be ended"
+        );
+        assert!(
+            row_b.ended.is_none(),
+            "open session for another target should remain open"
+        );
     }
 }

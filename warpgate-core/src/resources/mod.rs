@@ -41,6 +41,10 @@ pub enum ResourceError {
     KeyTaken,
     #[error("at least one SSH client key must remain")]
     LastClientKey,
+    #[error("invalid target URL: {0}")]
+    InvalidTargetUrl(String),
+    #[error("invalid allowed origin: {0}")]
+    InvalidAllowedOrigin(String),
 
     #[error(transparent)]
     Other(#[from] WarpgateError),
@@ -424,5 +428,107 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .skip_audit();
+    }
+
+    #[tokio::test]
+    async fn remote_browser_target_validation() {
+        let db = db().await;
+
+        let valid = target(
+            "rbi-valid",
+            json!({
+                "remote_browser": {
+                    "url": "https://app.example.com:8443/start",
+                    "allowed_origins": [
+                        "https://app.example.com:8443",
+                        "http://sso.internal.example",
+                        "https://*.orange.com",
+                        "https://*.s.woopic.com",
+                        "https://*.orange.com:8443",
+                        "http://*.myorg.co.uk"
+                    ]
+                }
+            }),
+        );
+        let created = targets::create(&db, Actor::Admin, &valid)
+            .await
+            .unwrap()
+            .skip_audit();
+        assert_eq!(created.kind, Target::TargetKind::RemoteBrowser);
+
+        for bad_url in [
+            "",
+            "not-a-url",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "ftp://example.com",
+            "http://",
+        ] {
+            let req = target(
+                "rbi-bad-url",
+                json!({ "remote_browser": { "url": bad_url } }),
+            );
+            assert!(
+                matches!(
+                    targets::create(&db, Actor::Admin, &req).await,
+                    Err(ResourceError::InvalidTargetUrl(_))
+                ),
+                "expected InvalidTargetUrl for {bad_url:?}"
+            );
+        }
+
+        for bad_origin in [
+            "",
+            "not-an-origin",
+            "ftp://example.com",
+            "https://example.com/path",
+            "https://example.com/",
+            "https://example.com?a=1",
+            "https://example.com#frag",
+            "https://user:pass@example.com",
+            "https://*",
+            "https://*.",
+            "https://foo.*.com",
+            "https://*foo.com",
+            "https://a*b.com",
+            "https://*.*.orange.com",
+            "https://*.com",
+            "https://*.localhost",
+            "https://*.orange.com.",
+            "https://*..orange.com",
+            "https://*.orange..com",
+            "https://*.1.2.3.4",
+            "https://*.co.uk",
+            "https://*.co.jp",
+            "https://*.com.br",
+            "https://*.co.nz",
+            "https://*.github.io",
+            "https://*.s3.amazonaws.com",
+            "https://*.amazonaws.com",
+            "https://*.trycloudflare.com",
+            "https://*.nip.io",
+            "https://*.sslip.io",
+            "https://*.duckdns.org",
+            "https://*.storage.googleapis.com",
+            "https://*.blob.core.windows.net",
+            "https://*.orange.com:0",
+        ] {
+            let req = target(
+                "rbi-bad-origin",
+                json!({
+                    "remote_browser": {
+                        "url": "https://app.example.com",
+                        "allowed_origins": [bad_origin]
+                    }
+                }),
+            );
+            assert!(
+                matches!(
+                    targets::create(&db, Actor::Admin, &req).await,
+                    Err(ResourceError::InvalidAllowedOrigin(_))
+                ),
+                "expected InvalidAllowedOrigin for {bad_origin:?}"
+            );
+        }
     }
 }

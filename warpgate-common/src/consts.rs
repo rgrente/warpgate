@@ -1,1 +1,41 @@
 pub const TICKET_SELECTOR_PREFIX: &str = "ticket-";
+
+/// Multi-tenant hosting platforms and well-known multi-label public suffixes that
+/// must never be permitted as wildcard `allowed_origins` roots (e.g.
+/// `https://*.github.io` or `https://*.co.uk`).
+pub const FORBIDDEN_WILDCARD_SUFFIXES: &[&str] = &[
+    "co.uk",
+    "com.au",
+    "org.uk",
+    "gov.uk",
+    "ac.uk",
+    "co.jp",
+    "com.br",
+    "co.nz",
+    "github.io",
+    "gitlab.io",
+    "herokuapp.com",
+    "cloudfront.net",
+    "s3.amazonaws.com",
+    "amazonaws.com",
+    "azurewebsites.net",
+    "pages.dev",
+    "workers.dev",
+    "vercel.app",
+    "netlify.app",
+    "appspot.com",
+    "blogspot.com",
+    "firebaseapp.com",
+    "web.app",
+    "fly.dev",
+    "onrender.com",
+    "r2.dev",
+    "ngrok.io",
+    "ngrok-free.app",
+    "trycloudflare.com",
+    "nip.io",
+    "sslip.io",
+    "duckdns.org",
+    "storage.googleapis.com",
+    "blob.core.windows.net",
+];

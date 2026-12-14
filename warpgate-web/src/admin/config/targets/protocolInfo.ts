@@ -181,4 +181,17 @@ export const protocolInfo: Partial<Record<TargetKind, string>> = {
 * Web approval
 * Ticket
 `,
+
+    [TargetKind.RemoteBrowser]: `
+## Warpgate ↔ target
+
+* Runs an ephemeral isolated Chromium browser inside a sandboxed microVM with host-enforced egress filtering.
+* Only the target URL origin and explicitly listed \`allowed_origins\` are reachable.
+* Transfer controls (clipboard, upload, download, print) are denied by default and enforced via both enterprise policy and CDP hooks.
+
+## Warpgate ↔ client
+
+* Streams rendered frames over an authenticated WebSocket inside the Warpgate web portal.
+* Enforces per-target \`max_duration\`, \`idle_timeout\`, and \`viewport_max\` limits, and immediately revokes active sessions on target update or deletion.
+`,
 }

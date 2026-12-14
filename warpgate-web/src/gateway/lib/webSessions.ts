@@ -20,3 +20,7 @@ export function openWebSshSession(targetId: string): void {
 export function openWebDesktopSession(targetId: string): void {
     maybeOpenInNewTab(`/web-desktop/start/${targetId}`)
 }
+
+export function openWebRbiSession(targetId: string): void {
+    maybeOpenInNewTab(`/web-rbi/start/${targetId}`)
+}

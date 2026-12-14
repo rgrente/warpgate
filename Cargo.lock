@@ -10927,6 +10927,7 @@ dependencies = [
  "hmac 0.13.0",
  "html-escape",
  "http",
+ "nix 0.31.4",
  "percent-encoding",
  "poem",
  "poem-openapi",
@@ -10939,11 +10940,14 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "subtle",
+ "tempfile",
  "thiserror 2.0.21",
  "time",
  "tokio",
  "tokio-tungstenite 0.30.0",
+ "tokio-util",
  "tracing",
+ "tracing-subscriber",
  "url",
  "uuid",
  "warpgate-admin",
@@ -10955,6 +10959,8 @@ dependencies = [
  "warpgate-core",
  "warpgate-db-entities",
  "warpgate-db-migrations",
+ "warpgate-rbi",
+ "warpgate-rbi-broker",
  "warpgate-sso",
  "warpgate-tls",
  "warpgate-web",
@@ -11172,6 +11178,68 @@ dependencies = [
 ]
 
 [[package]]
+name = "warpgate-rbi"
+version = "0.32.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "data-encoding",
+ "futures",
+ "http",
+ "httparse",
+ "ipnet",
+ "libc",
+ "poem",
+ "quinn",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
+ "sea-orm",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite 0.30.0",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
+ "warpgate-common",
+ "warpgate-common-http",
+ "warpgate-core",
+ "warpgate-db-entities",
+ "warpgate-db-migrations",
+ "warpgate-rbi-broker",
+ "warpgate-tls",
+ "warpgate-web-clients-common",
+]
+
+[[package]]
+name = "warpgate-rbi-broker"
+version = "0.32.0"
+dependencies = [
+ "async-trait",
+ "clap",
+ "libc",
+ "nix 0.31.4",
+ "quinn",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "warpgate-resources"
 version = "0.31.0-beta.1"
 dependencies = [
@@ -11260,8 +11328,10 @@ version = "0.23.4"
 dependencies = [
  "futures",
  "poem",
+ "sea-orm",
  "serde",
  "tokio",
+ "tokio-tungstenite 0.30.0",
  "tokio-util",
  "tracing",
  "uuid",
@@ -11269,6 +11339,7 @@ dependencies = [
  "warpgate-common-http",
  "warpgate-core",
  "warpgate-db-entities",
+ "warpgate-db-migrations",
 ]
 
 [[package]]
