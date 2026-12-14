@@ -19,6 +19,8 @@ pub const VMADDR_CID_HOST: u32 = libc::VMADDR_CID_HOST;
 pub const DEFAULT_CONTROL_VSOCK_PORT: u32 = 3127;
 /// Default host `AF_VSOCK` port for guest-to-host egress proxy connections.
 pub const DEFAULT_EGRESS_VSOCK_PORT: u32 = 3129;
+/// Default guest `AF_VSOCK` port for WRBI v2 framed H.264 Access Unit streaming.
+pub const DEFAULT_MEDIA_VSOCK_PORT: u32 = 3130;
 
 /// Async `AF_VSOCK` stream backed by Tokio's `AsyncFd`.
 #[derive(Debug)]

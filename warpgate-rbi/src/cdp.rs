@@ -1084,7 +1084,9 @@ impl CdpDriver {
                 self.reload().await?;
                 Ok(InputDispatchOutcome::Dispatched)
             }
-            RbiClientMessage::Ping { .. } => Ok(InputDispatchOutcome::Ignored),
+            RbiClientMessage::Ping { .. }
+            | RbiClientMessage::MediaCapabilities { .. }
+            | RbiClientMessage::RequestKeyframe => Ok(InputDispatchOutcome::Ignored),
         }
     }
 

@@ -22,7 +22,8 @@ use warpgate_core::{AdmittedTarget, Services, TargetAuthorization};
 use warpgate_db_entities::Target::TargetKind;
 use warpgate_rbi_broker::{
     BrokerClient, DEFAULT_CONTROL_VSOCK_PORT, GuestClipboardMode, GuestHandshakeAck,
-    GuestSessionConfig, GuestTransferPolicy, SessionProfile, read_frame, write_frame,
+    GuestMediaAuFrame, GuestSessionConfig, GuestTransferPolicy, SessionProfile,
+    read_frame, read_media_au_frame, write_frame,
 };
 use warpgate_web_clients_common::{
     ClientManager, LiveSessionPhase, register_provisional_web_client_session,
@@ -39,11 +40,11 @@ use crate::cdp::{
 use crate::error::RbiError;
 use crate::media::{
     AdaptiveMediaConfig, AdaptiveMediaController, DEFAULT_MAX_BUFFERED_FRAME_BYTES,
-    DEFAULT_MAX_BUFFERED_FRAMES, clamp_viewport,
+    DEFAULT_MAX_BUFFERED_FRAMES, GopShedder, clamp_viewport,
 };
 use crate::origin::NormalizedOrigin;
 use crate::policy::{EgressPolicy, SessionMetadata};
-use crate::protocol::{FrameFormat, RbiClientMessage, RbiServerMessage};
+use crate::protocol::{FrameFormat, RbiClientMessage, RbiServerMessage, is_h264_keyframe_au};
 use crate::proxy::{EgressProxy, UdsEgressListener};
 use crate::session::{INPUT_CHANNEL_CAPACITY, RbiSession, RbiSessionTimers, run_limit_timers};
 
@@ -61,6 +62,8 @@ pub const ENV_BROKER_SOCKET_PATH: &str = "WARPGATE_RBI_BROKER_SOCKET";
 pub const ENV_EGRESS_SOCKET_DIR: &str = "WARPGATE_RBI_EGRESS_DIR";
 /// Environment variable supplying additional host management IPs (comma-separated).
 pub const ENV_MANAGEMENT_IPS: &str = "WARPGATE_RBI_MANAGEMENT_IPS";
+/// Environment variable toggling optional guest H.264 capture (`1`/`true` vs `0`/`false`).
+pub const ENV_ENABLE_H264_CAPTURE: &str = "WARPGATE_RBI_H264";
 /// Bounded timeout for sandbox spawn + single-shot guest handshake.
 pub const SANDBOX_LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bounded fast backoff schedule for fallback `Target.getTargets` polls while awaiting initial
@@ -107,6 +110,9 @@ pub struct RbiManagerConfig {
     pub max_buffered_frames: usize,
     pub max_buffered_frame_bytes: usize,
     pub frame_format: FrameFormat,
+    /// Requests optional guest `Xvfb + ffmpeg` H.264 capture (falls back to WRBI v1 automatically
+    /// if the client lacks WebCodecs H.264 or if the guest image lacks `Xvfb`/`ffmpeg`).
+    pub enable_h264_capture: bool,
     /// Optional override for `max_duration` / `idle_timeout` timers (primarily for tests).
     pub timer_override: Option<RbiSessionTimers>,
 }
@@ -123,6 +129,7 @@ impl Default for RbiManagerConfig {
             max_buffered_frames: DEFAULT_MAX_BUFFERED_FRAMES,
             max_buffered_frame_bytes: DEFAULT_MAX_BUFFERED_FRAME_BYTES,
             frame_format: FrameFormat::Jpeg,
+            enable_h264_capture: true,
             timer_override: None,
         }
     }
@@ -151,6 +158,14 @@ impl RbiManagerConfig {
                         cfg.host_management_ips.push(canonical);
                     }
                 }
+            }
+        }
+        if let Ok(raw) = std::env::var(ENV_ENABLE_H264_CAPTURE) {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            if matches!(trimmed.as_str(), "0" | "false" | "no" | "off") {
+                cfg.enable_h264_capture = false;
+            } else if matches!(trimmed.as_str(), "1" | "true" | "yes" | "on") {
+                cfg.enable_h264_capture = true;
             }
         }
         cfg
@@ -230,6 +245,7 @@ pub fn build_guest_session_config(
         custom_ca_pem,
         viewport_width: Some(viewport.0),
         viewport_height: Some(viewport.1),
+        h264_capture: false,
     }
 }
 
@@ -245,6 +261,8 @@ pub struct SandboxLaunchTimings {
 /// Running isolated sandbox instance returned by [`RbiSandboxLauncher`].
 pub struct RbiSandboxInstance {
     pub cdp_transport: Arc<dyn CdpTransport>,
+    /// Optional host UDS bridged to guest `vsock:3130` for WRBI v2 H.264 Access Unit streaming.
+    pub media_uds_path: Option<PathBuf>,
     pub launch_timings: Option<SandboxLaunchTimings>,
     teardown: Option<Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send>>,
 }
@@ -256,6 +274,7 @@ impl RbiSandboxInstance {
     ) -> Self {
         Self {
             cdp_transport,
+            media_uds_path: None,
             launch_timings: None,
             teardown: Some(Box::new(teardown)),
         }
@@ -264,9 +283,16 @@ impl RbiSandboxInstance {
     pub fn without_teardown(cdp_transport: Arc<dyn CdpTransport>) -> Self {
         Self {
             cdp_transport,
+            media_uds_path: None,
             launch_timings: None,
             teardown: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_media_uds_path(mut self, media_uds_path: Option<PathBuf>) -> Self {
+        self.media_uds_path = media_uds_path;
+        self
     }
 
     #[must_use]
@@ -325,6 +351,7 @@ pub struct BrokerSandboxLauncher {
     egress_socket_dir: PathBuf,
     profile: SessionProfile,
     host_management_ips: Vec<IpAddr>,
+    enable_h264_capture: bool,
 }
 
 impl BrokerSandboxLauncher {
@@ -338,11 +365,17 @@ impl BrokerSandboxLauncher {
             egress_socket_dir: egress_socket_dir.into(),
             profile,
             host_management_ips: collect_local_host_management_ips(),
+            enable_h264_capture: true,
         }
     }
 
     pub fn with_host_management_ips(mut self, host_management_ips: Vec<IpAddr>) -> Self {
         self.host_management_ips = host_management_ips;
+        self
+    }
+
+    pub const fn with_enable_h264_capture(mut self, enable: bool) -> Self {
+        self.enable_h264_capture = enable;
         self
     }
 }
@@ -426,7 +459,8 @@ impl RbiSandboxLauncher for BrokerSandboxLauncher {
         let spawn_ms = duration_ms(spawn_started.elapsed());
 
         // Single-shot host-to-guest control handshake over the broker's vsock UDS channel.
-        let guest_cfg = build_guest_session_config(session_id, options, viewport, custom_ca_pem);
+        let mut guest_cfg = build_guest_session_config(session_id, options, viewport, custom_ca_pem);
+        guest_cfg.h264_capture = self.enable_h264_capture;
         let handshake_started = Instant::now();
         let cdp_stream = tokio::select! {
             res = tokio::time::timeout(
@@ -472,6 +506,7 @@ impl RbiSandboxLauncher for BrokerSandboxLauncher {
                 egress_handle.shutdown().await;
             })
         })
+        .with_media_uds_path(spawned.media_uds_path)
         .with_launch_timings(SandboxLaunchTimings {
             spawn_ms,
             handshake_ms,
@@ -613,7 +648,8 @@ impl RbiClientManager {
                 config.egress_socket_dir.clone(),
                 config.profile,
             )
-            .with_host_management_ips(config.host_management_ips.clone()),
+            .with_host_management_ips(config.host_management_ips.clone())
+            .with_enable_h264_capture(config.enable_h264_capture),
         );
         Self::with_launcher(config, launcher)
     }
@@ -877,6 +913,32 @@ async fn drive_admitted_session(
         let nav_flush_sleep = tokio::time::sleep(Duration::ZERO);
         tokio::pin!(nav_flush_sleep);
         let mut nav_flush_armed = false;
+
+        // WRBI v2 H.264 media transport state (automatic WRBI v1 CDP screencast fallback).
+        struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+        impl AbortOnDrop {
+            fn set(&mut self, handle: tokio::task::JoinHandle<()>) {
+                if let Some(prev) = self.0.replace(handle) {
+                    prev.abort();
+                }
+            }
+            fn abort(&mut self) {
+                if let Some(prev) = self.0.take() {
+                    prev.abort();
+                }
+            }
+        }
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.abort();
+            }
+        }
+        let mut client_h264_webcodecs = false;
+        let mut h264_active = false;
+        let mut gop_shedder = GopShedder::new();
+        let mut media_rx: Option<mpsc::Receiver<GuestMediaAuFrame>> = None;
+        let mut media_reader_task = AbortOnDrop(None);
+
         loop {
             tokio::select! {
                 biased;
@@ -929,6 +991,8 @@ async fn drive_admitted_session(
                         frames_sent = stats.frames_sent,
                         bytes_sent = stats.bytes_sent,
                         outbox_drops = stats.outbox_drops,
+                        h264_active,
+                        gop_shed_frames = gop_shedder.shed_frames(),
                         quality = params.quality,
                         every_nth_frame = params.every_nth_frame,
                         "RBI steady-state media stats"
@@ -940,6 +1004,31 @@ async fn drive_admitted_session(
                         break;
                     };
                     match input {
+                        RbiClientMessage::MediaCapabilities { h264_webcodecs } => {
+                            client_h264_webcodecs = h264_webcodecs;
+                            if h264_webcodecs {
+                                if media_rx.is_none()
+                                    && let Some(media_path) = sandbox.media_uds_path.clone()
+                                {
+                                    let (tx, rx) = mpsc::channel::<GuestMediaAuFrame>(8);
+                                    let task = spawn_guest_media_reader(media_path, tx);
+                                    media_rx = Some(rx);
+                                    media_reader_task.set(task);
+                                }
+                            } else {
+                                media_reader_task.abort();
+                                media_rx = None;
+                                if h264_active {
+                                    h264_active = false;
+                                    if driver.primary_page_session_id().await.is_some() {
+                                        driver.start_screencast(media.current_params()).await?;
+                                    }
+                                }
+                            }
+                        }
+                        RbiClientMessage::RequestKeyframe => {
+                            gop_shedder.request_keyframe();
+                        }
                         RbiClientMessage::Navigate { url } => {
                             match validate_navigation_url(&url, &egress_policy) {
                                 Ok(validated_url) => {
@@ -971,7 +1060,7 @@ async fn drive_admitted_session(
                                 InputDispatchOutcome::Resized { width, height } => {
                                     current_viewport = (width, height);
                                     let new_params = media.set_viewport(width, height);
-                                    if driver.primary_page_session_id().await.is_some() {
+                                    if !h264_active && driver.primary_page_session_id().await.is_some() {
                                         driver.start_screencast(new_params).await?;
                                     }
                                     session
@@ -1001,6 +1090,9 @@ async fn drive_admitted_session(
                     };
                     match cdp_event {
                         CdpDriverEvent::Frame(frame) => {
+                            if h264_active {
+                                continue;
+                            }
                             let frame_bytes = frame.payload_bytes();
                             let dropped_delta = session.push_frame(frame).await;
                             if first_frame_ms.is_none() {
@@ -1063,9 +1155,12 @@ async fn drive_admitted_session(
                             }
                         }
                         CdpDriverEvent::CursorChanged { cursor } => {
-                            session
-                                .push(RbiServerMessage::CursorChanged { cursor })
+                            let dropped = session
+                                .push_frame(RbiServerMessage::CursorChanged { cursor })
                                 .await;
+                            if h264_active && dropped > 0 {
+                                gop_shedder.on_frame_dropped(false);
+                            }
                         }
                         CdpDriverEvent::ChildTargetAttached { is_primary_page: true, .. } => {
                             if target_attach_ms.is_none() {
@@ -1086,13 +1181,110 @@ async fn drive_admitted_session(
                                 page_navigated = true;
                                 target_poll_armed = false;
                             }
-                            driver.start_screencast(media.current_params()).await?;
+                            if !h264_active {
+                                driver.start_screencast(media.current_params()).await?;
+                            }
                         }
                         CdpDriverEvent::ChildTargetAttached { is_primary_page: false, .. } => {}
                     }
                 }
+
+                maybe_au = async {
+                    match media_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match maybe_au {
+                        Some(au) => {
+                            if !client_h264_webcodecs {
+                                continue;
+                            }
+                            let is_keyframe = is_h264_keyframe_au(&au.annex_b);
+                            if !h264_active {
+                                if !is_keyframe {
+                                    continue;
+                                }
+                                h264_active = true;
+                                gop_shedder = GopShedder::new();
+                                let _ = driver.stop_screencast().await;
+                                info!(
+                                    session_id = %target_session_id,
+                                    width = au.width,
+                                    height = au.height,
+                                    "Activated WRBI v2 H.264 media transport"
+                                );
+                            }
+                            if !gop_shedder.should_forward(is_keyframe) {
+                                continue;
+                            }
+                            let frame_bytes = au.annex_b.len();
+                            let max_buffered_frames = config.max_buffered_frames.max(1);
+                            let max_buffered_frame_bytes = config.max_buffered_frame_bytes.max(1);
+                            if !is_keyframe {
+                                let stats = session.outbox_stats().await;
+                                if stats.queued_droppable >= max_buffered_frames
+                                    || stats.queued_droppable_bytes.saturating_add(frame_bytes)
+                                        > max_buffered_frame_bytes
+                                {
+                                    gop_shedder.on_frame_dropped(false);
+                                    let _ = media.on_frame_delivery(1);
+                                    continue;
+                                }
+                            }
+                            let (w, h) = if au.width > 0 && au.height > 0 {
+                                (au.width, au.height)
+                            } else {
+                                current_viewport
+                            };
+                            let seq = media.next_seq();
+                            let frame = RbiServerMessage::H264Frame {
+                                data: au.annex_b,
+                                width: w,
+                                height: h,
+                                seq,
+                                timestamp_ms: au.timestamp_ms,
+                                is_keyframe,
+                            };
+                            let oversized = frame_bytes > max_buffered_frame_bytes;
+                            let dropped_delta = session.push_frame(frame).await;
+                            gop_shedder.on_outbox_push(is_keyframe, dropped_delta, oversized);
+                            if first_frame_ms.is_none() {
+                                let ttff_ms = duration_ms(started_at.elapsed());
+                                first_frame_ms = Some(ttff_ms);
+                                info!(
+                                    session_id = %target_session_id,
+                                    spawn_ms = launch_timings.spawn_ms,
+                                    handshake_ms = launch_timings.handshake_ms,
+                                    target_attach_ms = target_attach_ms.unwrap_or(0),
+                                    first_frame_ms = ttff_ms,
+                                    transport = "wrbi_v2_h264",
+                                    "RBI first frame delivered"
+                                );
+                            }
+                            let _ = media.record_frame_delivery(frame_bytes, dropped_delta);
+                        }
+                        None => {
+                            // Guest H.264 media stream unavailable or closed; automatically fall
+                            // back to WRBI v1 CDP Page.startScreencast.
+                            media_rx = None;
+                            media_reader_task.abort();
+                            if h264_active {
+                                h264_active = false;
+                                info!(
+                                    session_id = %target_session_id,
+                                    "Guest H.264 media stream closed; falling back to WRBI v1 CDP screencast"
+                                );
+                                if driver.primary_page_session_id().await.is_some() {
+                                    driver.start_screencast(media.current_params()).await?;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
+        media_reader_task.abort();
         Ok(())
     }
     .await;
@@ -1168,6 +1360,62 @@ fn validate_navigation_url(
         return Err((EgressBlockReason::OriginNotAllowed, audit_host));
     }
     Ok(parsed.into())
+}
+
+/// Spawns a cancel-safe background reader that connects to the broker's `media_uds_path`
+/// (`vsock:3130` bridge) and forwards framed H.264 Annex-B Access Units over `tx`.
+///
+/// If connecting or reading fails (for example, when the guest image lacks `Xvfb`/`ffmpeg`
+/// and runs headless CDP screencast only), the task exits cleanly and closes `tx`, allowing
+/// the session loop to stay on or automatically fall back to `WRBI v1`.
+fn spawn_guest_media_reader(
+    media_uds_path: PathBuf,
+    tx: mpsc::Sender<GuestMediaAuFrame>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut stream = match tokio::time::timeout(
+            Duration::from_secs(5),
+            UnixStream::connect(&media_uds_path),
+        )
+        .await
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(err)) => {
+                debug!(
+                    path = %media_uds_path.display(),
+                    error = %err,
+                    "Guest H.264 media UDS unavailable; keeping WRBI v1 CDP screencast"
+                );
+                return;
+            }
+            Err(_) => {
+                debug!(
+                    path = %media_uds_path.display(),
+                    "Timed out connecting to guest H.264 media UDS; keeping WRBI v1 CDP screencast"
+                );
+                return;
+            }
+        };
+
+        loop {
+            match read_media_au_frame(&mut stream).await {
+                Ok(Some(au)) => {
+                    if tx.send(au).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    debug!(
+                        path = %media_uds_path.display(),
+                        error = %err,
+                        "Guest H.264 media stream read failed; falling back to WRBI v1"
+                    );
+                    break;
+                }
+            }
+        }
+    })
 }
 
 #[cfg(test)]

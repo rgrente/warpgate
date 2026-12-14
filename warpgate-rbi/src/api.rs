@@ -15,8 +15,9 @@ use crate::protocol::{RbiClientMessage, RbiServerMessage};
 
 /// Encodes an outbound [`RbiServerMessage`] into a WebSocket frame.
 ///
-/// Valid `Frame` messages are encoded as compact binary `WRBI` v1 frames; non-frame messages
-/// and frames whose base64 payload fails to decode fall back to JSON `Message::Text`.
+/// Valid `Frame` (WRBI v1) and `H264Frame` (WRBI v2) messages are encoded as compact binary
+/// frames; non-frame messages and v1 frames whose base64 payload fails to decode fall back to
+/// JSON `Message::Text`.
 pub fn encode_server_ws_message(msg: &RbiServerMessage) -> Message {
     if let Some(bytes) = msg.to_binary_frame() {
         Message::Binary(bytes)

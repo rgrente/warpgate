@@ -9,10 +9,11 @@ use tracing_subscriber::EnvFilter;
 use warpgate_rbi_broker::{
     AsyncByteStream, CdpBridgeOutcome, ChromiumLaunchConfig, DEFAULT_CA_CERT_PATH,
     DEFAULT_CHROMIUM_GID, DEFAULT_CHROMIUM_UID, DEFAULT_GUEST_PROXY_ADDR, DEFAULT_POLICY_DIR,
-    EgressDialer, GuestFsPaths, LoopbackProxyForwarder, UdsEgressDialer, VsockEgressDialer,
-    accept_single_shot_handshake_uds_with_stream,
-    accept_single_shot_handshake_vsock_with_stream, bridge_stream_to_cdp_pipe,
-    build_chromium_launch_spec, terminate_child_gracefully,
+    EgressDialer, GuestFsPaths, H264CaptureConfig, LoopbackProxyForwarder,
+    UdsEgressDialer, VsockEgressDialer, accept_host_media_vsock,
+    accept_single_shot_handshake_uds_with_stream, accept_single_shot_handshake_vsock_with_stream,
+    bridge_stream_to_cdp_pipe, build_chromium_launch_spec, build_ffmpeg_command,
+    build_xvfb_command, is_h264_capture_available, serve_h264_stream, terminate_child_gracefully,
 };
 
 const CHILD_TERMINATE_GRACE: Duration = Duration::from_secs(2);
@@ -59,6 +60,22 @@ struct Cli {
     /// Non-root GID that Chromium drops privileges to.
     #[arg(long, default_value_t = DEFAULT_CHROMIUM_GID)]
     chromium_gid: u32,
+
+    /// Media UDS path or `vsock:<port>` serving framed H.264 Access Units (default `vsock:3130`).
+    #[arg(long, default_value = "vsock:3130")]
+    media_socket: String,
+
+    /// Path or binary name for Xvfb (used when H.264 mode is requested and available).
+    #[arg(long, default_value = "Xvfb")]
+    xvfb_binary: PathBuf,
+
+    /// Path or binary name for ffmpeg (used when H.264 mode is requested and available).
+    #[arg(long, default_value = "ffmpeg")]
+    ffmpeg_binary: PathBuf,
+
+    /// Enables H.264 capture mode even when `GuestSessionConfig.h264_capture` is false.
+    #[arg(long, default_value_t = false)]
+    enable_h264: bool,
 }
 
 #[tokio::main]
@@ -169,24 +186,76 @@ async fn main() -> ExitCode {
         "Guest loopback HTTP/CONNECT forwarder listening"
     );
 
-    // 3. Build hardened Chromium launch command dropping privileges to UID/GID 1000.
+    // 3. Optionally start Xvfb (UID 1000 + seccomp-BPF blocking AF_VSOCK) when H.264 mode is
+    //    requested AND both Xvfb + ffmpeg are installed; otherwise fall back cleanly to headless
+    //    CDP screencast (`--headless=new`).
+    let viewport_w = session_cfg.viewport_width.unwrap_or(1920);
+    let viewport_h = session_cfg.viewport_height.unwrap_or(1080);
+    let h264_requested = cli.enable_h264 || session_cfg.h264_capture;
+    let mut xvfb_child: Option<tokio::process::Child> = None;
+    let mut h264_capture_cfg: Option<H264CaptureConfig> = None;
+
+    if h264_requested && is_h264_capture_available(&cli.xvfb_binary, &cli.ffmpeg_binary) {
+        let mut cap_cfg = H264CaptureConfig::new(viewport_w, viewport_h);
+        cap_cfg.xvfb_binary = cli.xvfb_binary.clone();
+        cap_cfg.ffmpeg_binary = cli.ffmpeg_binary.clone();
+        cap_cfg.uid = cli.chromium_uid;
+        cap_cfg.gid = cli.chromium_gid;
+        match build_xvfb_command(&cap_cfg).and_then(|cmd| {
+            tokio::process::Command::from(cmd)
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(Into::into)
+        }) {
+            Ok(mut proc) => {
+                if wait_for_xvfb_ready(&cap_cfg.display, &mut proc).await {
+                    tracing::info!(
+                        display = %cap_cfg.display,
+                        width = cap_cfg.width,
+                        height = cap_cfg.height,
+                        "Xvfb display ready for optional WRBI v2 H.264 capture"
+                    );
+                    xvfb_child = Some(proc);
+                    h264_capture_cfg = Some(cap_cfg);
+                } else {
+                    tracing::warn!(
+                        display = %cap_cfg.display,
+                        "Xvfb did not become ready; falling back to headless CDP screencast"
+                    );
+                    let _ = terminate_child_gracefully(&mut proc, CHILD_TERMINATE_GRACE).await;
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Failed to spawn Xvfb; falling back to headless CDP screencast"
+                );
+            }
+        }
+    } else if h264_requested {
+        tracing::info!(
+            "Xvfb or ffmpeg unavailable in guest image; using headless WRBI v1 CDP screencast"
+        );
+    }
+
+    // 4. Build hardened Chromium launch command dropping privileges to UID/GID 1000.
     let mut launch_cfg = ChromiumLaunchConfig::hardened(session_cfg.target_url);
     launch_cfg.chromium_binary = cli.chromium_binary;
     launch_cfg.user_data_dir = cli.user_data_dir;
     launch_cfg.proxy_addr = proxy_handle.local_addr();
     launch_cfg.uid = cli.chromium_uid;
     launch_cfg.gid = cli.chromium_gid;
-    if let Some(w) = session_cfg.viewport_width {
-        launch_cfg.viewport_width = w;
-    }
-    if let Some(h) = session_cfg.viewport_height {
-        launch_cfg.viewport_height = h;
-    }
+    launch_cfg.viewport_width = viewport_w;
+    launch_cfg.viewport_height = viewport_h;
+    launch_cfg.x11_display = h264_capture_cfg.as_ref().map(|c| c.display.clone());
 
     let launch_spec = match build_chromium_launch_spec(&launch_cfg) {
         Ok(spec) => spec,
         Err(err) => {
             tracing::error!(error = %err, "Failed to build Chromium launch command");
+            if let Some(mut xvfb) = xvfb_child {
+                let _ = terminate_child_gracefully(&mut xvfb, CHILD_TERMINATE_GRACE).await;
+            }
             proxy_handle.shutdown().await;
             return ExitCode::FAILURE;
         }
@@ -196,10 +265,21 @@ async fn main() -> ExitCode {
         Ok(child) => child,
         Err(err) => {
             tracing::error!(error = %err, "Failed to spawn Chromium with CDP pipe FDs 3/4");
+            if let Some(mut xvfb) = xvfb_child {
+                let _ = terminate_child_gracefully(&mut xvfb, CHILD_TERMINATE_GRACE).await;
+            }
             proxy_handle.shutdown().await;
             return ExitCode::FAILURE;
         }
     };
+
+    let (media_shutdown_tx, media_shutdown_rx) = tokio::sync::watch::channel(false);
+    let media_task = h264_capture_cfg.map(|cap_cfg| {
+        let media_socket = cli.media_socket.clone();
+        tokio::spawn(async move {
+            run_media_server(media_socket, cap_cfg, media_shutdown_rx).await;
+        })
+    });
 
     let mut child = spawned.child;
     let to_chromium = spawned.to_chromium;
@@ -289,8 +369,112 @@ async fn main() -> ExitCode {
         }
     };
 
+    let _ = media_shutdown_tx.send(true);
+    if let Some(mut handle) = media_task
+        && tokio::time::timeout(
+            CHILD_TERMINATE_GRACE + Duration::from_secs(1),
+            &mut handle,
+        )
+        .await
+        .is_err()
+    {
+        handle.abort();
+    }
+    if let Some(mut xvfb) = xvfb_child {
+        let _ = terminate_child_gracefully(&mut xvfb, CHILD_TERMINATE_GRACE).await;
+    }
     proxy_handle.shutdown().await;
     exit_code
+}
+
+async fn wait_for_xvfb_ready(display: &str, proc: &mut tokio::process::Child) -> bool {
+    let display_num = display.strip_prefix(':').unwrap_or("99");
+    let x11_sock = PathBuf::from(format!("/tmp/.X11-unix/X{display_num}"));
+    for _ in 0..40 {
+        if x11_sock.exists() {
+            return true;
+        }
+        if matches!(proc.try_wait(), Ok(Some(_))) {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    x11_sock.exists()
+}
+
+async fn run_media_server(
+    media_socket: String,
+    cap_cfg: H264CaptureConfig,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    let stream_res: Result<Box<dyn AsyncByteStream>, warpgate_rbi_broker::BrokerError> = tokio::select! {
+        res = async {
+            if let Some(raw_port) = media_socket.strip_prefix("vsock:") {
+                let port: u32 = raw_port.parse().map_err(|e| {
+                    warpgate_rbi_broker::BrokerError::GuestConfig(format!(
+                        "invalid vsock media port '{raw_port}': {e}"
+                    ))
+                })?;
+                let stream = accept_host_media_vsock(port).await?;
+                Ok(Box::new(stream) as Box<dyn AsyncByteStream>)
+            } else {
+                let path = PathBuf::from(&media_socket);
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let _ = std::fs::remove_file(&path);
+                let listener = tokio::net::UnixListener::bind(&path)?;
+                let (stream, _) = listener.accept().await?;
+                drop(listener);
+                let _ = std::fs::remove_file(&path);
+                Ok(Box::new(stream) as Box<dyn AsyncByteStream>)
+            }
+        } => res,
+        _ = shutdown_rx.changed() => return,
+    };
+
+    let media_stream = match stream_res {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::warn!(error = %err, "Guest WRBI v2 media listener failed");
+            return;
+        }
+    };
+
+    let ffmpeg_cmd = match build_ffmpeg_command(&cap_cfg) {
+        Ok(cmd) => cmd,
+        Err(err) => {
+            tracing::warn!(error = %err, "Failed to build ffmpeg capture command");
+            return;
+        }
+    };
+    let mut ffmpeg_child = match tokio::process::Command::from(ffmpeg_cmd)
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) => {
+            tracing::warn!(error = %err, "Failed to spawn ffmpeg libx264 capture process");
+            return;
+        }
+    };
+    let Some(stdout) = ffmpeg_child.stdout.take() else {
+        let _ = terminate_child_gracefully(&mut ffmpeg_child, CHILD_TERMINATE_GRACE).await;
+        return;
+    };
+
+    tokio::select! {
+        res = serve_h264_stream(stdout, media_stream, cap_cfg.width, cap_cfg.height) => {
+            if let Err(err) = res {
+                tracing::debug!(error = %err, "Guest H.264 media stream ended with error");
+            }
+        }
+        _ = shutdown_rx.changed() => {}
+    }
+
+    let _ = terminate_child_gracefully(&mut ffmpeg_child, CHILD_TERMINATE_GRACE).await;
 }
 
 async fn wait_for_termination_signal() -> std::io::Result<()> {

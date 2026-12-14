@@ -118,6 +118,9 @@ pub enum SessionState {
 pub struct SessionInfo {
     pub session_id: Uuid,
     pub vsock_uds_path: PathBuf,
+    /// Optional host UDS bridged to guest `vsock:3130` for WRBI v2 H.264 media transport.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_uds_path: Option<PathBuf>,
     pub state: SessionState,
 }
 

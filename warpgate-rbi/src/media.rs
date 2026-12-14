@@ -375,6 +375,83 @@ impl AdaptiveMediaController {
     }
 }
 
+/// GOP-aware backpressure controller for WRBI v2 H.264 Access Unit streams.
+///
+/// Dropping a predicted inter-frame (`is_keyframe == false`) breaks the reference chain for all
+/// remaining frames in the current Group of Pictures (GOP). Once any non-keyframe is dropped or
+/// shed (or when a client explicitly requests a keyframe after decode error / reconnect),
+/// `awaiting_keyframe` becomes `true` and every subsequent non-keyframe Access Unit is skipped
+/// until the next keyframe (`is_keyframe == true`) arrives.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct GopShedder {
+    awaiting_keyframe: bool,
+    shed_frames: u64,
+}
+
+impl GopShedder {
+    pub const fn new() -> Self {
+        Self {
+            awaiting_keyframe: false,
+            shed_frames: 0,
+        }
+    }
+
+    /// Returns `true` when non-keyframe Access Units are currently being skipped pending the next
+    /// IDR/SPS keyframe.
+    pub const fn awaiting_keyframe(&self) -> bool {
+        self.awaiting_keyframe
+    }
+
+    /// Total non-keyframe Access Units skipped by this shedder while awaiting a keyframe.
+    pub const fn shed_frames(&self) -> u64 {
+        self.shed_frames
+    }
+
+    /// Decides whether an incoming H.264 Access Unit should be forwarded to the outbox.
+    ///
+    /// - A keyframe (`is_keyframe == true`) clears `awaiting_keyframe` and is always forwarded.
+    /// - A non-keyframe (`is_keyframe == false`) is skipped if `awaiting_keyframe == true`.
+    pub fn should_forward(&mut self, is_keyframe: bool) -> bool {
+        if is_keyframe {
+            self.awaiting_keyframe = false;
+            true
+        } else if self.awaiting_keyframe {
+            self.shed_frames = self.shed_frames.saturating_add(1);
+            false
+        } else {
+            true
+        }
+    }
+
+    /// Records that a frame was dropped/shed (by outbox backpressure or client loss).
+    ///
+    /// When a non-keyframe (`is_keyframe == false`) is dropped, sets `awaiting_keyframe = true`
+    /// so subsequent non-keyframes are skipped until the next keyframe arrives.
+    pub fn on_frame_dropped(&mut self, is_keyframe: bool) {
+        if !is_keyframe {
+            self.awaiting_keyframe = true;
+        }
+    }
+
+    /// Updates shedder state after pushing a frame to the bounded outbox.
+    ///
+    /// - If a non-keyframe encountered any drop (`dropped_delta > 0`), or if the pushed frame
+    ///   itself exceeded `max_frame_bytes` (`oversized == true`), sets `awaiting_keyframe = true`.
+    /// - If a non-oversized keyframe evicted older stale frames from the outbox, the new keyframe
+    ///   itself is queued cleanly so `awaiting_keyframe` stays `false`.
+    pub fn on_outbox_push(&mut self, is_keyframe: bool, dropped_delta: u64, oversized: bool) {
+        if oversized || (!is_keyframe && dropped_delta > 0) {
+            self.awaiting_keyframe = true;
+        }
+    }
+
+    /// Forces skipping non-keyframe packets until the next keyframe arrives (e.g. upon client
+    /// `RequestKeyframe` after WebCodecs decoder error or WebSocket reconnect).
+    pub fn request_keyframe(&mut self) {
+        self.awaiting_keyframe = true;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -396,5 +473,57 @@ mod tests {
                 outbox_drops: 3,
             }
         );
+    }
+
+    #[test]
+    fn gop_shedder_skips_deltas_after_non_keyframe_drop_until_next_keyframe() {
+        let mut shedder = GopShedder::new();
+        assert!(!shedder.awaiting_keyframe());
+        assert_eq!(shedder.shed_frames(), 0);
+
+        // Normal GOP progression: keyframe + deltas pass through.
+        assert!(shedder.should_forward(true));
+        assert!(shedder.should_forward(false));
+        assert!(shedder.should_forward(false));
+        assert!(!shedder.awaiting_keyframe());
+
+        // Non-keyframe dropped under backpressure -> enter awaiting_keyframe state.
+        shedder.on_frame_dropped(false);
+        assert!(shedder.awaiting_keyframe());
+
+        // All subsequent non-keyframes are skipped.
+        assert!(!shedder.should_forward(false));
+        assert!(!shedder.should_forward(false));
+        assert!(!shedder.should_forward(false));
+        assert_eq!(shedder.shed_frames(), 3);
+        assert!(shedder.awaiting_keyframe());
+
+        // Next keyframe clears awaiting_keyframe and resumes forwarding.
+        assert!(shedder.should_forward(true));
+        assert!(!shedder.awaiting_keyframe());
+        assert!(shedder.should_forward(false));
+        assert_eq!(shedder.shed_frames(), 3);
+
+        // Keyframe evicting older frames in outbox does not stall the new GOP, whereas an
+        // oversized keyframe or a dropped non-keyframe does.
+        shedder.on_outbox_push(true, 2, false);
+        assert!(!shedder.awaiting_keyframe());
+        shedder.on_outbox_push(false, 1, false);
+        assert!(shedder.awaiting_keyframe());
+        assert!(!shedder.should_forward(false));
+        assert!(shedder.should_forward(true));
+        assert!(!shedder.awaiting_keyframe());
+
+        shedder.on_outbox_push(true, 1, true);
+        assert!(shedder.awaiting_keyframe());
+        assert!(shedder.should_forward(true));
+        assert!(!shedder.awaiting_keyframe());
+
+        // Explicit RequestKeyframe skips deltas until next keyframe.
+        shedder.request_keyframe();
+        assert!(shedder.awaiting_keyframe());
+        assert!(!shedder.should_forward(false));
+        assert!(shedder.should_forward(true));
+        assert!(!shedder.awaiting_keyframe());
     }
 }

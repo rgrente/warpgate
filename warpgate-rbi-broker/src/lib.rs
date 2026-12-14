@@ -32,25 +32,28 @@ pub use broker::{
 pub use cgroup::{CgroupKillMethod, CgroupLimits, CgroupManager, SESSION_CGROUP_PREFIX};
 pub use error::BrokerError;
 pub use guest::{
-    AsyncByteStream, CHROMIUM_CDP_READ_FD, CHROMIUM_CDP_WRITE_FD, CHROMIUM_SECCOMP_BPF_LEN,
-    CdpBridgeOutcome,
-    ChromiumLaunchConfig, ChromiumLaunchSpec, DEFAULT_CA_CERT_PATH, DEFAULT_CDP_BRIDGE_DRAIN_TIMEOUT,
-    DEFAULT_CHROMIUM_GID, DEFAULT_CHROMIUM_UID, DEFAULT_GUEST_PROXY_ADDR,
-    DEFAULT_LOOPBACK_PROXY_MAX_CONNS, DEFAULT_POLICY_DIR, EgressDialer,
-    GuestClipboardMode, GuestFsPaths, GuestHandshakeAck, GuestSessionConfig, GuestTransferPolicy,
-    LoopbackProxyForwarder, LoopbackProxyHandle, MANAGED_POLICY_FILENAME, SpawnedCdpChild,
-    TMPFS_DIR_MODE, TMPFS_FILE_MODE, TcpEgressDialer, UdsEgressDialer, VsockEgressDialer,
+    AnnexBAccessUnitSplitter, AsyncByteStream, CHROMIUM_CDP_READ_FD, CHROMIUM_CDP_WRITE_FD,
+    CHROMIUM_SECCOMP_BPF_LEN, CdpBridgeOutcome, ChromiumLaunchConfig, ChromiumLaunchSpec,
+    DEFAULT_CA_CERT_PATH, DEFAULT_CDP_BRIDGE_DRAIN_TIMEOUT, DEFAULT_CHROMIUM_GID,
+    DEFAULT_CHROMIUM_UID, DEFAULT_GUEST_PROXY_ADDR, DEFAULT_H264_FRAMERATE,
+    DEFAULT_LOOPBACK_PROXY_MAX_CONNS, DEFAULT_POLICY_DIR, DEFAULT_XVFB_DISPLAY, EgressDialer,
+    GuestClipboardMode, GuestFsPaths, GuestHandshakeAck, GuestMediaAuFrame, GuestSessionConfig,
+    GuestTransferPolicy, H264CaptureConfig, LoopbackProxyForwarder, LoopbackProxyHandle,
+    MANAGED_POLICY_FILENAME, MAX_MEDIA_AU_BYTES, SpawnedCdpChild, TMPFS_DIR_MODE, TMPFS_FILE_MODE,
+    TcpEgressDialer, UdsEgressDialer, VsockEgressDialer, accept_host_media_vsock,
     accept_single_shot_handshake_uds, accept_single_shot_handshake_uds_with_stream,
     accept_single_shot_handshake_vsock_with_stream, apply_guest_session_files,
     bridge_stream_to_cdp_pipe, bridge_stream_to_cdp_pipe_with_drain_timeout,
     build_chromium_launch_spec, build_chromium_managed_policy, build_chromium_seccomp_bpf,
+    build_ffmpeg_command, build_ffmpeg_x11grab_args, build_xvfb_command, find_binary_in_path,
     handle_single_shot_handshake_stream, install_chromium_seccomp_filter,
-    spawn_command_with_cdp_pipe, terminate_child_gracefully,
-    validate_custom_ca_pem, validate_loopback_proxy_addr, validate_target_url,
+    is_h264_capture_available, read_media_au_frame, serve_h264_stream,
+    spawn_command_with_cdp_pipe, terminate_child_gracefully, validate_custom_ca_pem,
+    validate_loopback_proxy_addr, validate_target_url, validate_x11_display, write_media_au_frame,
 };
 pub use vsock::{
-    DEFAULT_CONTROL_VSOCK_PORT, DEFAULT_EGRESS_VSOCK_PORT, VMADDR_CID_ANY, VMADDR_CID_HOST,
-    VsockListener, VsockStream,
+    DEFAULT_CONTROL_VSOCK_PORT, DEFAULT_EGRESS_VSOCK_PORT, DEFAULT_MEDIA_VSOCK_PORT,
+    VMADDR_CID_ANY, VMADDR_CID_HOST, VsockListener, VsockStream,
 };
 pub use peer_cred::{PeerAuthPolicy, PeerIdentity, verify_peer_cred};
 pub use protocol::{
