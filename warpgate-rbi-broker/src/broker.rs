@@ -22,7 +22,9 @@ use crate::protocol::{
     read_frame, write_frame,
 };
 use crate::runtime::{ContainerRuntime, RuntimeSpawnSpec, container_id_for_session};
-use crate::vsock::{DEFAULT_CONTROL_VSOCK_PORT, DEFAULT_EGRESS_VSOCK_PORT};
+use crate::vsock::{
+    DEFAULT_CONTROL_VSOCK_PORT, DEFAULT_EGRESS_VSOCK_PORT, DEFAULT_MEDIA_VSOCK_PORT,
+};
 
 /// Default maximum lease TTL for an RBI sandbox session (4 hours).
 pub const DEFAULT_MAX_LEASE_TTL: Duration = Duration::from_secs(4 * 60 * 60);
@@ -169,6 +171,7 @@ struct SessionLease {
     session_id: Uuid,
     runtime_id: Uuid,
     vsock_uds_path: PathBuf,
+    media_uds_path: Option<PathBuf>,
     state: SessionState,
     cancel_requested: bool,
     expires_at: Instant,
@@ -179,6 +182,7 @@ impl SessionLease {
         SessionInfo {
             session_id: self.session_id,
             vsock_uds_path: self.vsock_uds_path.clone(),
+            media_uds_path: self.media_uds_path.clone(),
             state: self.state,
         }
     }
@@ -259,6 +263,13 @@ impl BrokerService {
         self.config.vsock_dir.join(format!("rbi-{session_id}.vsock"))
     }
 
+    /// Computes the broker-controlled host media UDS path (`vsock:3130`) for `session_id`.
+    pub fn media_uds_path(&self, session_id: Uuid) -> PathBuf {
+        self.config
+            .vsock_dir
+            .join(format!("rbi-media-{session_id}.vsock"))
+    }
+
     /// Spawns a new isolated sandbox session with a broker-enforced profile and host cgroup v2.
     pub async fn spawn_session(
         &self,
@@ -266,6 +277,7 @@ impl BrokerService {
         profile: SessionProfile,
     ) -> Result<SessionInfo, BrokerError> {
         let vsock_uds_path = self.vsock_uds_path(session_id);
+        let media_uds_path = self.media_uds_path(session_id);
         let now = Instant::now();
         let expires_at = now
             .checked_add(self.config.max_lease_ttl)
@@ -291,6 +303,7 @@ impl BrokerService {
                     session_id,
                     runtime_id,
                     vsock_uds_path: vsock_uds_path.clone(),
+                    media_uds_path: None,
                     state: SessionState::Starting,
                     cancel_requested: false,
                     expires_at,
@@ -417,8 +430,9 @@ impl BrokerService {
         } else {
             task_info.vsock_uds_path.clone()
         };
+        let mut effective_media_path: Option<PathBuf> = None;
 
-        // Set up host egress/control bridges while the lease remains in `SessionState::Starting`
+        // Set up host egress/control/media bridges while the lease remains in `SessionState::Starting`
         // so any concurrent `destroy_session()` marks `cancel_requested` and we cleanly roll back.
         if let Some(cid) = task_info.guest_cid {
             let target_egress = self
@@ -429,6 +443,7 @@ impl BrokerService {
                     session_id,
                     cid,
                     &task_info.vsock_uds_path,
+                    &media_uds_path,
                     &target_egress,
                 )
                 .await
@@ -448,6 +463,7 @@ impl BrokerService {
                 .await;
                 return Err(err);
             }
+            effective_media_path = Some(media_uds_path.clone());
         } else if let Some(kata_hvsock) = resolve_kata_hvsock_target(&task_info.vsock_uds_path) {
             let bridge_path = PathBuf::from(format!(
                 "{}_{}",
@@ -462,10 +478,11 @@ impl BrokerService {
                     let mut bridges = vec![(bridge_path, handle)];
                     if is_ch_hvsock {
                         if let Err(err) = self
-                            .spawn_hvsock_control_bridge(
+                            .spawn_hvsock_port_bridge(
                                 session_id,
                                 &vsock_uds_path,
                                 &kata_hvsock,
+                                DEFAULT_CONTROL_VSOCK_PORT,
                                 &mut bridges,
                             )
                             .await
@@ -484,6 +501,30 @@ impl BrokerService {
                             return Err(err);
                         }
                     }
+                    if let Err(err) = self
+                        .spawn_hvsock_port_bridge(
+                            session_id,
+                            &media_uds_path,
+                            &kata_hvsock,
+                            DEFAULT_MEDIA_VSOCK_PORT,
+                            &mut bridges,
+                        )
+                        .await
+                    {
+                        for (path, h) in bridges {
+                            h.abort();
+                            Self::remove_stale_file(&path);
+                        }
+                        self.rollback_spawned_session(
+                            session_id,
+                            runtime_id,
+                            &vsock_uds_path,
+                            &task_info.vsock_uds_path,
+                        )
+                        .await;
+                        return Err(err);
+                    }
+                    effective_media_path = Some(media_uds_path.clone());
                     self.egress_bridges.lock().await.insert(session_id, bridges);
                 }
                 Err(err) => {
@@ -531,6 +572,7 @@ impl BrokerService {
             Some(lease) => {
                 lease.state = SessionState::Running;
                 lease.vsock_uds_path = effective_vsock_path;
+                lease.media_uds_path = effective_media_path;
                 Ok(lease.to_info())
             }
             None => {
@@ -579,8 +621,10 @@ impl BrokerService {
         }
         Self::remove_stale_file(task_vsock_path);
         Self::remove_stale_file(vsock_uds_path);
+        Self::remove_stale_file(&self.media_uds_path(session_id));
         if runtime_id != session_id {
             Self::remove_stale_file(&self.vsock_uds_path(runtime_id));
+            Self::remove_stale_file(&self.media_uds_path(runtime_id));
         }
         self.leases.lock().await.remove(&session_id);
         self.warm_notify.notify_one();
@@ -618,8 +662,10 @@ impl BrokerService {
         let runtime_res = self.runtime.destroy(runtime_id).await;
         let cgroup_res = self.cgroup.destroy_session_cgroup(runtime_id);
         Self::remove_stale_file(&vsock_path);
+        Self::remove_stale_file(&self.media_uds_path(session_id));
         if runtime_id != session_id {
             Self::remove_stale_file(&self.vsock_uds_path(runtime_id));
+            Self::remove_stale_file(&self.media_uds_path(runtime_id));
         }
 
         self.leases.lock().await.remove(&session_id);
@@ -764,8 +810,10 @@ impl BrokerService {
                 );
             }
             Self::remove_stale_file(&self.vsock_uds_path(session_id));
+            Self::remove_stale_file(&self.media_uds_path(session_id));
             if runtime_id != session_id {
                 Self::remove_stale_file(&self.vsock_uds_path(runtime_id));
+                Self::remove_stale_file(&self.media_uds_path(runtime_id));
             }
 
             if runtime_res.is_ok() && cgroup_res.is_ok() {
@@ -1083,6 +1131,76 @@ fn spawn_hvsock_egress_bridge(
     }))
 }
 
+fn spawn_kernel_vsock_port_bridge_task(
+    session_id: Uuid,
+    guest_cid: u32,
+    vsock_port: u32,
+    listener: UnixListener,
+    uds_path_owned: PathBuf,
+    peer_auth: PeerAuthPolicy,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        // Single-shot: accept until one SO_PEERCRED-authorized peer connects, then drop the
+        // listener and unlink the socket path so no second connection can ever occur.
+        let mut uds_stream = loop {
+            match listener.accept().await {
+                Ok((stream, _)) => match verify_peer_cred(&stream, &peer_auth) {
+                    Ok(_peer) => break stream,
+                    Err(BrokerError::UnauthorizedPeer { uid, gid }) => {
+                        let pid = stream.peer_cred().ok().and_then(|c| c.pid());
+                        emit_peer_denied(uid, gid, pid);
+                        drop(stream);
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            session_id = %session_id,
+                            vsock_port,
+                            error = %err,
+                            "Failed to verify kernel vsock UDS peer credentials; closing"
+                        );
+                        drop(stream);
+                    }
+                },
+                Err(err) => {
+                    tracing::warn!(
+                        session_id = %session_id,
+                        vsock_port,
+                        error = %err,
+                        "Kernel vsock UDS accept error"
+                    );
+                    return;
+                }
+            }
+        };
+        drop(listener);
+        BrokerService::remove_stale_file(&uds_path_owned);
+
+        // Retry brief guest boot window while warpgate-rbi-guest starts listening.
+        // Running inline inside the bridge handle ensures aborting the handle in
+        // `destroy_session` or `reap_orphans` cancels any in-flight retry loop immediately.
+        let mut vsock_stream = None;
+        for _ in 0..200 {
+            match crate::vsock::VsockStream::connect(guest_cid, vsock_port).await {
+                Ok(s) => {
+                    vsock_stream = Some(s);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+        let Some(mut vsock_stream) = vsock_stream else {
+            tracing::warn!(
+                session_id = %session_id,
+                guest_cid,
+                port = vsock_port,
+                "Timed out connecting to guest AF_VSOCK listener"
+            );
+            return;
+        };
+        let _ = tokio::io::copy_bidirectional(&mut uds_stream, &mut vsock_stream).await;
+    })
+}
+
 impl BrokerService {
     async fn cleanup_session_bridges(&self, session_id: Uuid) {
         if let Some(bridges) = self.egress_bridges.lock().await.remove(&session_id) {
@@ -1101,10 +1219,11 @@ impl BrokerService {
         session_id: Uuid,
         guest_cid: u32,
         control_uds_path: &Path,
+        media_uds_path: &Path,
         target_egress: &Path,
     ) -> Result<(), BrokerError> {
         // Ensure the vsock directory exists with restricted permissions (0o750) and bind + chmod
-        // the per-session control UDS FIRST so any failure leaves zero routes/CIDs registered.
+        // the per-session control & media UDS listeners FIRST so any failure leaves zero routes/CIDs registered.
         if let Some(parent) = control_uds_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -1128,6 +1247,36 @@ impl BrokerService {
             return Err(BrokerError::Io(err));
         }
 
+        if let Some(parent) = media_uds_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o750))?;
+        }
+        Self::remove_stale_socket_only(media_uds_path)?;
+        let media_listener = match UnixListener::bind(media_uds_path) {
+            Ok(listener) => listener,
+            Err(err) => {
+                drop(control_listener);
+                Self::remove_stale_file(control_uds_path);
+                return Err(BrokerError::Runtime(format!(
+                    "failed to bind kernel vsock media UDS {}: {err}",
+                    media_uds_path.display()
+                )));
+            }
+        };
+        if let Err(err) = fs::set_permissions(
+            media_uds_path,
+            fs::Permissions::from_mode(self.config.socket_mode),
+        ) {
+            drop(media_listener);
+            Self::remove_stale_file(media_uds_path);
+            drop(control_listener);
+            Self::remove_stale_file(control_uds_path);
+            return Err(BrokerError::Io(err));
+        }
+
         {
             let mut guard = self.kernel_egress_listener.lock().await;
             if guard.is_none() {
@@ -1137,6 +1286,8 @@ impl BrokerService {
                 ) {
                     Ok(listener) => listener,
                     Err(err) => {
+                        drop(media_listener);
+                        Self::remove_stale_file(media_uds_path);
                         drop(control_listener);
                         Self::remove_stale_file(control_uds_path);
                         return Err(BrokerError::Runtime(format!(
@@ -1177,109 +1328,62 @@ impl BrokerService {
             .register(guest_cid, target_egress.to_path_buf());
         self.session_cids.lock().await.insert(session_id, guest_cid);
 
-        let peer_auth = self.config.peer_auth.clone();
-        let control_path_owned = control_uds_path.to_path_buf();
-        let control_handle = tokio::spawn(async move {
-            // Single-shot: accept until one SO_PEERCRED-authorized peer connects, then drop the
-            // listener and unlink the socket path so no second control connection can ever occur.
-            let mut uds_stream = loop {
-                match control_listener.accept().await {
-                    Ok((stream, _)) => match verify_peer_cred(&stream, &peer_auth) {
-                        Ok(_peer) => break stream,
-                        Err(BrokerError::UnauthorizedPeer { uid, gid }) => {
-                            let pid = stream.peer_cred().ok().and_then(|c| c.pid());
-                            emit_peer_denied(uid, gid, pid);
-                            drop(stream);
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                session_id = %session_id,
-                                error = %err,
-                                "Failed to verify kernel vsock control UDS peer credentials; closing"
-                            );
-                            drop(stream);
-                        }
-                    },
-                    Err(err) => {
-                        tracing::warn!(
-                            session_id = %session_id,
-                            error = %err,
-                            "Kernel vsock control UDS accept error"
-                        );
-                        return;
-                    }
-                }
-            };
-            drop(control_listener);
-            Self::remove_stale_file(&control_path_owned);
-
-            // Retry brief guest boot window while warpgate-rbi-guest starts listening.
-            // Running inline inside `control_handle` ensures aborting the handle in
-            // `destroy_session` or `reap_orphans` cancels any in-flight retry loop immediately.
-            let mut vsock_stream = None;
-            for _ in 0..200 {
-                match crate::vsock::VsockStream::connect(guest_cid, DEFAULT_CONTROL_VSOCK_PORT)
-                    .await
-                {
-                    Ok(s) => {
-                        vsock_stream = Some(s);
-                        break;
-                    }
-                    Err(_) => tokio::time::sleep(Duration::from_millis(50)).await,
-                }
-            }
-            let Some(mut vsock_stream) = vsock_stream else {
-                tracing::warn!(
-                    session_id = %session_id,
-                    guest_cid,
-                    port = DEFAULT_CONTROL_VSOCK_PORT,
-                    "Timed out connecting to guest AF_VSOCK control listener"
-                );
-                return;
-            };
-            let _ = tokio::io::copy_bidirectional(&mut uds_stream, &mut vsock_stream).await;
-        });
-        self.egress_bridges
-            .lock()
-            .await
-            .entry(session_id)
-            .or_default()
-            .push((control_uds_path.to_path_buf(), control_handle));
+        let control_handle = spawn_kernel_vsock_port_bridge_task(
+            session_id,
+            guest_cid,
+            DEFAULT_CONTROL_VSOCK_PORT,
+            control_listener,
+            control_uds_path.to_path_buf(),
+            self.config.peer_auth.clone(),
+        );
+        let media_handle = spawn_kernel_vsock_port_bridge_task(
+            session_id,
+            guest_cid,
+            DEFAULT_MEDIA_VSOCK_PORT,
+            media_listener,
+            media_uds_path.to_path_buf(),
+            self.config.peer_auth.clone(),
+        );
+        let mut guard = self.egress_bridges.lock().await;
+        let entry = guard.entry(session_id).or_default();
+        entry.push((control_uds_path.to_path_buf(), control_handle));
+        entry.push((media_uds_path.to_path_buf(), media_handle));
         Ok(())
     }
 
-    async fn spawn_hvsock_control_bridge(
+    async fn spawn_hvsock_port_bridge(
         &self,
         session_id: Uuid,
-        control_uds_path: &Path,
+        uds_path: &Path,
         hvsock_path: &Path,
+        vsock_port: u32,
         bridges: &mut Vec<(PathBuf, JoinHandle<()>)>,
     ) -> Result<(), BrokerError> {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        if let Some(parent) = control_uds_path.parent()
+        if let Some(parent) = uds_path.parent()
             && !parent.as_os_str().is_empty()
         {
             fs::create_dir_all(parent)?;
             fs::set_permissions(parent, fs::Permissions::from_mode(0o750))?;
         }
-        Self::remove_stale_socket_only(control_uds_path)?;
-        let control_listener = UnixListener::bind(control_uds_path)?;
+        Self::remove_stale_socket_only(uds_path)?;
+        let listener = UnixListener::bind(uds_path)?;
         if let Err(err) = fs::set_permissions(
-            control_uds_path,
+            uds_path,
             fs::Permissions::from_mode(self.config.socket_mode),
         ) {
-            drop(control_listener);
-            Self::remove_stale_file(control_uds_path);
+            drop(listener);
+            Self::remove_stale_file(uds_path);
             return Err(err.into());
         }
 
         let peer_auth = self.config.peer_auth.clone();
-        let control_path_owned = control_uds_path.to_path_buf();
+        let uds_path_owned = uds_path.to_path_buf();
         let hvsock_owned = hvsock_path.to_path_buf();
-        let control_handle = tokio::spawn(async move {
+        let bridge_handle = tokio::spawn(async move {
             let mut uds_stream = loop {
-                match control_listener.accept().await {
+                match listener.accept().await {
                     Ok((stream, _)) => match verify_peer_cred(&stream, &peer_auth) {
                         Ok(_) => break stream,
                         Err(BrokerError::UnauthorizedPeer { uid, gid }) => {
@@ -1290,8 +1394,9 @@ impl BrokerService {
                         Err(err) => {
                             tracing::warn!(
                                 session_id = %session_id,
+                                vsock_port,
                                 error = %err,
-                                "Failed to verify hvsock control UDS peer credentials; closing"
+                                "Failed to verify hvsock UDS peer credentials; closing"
                             );
                             drop(stream);
                         }
@@ -1299,21 +1404,22 @@ impl BrokerService {
                     Err(err) => {
                         tracing::warn!(
                             session_id = %session_id,
+                            vsock_port,
                             error = %err,
-                            "hvsock control UDS accept error"
+                            "hvsock UDS accept error"
                         );
                         return;
                     }
                 }
             };
-            drop(control_listener);
-            Self::remove_stale_file(&control_path_owned);
+            drop(listener);
+            Self::remove_stale_file(&uds_path_owned);
 
             let mut target_stream = None;
             for _ in 0..200 {
                 let attempt_res = tokio::time::timeout(Duration::from_secs(2), async {
                     let mut s = UnixStream::connect(&hvsock_owned).await.ok()?;
-                    let cmd = format!("CONNECT {DEFAULT_CONTROL_VSOCK_PORT}\n");
+                    let cmd = format!("CONNECT {vsock_port}\n");
                     s.write_all(cmd.as_bytes()).await.ok()?;
                     let mut line = Vec::with_capacity(64);
                     let mut b = [0u8; 1];
@@ -1342,14 +1448,14 @@ impl BrokerService {
                 tracing::warn!(
                     session_id = %session_id,
                     hvsock = %hvsock_owned.display(),
-                    port = DEFAULT_CONTROL_VSOCK_PORT,
-                    "Timed out connecting to guest hybrid-vsock control listener"
+                    port = vsock_port,
+                    "Timed out connecting to guest hybrid-vsock listener"
                 );
                 return;
             };
             let _ = tokio::io::copy_bidirectional(&mut uds_stream, &mut target_stream).await;
         });
-        bridges.push((control_uds_path.to_path_buf(), control_handle));
+        bridges.push((uds_path.to_path_buf(), bridge_handle));
         Ok(())
     }
 

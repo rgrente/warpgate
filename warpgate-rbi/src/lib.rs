@@ -51,7 +51,7 @@ pub use manager::{
 pub use media::{
     AdaptiveMediaConfig, AdaptiveMediaController, BoundedFrameQueue, DEFAULT_INITIAL_QUALITY,
     DEFAULT_MAX_BUFFERED_FRAME_BYTES, DEFAULT_MAX_BUFFERED_FRAMES, DEFAULT_MAX_EVERY_NTH_FRAME,
-    DEFAULT_MAX_QUALITY, DEFAULT_MIN_QUALITY, EnqueueOutcome, MIN_VIEWPORT_HEIGHT,
+    DEFAULT_MAX_QUALITY, DEFAULT_MIN_QUALITY, EnqueueOutcome, GopShedder, MIN_VIEWPORT_HEIGHT,
     MIN_VIEWPORT_WIDTH, MediaStats, ScreencastParams, clamp_viewport,
 };
 pub use origin::{NormalizedOrigin, OriginAllowlist, OriginScheme, WildcardOrigin};
@@ -60,7 +60,10 @@ pub use policy::{
     DEFAULT_MAX_HEADER_BYTES, DEFAULT_TLS_HANDSHAKE_TIMEOUT, EgressPolicy, SessionMetadata,
 };
 pub use protocol::{
-    FrameFormat, KeyEventType, MouseButtonKind, RbiClientMessage, RbiServerMessage, TransferChannel,
+    FrameFormat, KeyEventType, MouseButtonKind, RbiClientMessage, RbiServerMessage,
+    TransferChannel, WRBI_MAGIC, WRBI_V2_FLAG_KEYFRAME, WRBI_V2_FORMAT_H264_ANNEX_B,
+    WRBI_V2_HEADER_LEN, WRBI_V2_VERSION, WrbiV2Header, decode_wrbi_v2_header,
+    encode_wrbi_v2_h264_frame, is_h264_keyframe_au,
 };
 pub use proxy::{EgressProxy, TcpUpstreamConnector, UpstreamConnector};
 #[cfg(unix)]

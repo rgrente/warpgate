@@ -115,6 +115,16 @@
     } | null = null
     let rafHandle: number | null = null
     let pingTimer: ReturnType<typeof setInterval> | null = null
+    const MAX_CONSECUTIVE_DECODER_ERRORS = 3
+    const MAX_DECODE_QUEUE_SIZE = 8
+    let hasConnectedOnce = false
+    let h264WebCodecsSupported = false
+    let h264FallbackTriggered = false
+    let consecutiveDecoderErrors = 0
+    let videoDecoder: VideoDecoder | null = null
+    let decoderWidth = 0
+    let decoderHeight = 0
+    let awaitingH264Keyframe = true
 
     const connected = $derived(
         phase?.phase === 'connected' && ws?.state === SocketState.Connected,
@@ -219,6 +229,164 @@
         )
         .subscribe(sendResize)
 
+    async function probeH264WebCodecs(): Promise<boolean> {
+        if (typeof VideoDecoder === 'undefined' || !window.isSecureContext) {
+            return false
+        }
+        try {
+            const support = await VideoDecoder.isConfigSupported({
+                codec: 'avc1.42E01F',
+            })
+            return support.supported === true
+        } catch {
+            return false
+        }
+    }
+
+    function closeVideoDecoder() {
+        if (videoDecoder) {
+            try {
+                if (videoDecoder.state !== 'closed') {
+                    videoDecoder.close()
+                }
+            } catch {
+                // ignore decoder close errors
+            }
+            videoDecoder = null
+        }
+        decoderWidth = 0
+        decoderHeight = 0
+        awaitingH264Keyframe = true
+    }
+
+    function requestKeyframe() {
+        awaitingH264Keyframe = true
+        if (ws?.state === SocketState.Connected) {
+            ws.send(JSON.stringify({ type: 'request_keyframe' }))
+        }
+    }
+
+    function handleVideoDecoderError() {
+        closeVideoDecoder()
+        if (!h264WebCodecsSupported) {
+            return
+        }
+        consecutiveDecoderErrors += 1
+        if (consecutiveDecoderErrors >= MAX_CONSECUTIVE_DECODER_ERRORS) {
+            h264WebCodecsSupported = false
+            h264FallbackTriggered = true
+            if (ws?.state === SocketState.Connected) {
+                ws.send(
+                    JSON.stringify({
+                        type: 'media_capabilities',
+                        h264_webcodecs: false,
+                    }),
+                )
+            }
+            return
+        }
+        requestKeyframe()
+    }
+
+    function decodeH264Frame(
+        annexB: Uint8Array,
+        width: number,
+        height: number,
+        timestampMs: number,
+        isKeyframe: boolean,
+    ) {
+        if (
+            !h264WebCodecsSupported ||
+            typeof VideoDecoder === 'undefined' ||
+            typeof EncodedVideoChunk === 'undefined'
+        ) {
+            return
+        }
+        if (awaitingH264Keyframe && !isKeyframe) {
+            return
+        }
+        try {
+            if (!videoDecoder || videoDecoder.state === 'closed') {
+                videoDecoder = new VideoDecoder({
+                    output: (frame: VideoFrame) => {
+                        consecutiveDecoderErrors = 0
+                        try {
+                            if (canvas && ctx) {
+                                const w =
+                                    frame.displayWidth ||
+                                    frame.codedWidth ||
+                                    viewportWidth
+                                const h =
+                                    frame.displayHeight ||
+                                    frame.codedHeight ||
+                                    viewportHeight
+                                if (canvas.width !== w || canvas.height !== h) {
+                                    canvas.width = w
+                                    canvas.height = h
+                                }
+                                ctx.drawImage(
+                                    frame,
+                                    0,
+                                    0,
+                                    canvas.width,
+                                    canvas.height,
+                                )
+                                painted = true
+                            }
+                        } finally {
+                            frame.close()
+                        }
+                    },
+                    error: () => {
+                        handleVideoDecoderError()
+                    },
+                })
+                decoderWidth = 0
+                decoderHeight = 0
+            }
+
+            const needsConfigure =
+                videoDecoder.state !== 'configured' ||
+                decoderWidth !== width ||
+                decoderHeight !== height
+            if (needsConfigure) {
+                if (!isKeyframe) {
+                    requestKeyframe()
+                    return
+                }
+                videoDecoder.configure({
+                    codec: 'avc1.42E01F',
+                    codedWidth: width,
+                    codedHeight: height,
+                    optimizeForLatency: true,
+                })
+                decoderWidth = width
+                decoderHeight = height
+            }
+
+            if (
+                !isKeyframe &&
+                videoDecoder.decodeQueueSize > MAX_DECODE_QUEUE_SIZE
+            ) {
+                requestKeyframe()
+                return
+            }
+
+            if (isKeyframe) {
+                awaitingH264Keyframe = false
+            }
+
+            const chunk = new EncodedVideoChunk({
+                type: isKeyframe ? 'key' : 'delta',
+                timestamp: timestampMs * 1000,
+                data: annexB,
+            })
+            videoDecoder.decode(chunk)
+        } catch {
+            handleVideoDecoderError()
+        }
+    }
+
     function startStream() {
         if (!sessionId) {
             return
@@ -237,6 +405,39 @@
                         )
                     }
                 }, 25000)
+
+                const isReconnect = hasConnectedOnce
+                hasConnectedOnce = true
+                if (isReconnect) {
+                    closeVideoDecoder()
+                }
+                if (h264FallbackTriggered) {
+                    h264WebCodecsSupported = false
+                    if (ws?.state === SocketState.Connected) {
+                        ws.send(
+                            JSON.stringify({
+                                type: 'media_capabilities',
+                                h264_webcodecs: false,
+                            }),
+                        )
+                    }
+                } else {
+                    consecutiveDecoderErrors = 0
+                    void probeH264WebCodecs().then(h264_webcodecs => {
+                        h264WebCodecsSupported = h264_webcodecs
+                        if (ws?.state === SocketState.Connected) {
+                            ws.send(
+                                JSON.stringify({
+                                    type: 'media_capabilities',
+                                    h264_webcodecs,
+                                }),
+                            )
+                            if (isReconnect && h264_webcodecs) {
+                                requestKeyframe()
+                            }
+                        }
+                    })
+                }
             },
             onMessage: onWsMessage,
         })
@@ -252,30 +453,61 @@
                 return
             }
             const view = new DataView(data)
-            // Verify magic "WRBI" (0x57, 0x52, 0x42, 0x49) and protocol version 1
+            // Verify magic "WRBI" (0x57, 0x52, 0x42, 0x49)
             if (
                 view.getUint8(0) !== 0x57 ||
                 view.getUint8(1) !== 0x52 ||
                 view.getUint8(2) !== 0x42 ||
-                view.getUint8(3) !== 0x49 ||
-                view.getUint8(4) !== 1
+                view.getUint8(3) !== 0x49
             ) {
                 return
             }
-            const formatByte = view.getUint8(5)
-            if (formatByte !== 0 && formatByte !== 1) {
+            const version = view.getUint8(4)
+            if (version === 1) {
+                const formatByte = view.getUint8(5)
+                if (formatByte !== 0 && formatByte !== 1) {
+                    return
+                }
+                const format: 'jpeg' | 'webp' =
+                    formatByte === 1 ? 'webp' : 'jpeg'
+                const width = view.getUint16(6, false)
+                const height = view.getUint16(8, false)
+                if (width === 0 || height === 0) {
+                    return
+                }
+                const seq = Number(view.getBigUint64(10, false))
+                const rawBytes = new Uint8Array(data, 18)
+                // Keep only the latest unrendered frame (drop-oldest on client side too)
+                latestFrame = { rawBytes, width, height, format, seq }
                 return
             }
-            const format: 'jpeg' | 'webp' = formatByte === 1 ? 'webp' : 'jpeg'
-            const width = view.getUint16(6, false)
-            const height = view.getUint16(8, false)
-            if (width === 0 || height === 0) {
+            if (version === 2) {
+                if (data.byteLength < 24) {
+                    return
+                }
+                const formatByte = view.getUint8(5)
+                if (formatByte !== 2) {
+                    return
+                }
+                const flags = view.getUint8(6)
+                const reserved = view.getUint8(7)
+                if ((flags & ~0x01) !== 0 || reserved !== 0) {
+                    return
+                }
+                const isKeyframe = (flags & 0x01) !== 0
+                const width = view.getUint16(8, false)
+                const height = view.getUint16(10, false)
+                if (width === 0 || height === 0) {
+                    return
+                }
+                const timestampMs = view.getUint32(20, false)
+                const annexB = new Uint8Array(data, 24)
+                if (annexB.byteLength === 0) {
+                    return
+                }
+                decodeH264Frame(annexB, width, height, timestampMs, isKeyframe)
                 return
             }
-            const seq = Number(view.getBigUint64(10, false))
-            const rawBytes = new Uint8Array(data, 18)
-            // Keep only the latest unrendered frame (drop-oldest on client side too)
-            latestFrame = { rawBytes, width, height, format, seq }
             return
         }
         if (typeof data !== 'string') {
@@ -299,6 +531,7 @@
                 if (msg.phase === 'closed') {
                     pendingPointer = null
                     pendingWheel = null
+                    closeVideoDecoder()
                     ws.close()
                 }
                 break
@@ -629,6 +862,7 @@
     async function disconnect() {
         pendingPointer = null
         pendingWheel = null
+        closeVideoDecoder()
         ws?.close()
         if (sessionId) {
             try {
@@ -712,6 +946,7 @@
     onDestroy(() => {
         pendingPointer = null
         pendingWheel = null
+        closeVideoDecoder()
         ws?.close()
         resizeObserver?.disconnect()
         resizeSubscription.unsubscribe()

@@ -882,6 +882,7 @@ async fn guest_single_shot_handshake_writes_policy_and_ca_with_0755_0644_and_clo
         custom_ca_pem: Some(sample_ca.clone()),
         viewport_width: Some(1600),
         viewport_height: Some(900),
+        h264_capture: false,
     };
 
     let sock_clone = control_sock.clone();
@@ -1026,6 +1027,7 @@ fn chromium_managed_policy_disables_encrypted_client_hello_across_configs() {
         custom_ca_pem: None,
         viewport_width: Some(1280),
         viewport_height: Some(720),
+        h264_capture: false,
     };
     let permissive_cfg = GuestSessionConfig {
         session_id: Uuid::new_v4(),
@@ -1041,6 +1043,7 @@ fn chromium_managed_policy_disables_encrypted_client_hello_across_configs() {
         ),
         viewport_width: Some(1920),
         viewport_height: Some(1080),
+        h264_capture: true,
     };
 
     for cfg in [&restrictive_cfg, &permissive_cfg] {
@@ -1158,6 +1161,7 @@ fn chromium_launch_spec_enforces_hardening_invariants() {
         uid: probe_uid,
         gid: probe_gid,
         home_dir: cfg.user_data_dir.clone(),
+        x11_display: None,
     };
     match probe_spec.to_std_command().output() {
         Ok(out) => {
@@ -1315,6 +1319,7 @@ async fn guest_handshake_bridges_open_control_stream_to_child_cdp_fds_3_and_4() 
         custom_ca_pem: None,
         viewport_width: Some(1280),
         viewport_height: Some(720),
+        h264_capture: false,
     };
 
     let sock_clone = control_sock.clone();
@@ -2209,4 +2214,133 @@ async fn bridge_setup_failure_rollback_marks_destroying_and_prevents_reap_race()
     assert!(service.list_sessions().await.is_empty());
     assert!(runtime.inner.active_session_ids().is_empty());
     assert!(cgroup.list_session_cgroups().unwrap().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// 12. WRBI v2 Broker media_uds_path bridge (ch-vm.sock -> vsock:3130) & teardown
+// ---------------------------------------------------------------------------
+
+struct ChHvsockMockRuntime {
+    inner: MockContainerRuntime,
+    hvsock_path: PathBuf,
+}
+
+#[async_trait::async_trait]
+impl ContainerRuntime for ChHvsockMockRuntime {
+    async fn spawn(&self, spec: &RuntimeSpawnSpec) -> Result<RuntimeTaskInfo, BrokerError> {
+        let mut info = self.inner.spawn(spec).await?;
+        info.vsock_uds_path = self.hvsock_path.clone();
+        Ok(info)
+    }
+
+    async fn destroy(&self, session_id: Uuid) -> Result<(), BrokerError> {
+        self.inner.destroy(session_id).await
+    }
+
+    async fn list_tasks(&self) -> Result<Vec<Uuid>, BrokerError> {
+        self.inner.list_tasks().await
+    }
+}
+
+#[tokio::test]
+async fn broker_exposes_media_uds_bridge_for_ch_hvsock_and_cleans_up_on_destroy_and_reap() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use warpgate_rbi_broker::{
+        DEFAULT_MEDIA_VSOCK_PORT, GuestMediaAuFrame, read_media_au_frame, write_media_au_frame,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let (uid, _) = current_uid_gid();
+    let hvsock_dir = tmp.path().join("clh");
+    fs::create_dir_all(&hvsock_dir).unwrap();
+    let ch_vm_sock = hvsock_dir.join("ch-vm.sock");
+    let hvsock_listener = UnixListener::bind(&ch_vm_sock).unwrap();
+
+    // Fake Cloud Hypervisor hybrid-vsock endpoint responding to `CONNECT 3130\n` with `OK 999\n`
+    // and streaming one framed H.264 Access Unit.
+    let hvsock_task = tokio::spawn(async move {
+        let (stream, _) = hvsock_listener.accept().await.unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert_eq!(line, format!("CONNECT {DEFAULT_MEDIA_VSOCK_PORT}\n"));
+        let mut stream = reader.into_inner();
+        stream.write_all(b"OK 999\n").await.unwrap();
+        write_media_au_frame(
+            &mut stream,
+            &GuestMediaAuFrame {
+                width: 1280,
+                height: 720,
+                timestamp_ms: 42,
+                annex_b: vec![0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x65, 0x88],
+            },
+        )
+        .await
+        .unwrap();
+        stream.shutdown().await.unwrap();
+    });
+
+    let cgroup = CgroupManager::new(tmp.path().join("cgroups"));
+    let runtime = Arc::new(ChHvsockMockRuntime {
+        inner: MockContainerRuntime::new(),
+        hvsock_path: ch_vm_sock.clone(),
+    });
+    let config = make_broker_config(
+        &tmp,
+        PeerAuthPolicy::allow_uids(vec![uid]),
+        Duration::from_secs(60),
+        Duration::from_secs(60),
+    );
+    let service = Arc::new(BrokerService::new(config, cgroup.clone(), runtime.clone()));
+
+    let session_id = Uuid::new_v4();
+    let info = service
+        .spawn_session(session_id, SessionProfile::Standard)
+        .await
+        .unwrap();
+    let media_path = info
+        .media_uds_path
+        .clone()
+        .expect("ch-vm.sock session must expose media_uds_path");
+    assert!(media_path.exists());
+
+    // Connect to broker's media_uds_path and verify it bridges to `CONNECT 3130\n` and delivers AU.
+    let mut media_client = UnixStream::connect(&media_path).await.unwrap();
+    let frame = read_media_au_frame(&mut media_client)
+        .await
+        .unwrap()
+        .expect("expected H.264 AU over media UDS bridge");
+    assert_eq!(frame.width, 1280);
+    assert_eq!(frame.height, 720);
+    assert_eq!(frame.timestamp_ms, 42);
+    assert_eq!(
+        frame.annex_b,
+        vec![0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x65, 0x88]
+    );
+    hvsock_task.await.unwrap();
+
+    // Destroy cleans up all bridges and removes any remaining socket files.
+    service.destroy_session(session_id).await.unwrap();
+    assert!(!media_path.exists());
+    assert!(!info.vsock_uds_path.exists());
+
+    // Also verify `reap_orphans` cleans up an expired session's media UDS socket.
+    let short_config = make_broker_config(
+        &tmp,
+        PeerAuthPolicy::allow_uids(vec![uid]),
+        Duration::ZERO,
+        Duration::from_secs(60),
+    );
+    let expiring_service = Arc::new(BrokerService::new(short_config, cgroup, runtime));
+    let orphan_id = Uuid::new_v4();
+    let orphan_info = expiring_service
+        .spawn_session(orphan_id, SessionProfile::Standard)
+        .await
+        .unwrap();
+    let orphan_media = orphan_info.media_uds_path.clone().unwrap();
+    assert!(orphan_media.exists());
+    let reaped = expiring_service.reap_orphans().await.unwrap();
+    assert_eq!(reaped.len(), 1);
+    assert!(!orphan_media.exists());
+    assert!(!orphan_info.vsock_uds_path.exists());
 }

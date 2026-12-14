@@ -3300,3 +3300,560 @@ async fn cdp_transport_and_driver_preserve_frame_integrity_under_select_cancella
         "expected all outbound CDP responses to arrive intact, got {methods:?}"
     );
 }
+
+#[tokio::test]
+async fn manager_streams_wrbi_v2_h264_with_gop_shedding_and_automatic_v1_fallback() {
+    use std::path::PathBuf;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::UnixListener;
+    use warpgate_rbi::{
+        WRBI_V2_FORMAT_H264_ANNEX_B, decode_wrbi_v2_header,
+    };
+    use warpgate_rbi_broker::{GuestMediaAuFrame, write_media_au_frame};
+
+    struct MediaMockSandboxLauncher {
+        inner: MockSandboxLauncher,
+        media_uds_path: PathBuf,
+    }
+
+    #[async_trait::async_trait]
+    impl RbiSandboxLauncher for MediaMockSandboxLauncher {
+        async fn launch(
+            &self,
+            session_id: Uuid,
+            options: &TargetRemoteBrowserOptions,
+            metadata: &SessionMetadata,
+            viewport: (u16, u16),
+        ) -> Result<RbiSandboxInstance, RbiError> {
+            let inst = self
+                .inner
+                .launch(session_id, options, metadata, viewport)
+                .await?;
+            Ok(inst.with_media_uds_path(Some(self.media_uds_path.clone())))
+        }
+    }
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let media_sock = tmp.path().join("guest-media.sock");
+    let media_listener = UnixListener::bind(&media_sock).unwrap();
+
+    let (_dir, services) = make_test_services().await;
+    let inner_launcher = MockSandboxLauncher::new(Some("page-v2-1"));
+    let launcher = Arc::new(MediaMockSandboxLauncher {
+        inner: inner_launcher,
+        media_uds_path: media_sock.clone(),
+    });
+    let manager = RbiClientManager::with_launcher(RbiManagerConfig::default(), launcher.clone());
+
+    let user_id = UserId(Uuid::new_v4());
+    let auth_user = make_full_user(user_id, "wrbi-v2-user");
+    let target = make_rbi_target("v2-app", "https://corp.internal/app");
+
+    let sid = manager
+        .create_session(
+            &services,
+            make_rbi_auth(user_id, "wrbi-v2-user", target),
+            None,
+            Some((1280, 720)),
+        )
+        .await
+        .unwrap();
+
+    let mut peer = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(p) = launcher.inner.take_peer(sid.0).await {
+                return p;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Drain initial setup commands (including initial WRBI v1 Page.startScreencast).
+    let mut saw_initial_screencast = false;
+    for _ in 0..12 {
+        let cmd = recv_cdp_cmd(&mut peer).await;
+        if cmd["method"] == "Page.startScreencast" {
+            saw_initial_screencast = true;
+        }
+    }
+    assert!(saw_initial_screencast);
+
+    let session = manager.lookup_user_session(sid, &auth_user).await.unwrap();
+    let _ = session.drain_buffer().await;
+
+    let keyframe_1 = vec![
+        0, 0, 0, 1, 0x67, 0x42, 0xE0, 0x1F, // SPS
+        0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80, // PPS
+        0, 0, 0, 1, 0x65, 0x88, 0x84, // IDR
+    ];
+    let delta_1 = vec![0, 0, 0, 1, 0x41, 0x9A, 0x11];
+    let delta_after_req = vec![0, 0, 0, 1, 0x41, 0x9A, 0x22];
+    let keyframe_2 = vec![0, 0, 0, 1, 0x65, 0x88, 0x99];
+
+    let send_second_batch = Arc::new(tokio::sync::Notify::new());
+    let send_second_waiter = Arc::clone(&send_second_batch);
+    let kf1_clone = keyframe_1.clone();
+    let d1_clone = delta_1.clone();
+    let d2_clone = delta_after_req.clone();
+    let kf2_clone = keyframe_2.clone();
+    let guest_media_task = tokio::spawn(async move {
+        let (mut stream, _) = media_listener.accept().await.unwrap();
+        // Leading delta before first keyframe must be ignored on activation.
+        write_media_au_frame(
+            &mut stream,
+            &GuestMediaAuFrame {
+                width: 1280,
+                height: 720,
+                timestamp_ms: 10,
+                annex_b: vec![0, 0, 0, 1, 0x41, 0x9A, 0x00],
+            },
+        )
+        .await
+        .unwrap();
+        write_media_au_frame(
+            &mut stream,
+            &GuestMediaAuFrame {
+                width: 1280,
+                height: 720,
+                timestamp_ms: 50,
+                annex_b: kf1_clone,
+            },
+        )
+        .await
+        .unwrap();
+        write_media_au_frame(
+            &mut stream,
+            &GuestMediaAuFrame {
+                width: 1280,
+                height: 720,
+                timestamp_ms: 90,
+                annex_b: d1_clone,
+            },
+        )
+        .await
+        .unwrap();
+        stream.flush().await.unwrap();
+
+        // Wait until test sends RequestKeyframe, then emit a delta (must be shed) + keyframe 2.
+        send_second_waiter.notified().await;
+        write_media_au_frame(
+            &mut stream,
+            &GuestMediaAuFrame {
+                width: 1280,
+                height: 720,
+                timestamp_ms: 130,
+                annex_b: d2_clone,
+            },
+        )
+        .await
+        .unwrap();
+        write_media_au_frame(
+            &mut stream,
+            &GuestMediaAuFrame {
+                width: 1280,
+                height: 720,
+                timestamp_ms: 170,
+                annex_b: kf2_clone,
+            },
+        )
+        .await
+        .unwrap();
+        stream.shutdown().await.unwrap();
+    });
+
+    // 1. Report WebCodecs H.264 capability -> activates WRBI v2 and stops CDP screencast.
+    session.send_input(RbiClientMessage::MediaCapabilities {
+        h264_webcodecs: true,
+    });
+
+    let stop_cmd = recv_cdp_cmd(&mut peer).await;
+    assert_eq!(stop_cmd["method"], "Page.stopScreencast");
+
+    // Collect the first 2 WRBI v2 frames (keyframe_1 and delta_1).
+    let mut received_v2 = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while received_v2.len() < 2 {
+            for msg in session.drain_buffer().await {
+                if matches!(msg, RbiServerMessage::H264Frame { .. }) {
+                    received_v2.push(msg);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expected 2 initial WRBI v2 frames");
+
+    let bin0 = received_v2[0].to_binary_frame().unwrap();
+    let (h0, p0) = decode_wrbi_v2_header(&bin0).unwrap();
+    assert_eq!(h0.format, WRBI_V2_FORMAT_H264_ANNEX_B);
+    assert!(h0.is_keyframe);
+    assert_eq!(h0.width, 1280);
+    assert_eq!(h0.height, 720);
+    assert_eq!(h0.timestamp_ms, 50);
+    assert_eq!(p0, keyframe_1.as_slice());
+
+    let bin1 = received_v2[1].to_binary_frame().unwrap();
+    let (h1, p1) = decode_wrbi_v2_header(&bin1).unwrap();
+    assert!(!h1.is_keyframe);
+    assert_eq!(h1.timestamp_ms, 90);
+    assert_eq!(p1, delta_1.as_slice());
+
+    // 2. RequestKeyframe causes GopShedder to skip delta_after_req and forward only keyframe_2.
+    session.send_input(RbiClientMessage::RequestKeyframe);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    send_second_batch.notify_one();
+
+    let mut post_req = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while post_req.is_empty() {
+            for msg in session.drain_buffer().await {
+                if matches!(msg, RbiServerMessage::H264Frame { .. }) {
+                    post_req.push(msg);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expected keyframe_2 after RequestKeyframe");
+
+    guest_media_task.await.unwrap();
+
+    assert_eq!(post_req.len(), 1, "delta_after_req must be skipped by GopShedder");
+    let bin2 = post_req[0].to_binary_frame().unwrap();
+    let (h2, p2) = decode_wrbi_v2_header(&bin2).unwrap();
+    assert!(h2.is_keyframe);
+    assert_eq!(h2.timestamp_ms, 170);
+    assert_eq!(p2, keyframe_2.as_slice());
+
+    // 3. When the guest media stream closes, manager automatically falls back to WRBI v1 CDP screencast.
+    let fallback_cmd = recv_cdp_cmd(&mut peer).await;
+    assert_eq!(fallback_cmd["method"], "Page.startScreencast");
+
+    session.abort();
+}
+
+#[tokio::test]
+async fn manager_h264_outbox_saturation_and_cursor_eviction_preserve_gop_integrity() {
+    use std::path::PathBuf;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::UnixListener;
+    use warpgate_rbi::decode_wrbi_v2_header;
+    use warpgate_rbi_broker::{GuestMediaAuFrame, write_media_au_frame};
+
+    struct MediaMockSandboxLauncher {
+        inner: MockSandboxLauncher,
+        media_uds_path: PathBuf,
+    }
+
+    #[async_trait::async_trait]
+    impl RbiSandboxLauncher for MediaMockSandboxLauncher {
+        async fn launch(
+            &self,
+            session_id: Uuid,
+            options: &TargetRemoteBrowserOptions,
+            metadata: &SessionMetadata,
+            viewport: (u16, u16),
+        ) -> Result<RbiSandboxInstance, RbiError> {
+            let inst = self
+                .inner
+                .launch(session_id, options, metadata, viewport)
+                .await?;
+            Ok(inst.with_media_uds_path(Some(self.media_uds_path.clone())))
+        }
+    }
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let media_sock = tmp.path().join("guest-media-gop.sock");
+    let media_listener = UnixListener::bind(&media_sock).unwrap();
+
+    let (_dir, services) = make_test_services().await;
+    let inner_launcher = MockSandboxLauncher::new(Some("page-gop-1"));
+    let launcher = Arc::new(MediaMockSandboxLauncher {
+        inner: inner_launcher,
+        media_uds_path: media_sock.clone(),
+    });
+    let cfg = RbiManagerConfig {
+        max_buffered_frames: 2,
+        ..RbiManagerConfig::default()
+    };
+    let manager = RbiClientManager::with_launcher(cfg, launcher.clone());
+
+    let user_id = UserId(Uuid::new_v4());
+    let auth_user = make_full_user(user_id, "wrbi-gop-user");
+    let target = make_rbi_target("v2-gop-app", "https://corp.internal/app");
+
+    let sid = manager
+        .create_session(
+            &services,
+            make_rbi_auth(user_id, "wrbi-gop-user", target),
+            None,
+            Some((1280, 720)),
+        )
+        .await
+        .unwrap();
+
+    let mut peer = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(p) = launcher.inner.take_peer(sid.0).await {
+                return p;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    for _ in 0..12 {
+        let _ = recv_cdp_cmd(&mut peer).await;
+    }
+
+    let session = manager.lookup_user_session(sid, &auth_user).await.unwrap();
+    let _ = session.drain_buffer().await;
+
+    let kf = |tag: u8| {
+        vec![
+            0, 0, 0, 1, 0x67, 0x42, 0xE0, 0x1F, // SPS
+            0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80, // PPS
+            0, 0, 0, 1, 0x65, 0x88, tag, // IDR
+        ]
+    };
+    let delta = |tag: u8| vec![0, 0, 0, 1, 0x41, 0x9A, tag];
+
+    let step_after_sat_drain = Arc::new(tokio::sync::Notify::new());
+    let step_after_sat_drain_w = Arc::clone(&step_after_sat_drain);
+    let step_before_cursor = Arc::new(tokio::sync::Notify::new());
+    let step_before_cursor_w = Arc::clone(&step_before_cursor);
+    let step_after_cursor = Arc::new(tokio::sync::Notify::new());
+    let step_after_cursor_w = Arc::clone(&step_after_cursor);
+
+    let kf1 = kf(0x01);
+    let p1 = delta(0x11);
+    let p2 = delta(0x12);
+    let p3 = delta(0x13);
+    let p4 = delta(0x14);
+    let kf2 = kf(0x02);
+    let kf3 = kf(0x03);
+    let p5 = delta(0x15);
+    let p6 = delta(0x16);
+    let kf4 = kf(0x04);
+
+    let guest_media_task = tokio::spawn(async move {
+        let (mut stream, _) = media_listener.accept().await.unwrap();
+
+        // Batch 1: Fill the 2-frame outbox (KF1, P1) and send extra deltas (P2, P3) that must be
+        // dropped before enqueue without evicting KF1.
+        for (ts, payload) in [(10, kf1), (20, p1), (30, p2), (40, p3)] {
+            write_media_au_frame(
+                &mut stream,
+                &GuestMediaAuFrame {
+                    width: 1280,
+                    height: 720,
+                    timestamp_ms: ts,
+                    annex_b: payload,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        stream.flush().await.unwrap();
+
+        // Batch 2: After outbox is drained, send delta P4 (must be shed by gop_shedder) then KF2.
+        step_after_sat_drain_w.notified().await;
+        for (ts, payload) in [(50, p4), (60, kf2)] {
+            write_media_au_frame(
+                &mut stream,
+                &GuestMediaAuFrame {
+                    width: 1280,
+                    height: 720,
+                    timestamp_ms: ts,
+                    annex_b: payload,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        stream.flush().await.unwrap();
+
+        // Batch 3: Refill the 2-frame outbox with (KF3, P5) so CursorChanged evicts KF3.
+        step_before_cursor_w.notified().await;
+        for (ts, payload) in [(70, kf3), (80, p5)] {
+            write_media_au_frame(
+                &mut stream,
+                &GuestMediaAuFrame {
+                    width: 1280,
+                    height: 720,
+                    timestamp_ms: ts,
+                    annex_b: payload,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        stream.flush().await.unwrap();
+
+        // Batch 4: After CursorChanged eviction + drain, send P6 (must be shed) then KF4.
+        step_after_cursor_w.notified().await;
+        for (ts, payload) in [(90, p6), (100, kf4)] {
+            write_media_au_frame(
+                &mut stream,
+                &GuestMediaAuFrame {
+                    width: 1280,
+                    height: 720,
+                    timestamp_ms: ts,
+                    annex_b: payload,
+                },
+            )
+            .await
+            .unwrap();
+        }
+        stream.shutdown().await.unwrap();
+    });
+
+    // Activate WRBI v2 H.264 transport.
+    session.send_input(RbiClientMessage::MediaCapabilities {
+        h264_webcodecs: true,
+    });
+    let stop_cmd = recv_cdp_cmd(&mut peer).await;
+    assert_eq!(stop_cmd["method"], "Page.stopScreencast");
+
+    // Wait for Batch 1 to saturate the 2-frame outbox and process P2/P3.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if session.outbox_stats().await.queued_droppable == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expected 2 queued H.264 frames in outbox");
+    // Give the loop a moment to process P2 and P3 while the outbox is full.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Drain outbox: KF1 MUST still be first (not evicted by P2/P3), followed by P1.
+    let batch1_frames: Vec<_> = session
+        .drain_buffer()
+        .await
+        .into_iter()
+        .filter(|m| matches!(m, RbiServerMessage::H264Frame { .. }))
+        .collect();
+    assert_eq!(
+        batch1_frames.len(),
+        2,
+        "outbox saturation must retain KF1 and P1 without evicting KF1"
+    );
+    let (h0, _) = decode_wrbi_v2_header(&batch1_frames[0].to_binary_frame().unwrap()).unwrap();
+    let (h1, _) = decode_wrbi_v2_header(&batch1_frames[1].to_binary_frame().unwrap()).unwrap();
+    assert!(h0.is_keyframe, "first queued frame must remain a keyframe");
+    assert_eq!(h0.timestamp_ms, 10);
+    assert!(!h1.is_keyframe);
+    assert_eq!(h1.timestamp_ms, 20);
+    assert_eq!(
+        session.dropped_frames(),
+        0,
+        "pre-checked delta drop must not evict from outbox"
+    );
+
+    // Batch 2: Even though outbox is now empty, gop_shedder must shed P4 and only forward KF2.
+    step_after_sat_drain.notify_one();
+    let mut batch2_frames = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while batch2_frames.is_empty() {
+            for msg in session.drain_buffer().await {
+                if matches!(msg, RbiServerMessage::H264Frame { .. }) {
+                    batch2_frames.push(msg);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expected KF2 after outbox-saturation GOP shedding");
+    assert_eq!(batch2_frames.len(), 1, "P4 must be shed by gop_shedder");
+    let (h2, _) = decode_wrbi_v2_header(&batch2_frames[0].to_binary_frame().unwrap()).unwrap();
+    assert!(h2.is_keyframe);
+    assert_eq!(h2.timestamp_ms, 60);
+
+    // Batch 3: Fill the 2-frame outbox with (KF3, P5), then send CursorChanged to trigger eviction.
+    step_before_cursor.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if session.outbox_stats().await.queued_droppable == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expected KF3 + P5 to fill outbox before CursorChanged");
+
+    peer.outbound_events
+        .send(
+            json!({
+                "method": "Runtime.bindingCalled",
+                "sessionId": "page-gop-1",
+                "params": {
+                    "name": "__warpgateCursor",
+                    "payload": "pointer",
+                    "executionContextId": 1
+                }
+            })
+            .to_string(),
+        )
+        .await
+        .unwrap();
+
+    // Wait for CursorChanged to evict KF3 from the full outbox.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if session.dropped_frames() >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expected CursorChanged to evict oldest queued frame");
+
+    // Drain outbox (contains P5 + CursorChanged) so outbox is empty for Batch 4.
+    let drained_after_cursor = session.drain_buffer().await;
+    assert!(
+        drained_after_cursor
+            .iter()
+            .any(|m| matches!(m, RbiServerMessage::CursorChanged { cursor } if cursor == "pointer"))
+    );
+
+    // Batch 4: Because CursorChanged evicted a frame while h264_active, gop_shedder must shed P6
+    // and only forward KF4.
+    step_after_cursor.notify_one();
+    let mut batch4_frames = Vec::new();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while batch4_frames.is_empty() {
+            for msg in session.drain_buffer().await {
+                if matches!(msg, RbiServerMessage::H264Frame { .. }) {
+                    batch4_frames.push(msg);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expected KF4 after CursorChanged eviction GOP shedding");
+
+    guest_media_task.await.unwrap();
+
+    assert_eq!(
+        batch4_frames.len(),
+        1,
+        "P6 must be shed by gop_shedder after CursorChanged eviction"
+    );
+    let (h4, _) = decode_wrbi_v2_header(&batch4_frames[0].to_binary_frame().unwrap()).unwrap();
+    assert!(h4.is_keyframe);
+    assert_eq!(h4.timestamp_ms, 100);
+
+    session.abort();
+}

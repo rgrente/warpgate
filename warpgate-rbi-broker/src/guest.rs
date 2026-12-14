@@ -5,9 +5,9 @@ use std::os::fd::{AsRawFd, BorrowedFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command as StdCommand, ExitStatus};
+use std::process::{Command as StdCommand, ExitStatus, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use nix::errno::Errno;
@@ -16,7 +16,7 @@ use nix::sys::signal::{Signal, kill};
 use nix::unistd::{Pid, dup2_raw};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, copy, copy_bidirectional};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy, copy_bidirectional};
 use tokio::net::unix::pipe;
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::watch;
@@ -66,6 +66,15 @@ pub const CHROMIUM_CDP_WRITE_FD: RawFd = 4;
 /// Default drain window for flushing trailing FD 4 bytes after host EOF on the control stream.
 pub const DEFAULT_CDP_BRIDGE_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// Maximum size of a single framed H.264 Annex-B Access Unit transmitted over `vsock:3130` (4 MiB).
+pub const MAX_MEDIA_AU_BYTES: usize = 4 * 1024 * 1024;
+
+/// Default X11 display identifier used by `Xvfb` when H.264 capture is enabled.
+pub const DEFAULT_XVFB_DISPLAY: &str = ":99";
+
+/// Default capture framerate for `ffmpeg -f x11grab`.
+pub const DEFAULT_H264_FRAMERATE: u8 = 24;
+
 /// Clipboard policy mode mirrored from `TargetRemoteBrowserOptions::transfer_policy`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -101,6 +110,10 @@ pub struct GuestSessionConfig {
     pub viewport_width: Option<u16>,
     #[serde(default)]
     pub viewport_height: Option<u16>,
+    /// Requests optional Xvfb + ffmpeg libx264 capture over `vsock:3130` when binaries are
+    /// installed in the guest image; falls back cleanly to headless CDP screencast otherwise.
+    #[serde(default)]
+    pub h264_capture: bool,
 }
 
 /// Acknowledgement returned to the host after writing policy and trust store files.
@@ -654,6 +667,9 @@ pub struct ChromiumLaunchConfig {
     pub gid: u32,
     pub viewport_width: u16,
     pub viewport_height: u16,
+    /// Optional X11 `DISPLAY` (e.g. `":99"`) when running under `Xvfb` for H.264 capture.
+    /// When `None`, Chromium launches with `--headless=new` for WRBI v1 CDP screencast.
+    pub x11_display: Option<String>,
 }
 
 impl ChromiumLaunchConfig {
@@ -668,6 +684,7 @@ impl ChromiumLaunchConfig {
             gid: DEFAULT_CHROMIUM_GID,
             viewport_width: 1920,
             viewport_height: 1080,
+            x11_display: None,
         }
     }
 }
@@ -682,6 +699,8 @@ pub struct ChromiumLaunchSpec {
     /// Child `HOME` directory (set to the ephemeral writable `user_data_dir` on `/tmp` tmpfs
     /// so Chromium never inherits `/root` and never writes to the `--read-only` rootfs).
     pub home_dir: PathBuf,
+    /// Optional `DISPLAY` environment variable when running Chromium on `Xvfb`.
+    pub x11_display: Option<String>,
 }
 
 impl ChromiumLaunchSpec {
@@ -695,6 +714,9 @@ impl ChromiumLaunchSpec {
         cmd.gid(self.gid);
         cmd.groups(&[]);
         cmd.env("HOME", &self.home_dir);
+        if let Some(display) = &self.x11_display {
+            cmd.env("DISPLAY", display);
+        }
         cmd
     }
 
@@ -1109,12 +1131,22 @@ pub fn build_chromium_launch_spec(
         ));
     }
 
-    let args = vec![
+    if let Some(display) = &cfg.x11_display {
+        validate_x11_display(display)?;
+    }
+
+    let mut args = vec![
         "--remote-debugging-pipe".to_owned(),
         format!("--proxy-server=http://{}", cfg.proxy_addr),
         "--proxy-bypass-list=<-loopback>".to_owned(),
         "--disable-features=EncryptedClientHello".to_owned(),
-        "--headless=new".to_owned(),
+    ];
+    if cfg.x11_display.is_some() {
+        args.push("--window-position=0,0".to_owned());
+    } else {
+        args.push("--headless=new".to_owned());
+    }
+    args.extend([
         // Tradeoff: required inside the Kata microVM (read-only rootfs + PR_SET_NO_NEW_PRIVS);
         // isolation relies on the Kata VM boundary, UID/GID 1000 drop, and Chromium seccomp-BPF.
         "--no-sandbox".to_owned(),
@@ -1129,7 +1161,7 @@ pub fn build_chromium_launch_spec(
         format!("--user-data-dir={}", cfg.user_data_dir.display()),
         format!("--window-size={},{}", cfg.viewport_width, cfg.viewport_height),
         cfg.target_url.clone(),
-    ];
+    ]);
 
     Ok(ChromiumLaunchSpec {
         program: cfg.chromium_binary.clone(),
@@ -1137,7 +1169,533 @@ pub fn build_chromium_launch_spec(
         uid: cfg.uid,
         gid: cfg.gid,
         home_dir: cfg.user_data_dir.clone(),
+        x11_display: cfg.x11_display.clone(),
     })
+}
+
+/// Validates an X11 display identifier such as `":99"` (strictly `:` followed by ASCII digits).
+pub fn validate_x11_display(display: &str) -> Result<(), BrokerError> {
+    let Some(num) = display.strip_prefix(':') else {
+        return Err(BrokerError::GuestConfig(format!(
+            "invalid X11 display '{display}': must start with ':'"
+        )));
+    };
+    if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(BrokerError::GuestConfig(format!(
+            "invalid X11 display '{display}': display number must be ASCII digits"
+        )));
+    }
+    Ok(())
+}
+
+/// Framed H.264 Annex-B Access Unit sent from `warpgate-rbi-guest` to the host over `vsock:3130`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestMediaAuFrame {
+    pub width: u16,
+    pub height: u16,
+    pub timestamp_ms: u32,
+    pub annex_b: Vec<u8>,
+}
+
+/// Writes one length-prefixed H.264 Access Unit frame onto the guest-to-host media stream:
+/// `[len: u32 BE][width: u16 BE][height: u16 BE][timestamp_ms: u32 BE][annex_b: len bytes]`.
+pub async fn write_media_au_frame<W>(
+    writer: &mut W,
+    frame: &GuestMediaAuFrame,
+) -> Result<(), BrokerError>
+where
+    W: AsyncWrite + Unpin,
+{
+    if frame.annex_b.is_empty() || frame.annex_b.len() > MAX_MEDIA_AU_BYTES {
+        return Err(BrokerError::Protocol(format!(
+            "media AU payload length {} out of bounds (1..={MAX_MEDIA_AU_BYTES})",
+            frame.annex_b.len()
+        )));
+    }
+    let len = u32::try_from(frame.annex_b.len())
+        .map_err(|_| BrokerError::Protocol("media AU length overflow".to_owned()))?;
+    let mut hdr = [0u8; 12];
+    hdr[0..4].copy_from_slice(&len.to_be_bytes());
+    hdr[4..6].copy_from_slice(&frame.width.to_be_bytes());
+    hdr[6..8].copy_from_slice(&frame.height.to_be_bytes());
+    hdr[8..12].copy_from_slice(&frame.timestamp_ms.to_be_bytes());
+    writer.write_all(&hdr).await?;
+    writer.write_all(&frame.annex_b).await?;
+    Ok(())
+}
+
+/// Reads one length-prefixed H.264 Access Unit frame from the guest-to-host media stream.
+///
+/// Returns `Ok(None)` on clean EOF before any header bytes were read.
+pub async fn read_media_au_frame<R>(
+    reader: &mut R,
+) -> Result<Option<GuestMediaAuFrame>, BrokerError>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut hdr = [0u8; 12];
+    let mut read = 0usize;
+    while read < hdr.len() {
+        let Some(slice) = hdr.get_mut(read..) else {
+            return Err(BrokerError::Protocol(
+                "internal media frame header buffer error".to_owned(),
+            ));
+        };
+        let n = reader.read(slice).await?;
+        if n == 0 {
+            if read == 0 {
+                return Ok(None);
+            }
+            return Err(BrokerError::Protocol(
+                "unexpected EOF while reading media AU header".to_owned(),
+            ));
+        }
+        read += n;
+    }
+
+    let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+    if len == 0 || len > MAX_MEDIA_AU_BYTES {
+        return Err(BrokerError::Protocol(format!(
+            "inbound media AU length {len} out of bounds (1..={MAX_MEDIA_AU_BYTES})"
+        )));
+    }
+    let width = u16::from_be_bytes([hdr[4], hdr[5]]);
+    let height = u16::from_be_bytes([hdr[6], hdr[7]]);
+    let timestamp_ms = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+
+    let mut annex_b = vec![0u8; len];
+    reader.read_exact(&mut annex_b).await?;
+    Ok(Some(GuestMediaAuFrame {
+        width,
+        height,
+        timestamp_ms,
+        annex_b,
+    }))
+}
+
+/// Incremental H.264 Annex-B byte-stream splitter that groups NAL units into complete Access Units
+/// (e.g., `[AUD][SPS][PPS][IDR]` as one keyframe AU, each non-IDR coded slice as a delta AU).
+#[derive(Debug, Clone)]
+pub struct AnnexBAccessUnitSplitter {
+    buf: Vec<u8>,
+    current_au: Vec<u8>,
+    has_vcl: bool,
+    max_buffer_bytes: usize,
+}
+
+impl Default for AnnexBAccessUnitSplitter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AnnexBAccessUnitSplitter {
+    pub fn new() -> Self {
+        Self::with_max_buffer_bytes(MAX_MEDIA_AU_BYTES)
+    }
+
+    pub fn with_max_buffer_bytes(max_buffer_bytes: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(64 * 1024),
+            current_au: Vec::with_capacity(64 * 1024),
+            has_vcl: false,
+            max_buffer_bytes: max_buffer_bytes.max(1024),
+        }
+    }
+
+    /// Appends raw Annex-B bytes from `ffmpeg` stdout and returns every complete Access Unit
+    /// delimited so far.
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<Vec<u8>> {
+        let mut emitted = Vec::new();
+        if self.buf.len().saturating_add(chunk.len()) > self.max_buffer_bytes {
+            self.buf.clear();
+            self.current_au.clear();
+            self.has_vcl = false;
+            if chunk.len() > self.max_buffer_bytes {
+                return emitted;
+            }
+        }
+        self.buf.extend_from_slice(chunk);
+
+        // Discard any leading non-start-code bytes before the first Annex-B start code.
+        let Some((first_pos, first_sc_len)) = find_annex_b_start_code(&self.buf, 0) else {
+            // Keep at most the last 3 bytes in case a start code is split across chunks.
+            if self.buf.len() > 3 {
+                let keep_from = self.buf.len() - 3;
+                self.buf.drain(..keep_from);
+            }
+            return emitted;
+        };
+
+        let mut offset = first_pos;
+        let mut cur_sc_len = first_sc_len;
+        loop {
+            let search_from = offset + cur_sc_len;
+            let Some((next_pos, next_sc_len)) = find_annex_b_start_code(&self.buf, search_from)
+            else {
+                break;
+            };
+
+            // Wait until the NAL header byte following the next start code is also available
+            // so we immediately know whether the next NALU starts a new Access Unit.
+            let next_nal_header_pos = next_pos + next_sc_len;
+            if next_nal_header_pos >= self.buf.len() {
+                break;
+            }
+
+            // Complete current NALU: `self.buf[offset..next_pos]`.
+            Self::append_nalu_into(
+                &mut self.current_au,
+                &mut self.has_vcl,
+                self.max_buffer_bytes,
+                &self.buf[offset..next_pos],
+                &mut emitted,
+            );
+
+            // Peek at the next NALU header at `next_nal_header_pos`.
+            if let Some(&next_nal_byte) = self.buf.get(next_nal_header_pos)
+                && self.has_vcl
+                && is_au_boundary_nal(next_nal_byte)
+            {
+                Self::flush_au_into(&mut self.current_au, &mut self.has_vcl, &mut emitted);
+            }
+
+            offset = next_pos;
+            cur_sc_len = next_sc_len;
+        }
+
+        if offset > 0 {
+            self.buf.drain(..offset);
+        }
+
+        // Prevent unbounded memory growth on corrupt streams lacking start codes.
+        if self.buf.len() > self.max_buffer_bytes {
+            self.buf.clear();
+            self.current_au.clear();
+            self.has_vcl = false;
+        }
+
+        emitted
+    }
+
+    /// Flushes any final buffered NALU / Access Unit at EOF.
+    pub fn finish(&mut self) -> Option<Vec<u8>> {
+        let mut emitted = Vec::new();
+        if let Some((first_pos, first_sc_len)) = find_annex_b_start_code(&self.buf, 0)
+            && first_pos + first_sc_len < self.buf.len()
+        {
+            Self::append_nalu_into(
+                &mut self.current_au,
+                &mut self.has_vcl,
+                self.max_buffer_bytes,
+                &self.buf[first_pos..],
+                &mut emitted,
+            );
+        }
+        self.buf.clear();
+        Self::flush_au_into(&mut self.current_au, &mut self.has_vcl, &mut emitted);
+        emitted.into_iter().last()
+    }
+
+    fn append_nalu_into(
+        current_au: &mut Vec<u8>,
+        has_vcl: &mut bool,
+        max_buffer_bytes: usize,
+        nalu: &[u8],
+        emitted: &mut Vec<Vec<u8>>,
+    ) {
+        let Some((pos, sc_len)) = find_annex_b_start_code(nalu, 0) else {
+            return;
+        };
+        let Some(&nal_header) = nalu.get(pos + sc_len) else {
+            return;
+        };
+        if (nal_header & 0x80) != 0 {
+            return;
+        }
+        let nal_type = nal_header & 0x1F;
+
+        if *has_vcl && is_au_boundary_nal(nal_header) {
+            Self::flush_au_into(current_au, has_vcl, emitted);
+        }
+
+        if current_au.len().saturating_add(nalu.len()) > max_buffer_bytes {
+            current_au.clear();
+            *has_vcl = false;
+            return;
+        }
+
+        current_au.extend_from_slice(nalu);
+        if matches!(nal_type, 1..=5) {
+            *has_vcl = true;
+        }
+    }
+
+    fn flush_au_into(current_au: &mut Vec<u8>, has_vcl: &mut bool, emitted: &mut Vec<Vec<u8>>) {
+        if !current_au.is_empty() && *has_vcl {
+            emitted.push(std::mem::take(current_au));
+        } else {
+            current_au.clear();
+        }
+        *has_vcl = false;
+    }
+}
+
+/// Finds the earliest 4-byte (`00 00 00 01`) or 3-byte (`00 00 01`) Annex-B start code at or
+/// after `start`, returning `(offset, start_code_len)`.
+fn find_annex_b_start_code(data: &[u8], start: usize) -> Option<(usize, usize)> {
+    let mut i = start;
+    while i + 3 <= data.len() {
+        if data[i] == 0 && data[i + 1] == 0 {
+            if i + 4 <= data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
+                return Some((i, 4));
+            }
+            if data[i + 2] == 1 {
+                return Some((i, 3));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Returns `true` if a NALU with header `nal_header` begins a new Access Unit when a VCL slice
+/// has already been accumulated in the current Access Unit.
+const fn is_au_boundary_nal(nal_header: u8) -> bool {
+    if (nal_header & 0x80) != 0 {
+        return false;
+    }
+    let nal_type = nal_header & 0x1F;
+    // AUD (9), SPS (7), PPS (8), SEI (6), Prefix (14), Subset SPS (15),
+    // and primary coded VCL slices: non-IDR (1) or IDR (5).
+    matches!(nal_type, 1 | 5 | 6 | 7 | 8 | 9 | 14 | 15)
+}
+
+/// Configuration for optional in-guest `Xvfb + ffmpeg libx264` capture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct H264CaptureConfig {
+    pub xvfb_binary: PathBuf,
+    pub ffmpeg_binary: PathBuf,
+    pub display: String,
+    pub width: u16,
+    pub height: u16,
+    pub framerate: u8,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+impl H264CaptureConfig {
+    pub fn new(width: u16, height: u16) -> Self {
+        Self {
+            xvfb_binary: PathBuf::from("Xvfb"),
+            ffmpeg_binary: PathBuf::from("ffmpeg"),
+            display: DEFAULT_XVFB_DISPLAY.to_owned(),
+            width,
+            height,
+            framerate: DEFAULT_H264_FRAMERATE,
+            uid: DEFAULT_CHROMIUM_UID,
+            gid: DEFAULT_CHROMIUM_GID,
+        }
+    }
+}
+
+/// Locates an executable binary either at an explicit path or by scanning `$PATH`.
+pub fn find_binary_in_path(binary: &Path) -> Option<PathBuf> {
+    let is_exec_file = |p: &Path| {
+        fs::metadata(p)
+            .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+            .unwrap_or(false)
+    };
+    if binary.components().count() > 1 {
+        return is_exec_file(binary).then(|| binary.to_path_buf());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(binary);
+        if is_exec_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Returns `true` iff both `Xvfb` and `ffmpeg` executables are present and runnable.
+pub fn is_h264_capture_available(xvfb_binary: &Path, ffmpeg_binary: &Path) -> bool {
+    find_binary_in_path(xvfb_binary).is_some() && find_binary_in_path(ffmpeg_binary).is_some()
+}
+
+/// Builds a privilege-dropped, seccomp-hardened `Xvfb` command (UID/GID 1000, `AF_VSOCK` blocked).
+pub fn build_xvfb_command(cfg: &H264CaptureConfig) -> Result<StdCommand, BrokerError> {
+    if cfg.uid == 0 || cfg.gid == 0 {
+        return Err(BrokerError::GuestConfig(
+            "Xvfb MUST drop privileges to a non-root UID and GID".to_owned(),
+        ));
+    }
+    if cfg.width == 0 || cfg.height == 0 {
+        return Err(BrokerError::GuestConfig(
+            "Xvfb viewport dimensions must be non-zero".to_owned(),
+        ));
+    }
+    validate_x11_display(&cfg.display)?;
+
+    let mut cmd = StdCommand::new(&cfg.xvfb_binary);
+    cmd.args([
+        cfg.display.as_str(),
+        "-screen",
+        "0",
+        &format!("{}x{}x24", cfg.width, cfg.height),
+        "-nolisten",
+        "tcp",
+        "-noreset",
+    ]);
+    cmd.uid(cfg.uid);
+    cmd.gid(cfg.gid);
+    cmd.groups(&[]);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::null());
+    cmd.stderr(Stdio::null());
+    #[allow(unsafe_code)]
+    unsafe {
+        cmd.pre_exec(|| install_chromium_seccomp_filter());
+    }
+    Ok(cmd)
+}
+
+/// Builds the `ffmpeg` libx264 x11grab argument list for zero-latency WRBI v2 H.264 streaming.
+pub fn build_ffmpeg_x11grab_args(cfg: &H264CaptureConfig) -> Result<Vec<String>, BrokerError> {
+    if cfg.width == 0 || cfg.height == 0 {
+        return Err(BrokerError::GuestConfig(
+            "ffmpeg capture dimensions must be non-zero".to_owned(),
+        ));
+    }
+    validate_x11_display(&cfg.display)?;
+    let fps = cfg.framerate.max(1);
+    Ok(vec![
+        "-hide_banner".to_owned(),
+        "-loglevel".to_owned(),
+        "error".to_owned(),
+        "-f".to_owned(),
+        "x11grab".to_owned(),
+        "-framerate".to_owned(),
+        fps.to_string(),
+        "-video_size".to_owned(),
+        format!("{}x{}", cfg.width, cfg.height),
+        "-i".to_owned(),
+        cfg.display.clone(),
+        "-c:v".to_owned(),
+        "libx264".to_owned(),
+        "-profile:v".to_owned(),
+        "baseline".to_owned(),
+        "-preset".to_owned(),
+        "ultrafast".to_owned(),
+        "-tune".to_owned(),
+        "zerolatency".to_owned(),
+        "-pix_fmt".to_owned(),
+        "yuv420p".to_owned(),
+        "-crf".to_owned(),
+        "28".to_owned(),
+        "-maxrate".to_owned(),
+        "2500k".to_owned(),
+        "-bufsize".to_owned(),
+        "5000k".to_owned(),
+        "-g".to_owned(),
+        "48".to_owned(),
+        "-x264-params".to_owned(),
+        "sliced-threads=0".to_owned(),
+        "-f".to_owned(),
+        "h264".to_owned(),
+        "pipe:1".to_owned(),
+    ])
+}
+
+/// Builds a privilege-dropped, seccomp-hardened `ffmpeg` command (UID/GID 1000, `AF_VSOCK` blocked)
+/// streaming raw Annex-B H.264 to `stdout`.
+pub fn build_ffmpeg_command(cfg: &H264CaptureConfig) -> Result<StdCommand, BrokerError> {
+    if cfg.uid == 0 || cfg.gid == 0 {
+        return Err(BrokerError::GuestConfig(
+            "ffmpeg MUST drop privileges to a non-root UID and GID".to_owned(),
+        ));
+    }
+    let args = build_ffmpeg_x11grab_args(cfg)?;
+    let mut cmd = StdCommand::new(&cfg.ffmpeg_binary);
+    cmd.args(args);
+    cmd.uid(cfg.uid);
+    cmd.gid(cfg.gid);
+    cmd.groups(&[]);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::null());
+    #[allow(unsafe_code)]
+    unsafe {
+        cmd.pre_exec(|| install_chromium_seccomp_filter());
+    }
+    Ok(cmd)
+}
+
+/// Accepts one host media connection on `AF_VSOCK` (`VMADDR_CID_ANY`, `port`, default `3130`),
+/// rejecting and dropping any peer whose CID is not `VMADDR_CID_HOST` (`2`).
+pub async fn accept_host_media_vsock(port: u32) -> Result<VsockStream, BrokerError> {
+    let listener = VsockListener::bind(VMADDR_CID_ANY, port)?;
+    let stream = accept_host_vsock_connection(|| listener.accept()).await?;
+    drop(listener);
+    Ok(stream)
+}
+
+/// Reads a raw H.264 Annex-B byte stream (e.g. from `ffmpeg` stdout), splits it into complete
+/// Access Units via [`AnnexBAccessUnitSplitter`], and writes framed [`GuestMediaAuFrame`] packets
+/// to `sink` until EOF or sink disconnect.
+pub async fn serve_h264_stream<R, W>(
+    mut h264_reader: R,
+    mut sink: W,
+    width: u16,
+    height: u16,
+) -> Result<u64, BrokerError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let started = Instant::now();
+    let mut splitter = AnnexBAccessUnitSplitter::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut frames_written = 0u64;
+
+    loop {
+        let n = h264_reader.read(&mut buf).await?;
+        if n == 0 {
+            if let Some(final_au) = splitter.finish() {
+                let ts = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+                let frame = GuestMediaAuFrame {
+                    width,
+                    height,
+                    timestamp_ms: ts,
+                    annex_b: final_au,
+                };
+                write_media_au_frame(&mut sink, &frame).await?;
+                frames_written = frames_written.saturating_add(1);
+            }
+            let _ = sink.flush().await;
+            break;
+        }
+        for au in splitter.push(&buf[..n]) {
+            let ts = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+            let frame = GuestMediaAuFrame {
+                width,
+                height,
+                timestamp_ms: ts,
+                annex_b: au,
+            };
+            if let Err(err) = write_media_au_frame(&mut sink, &frame).await {
+                if let BrokerError::Io(ref io_err) = err
+                    && is_benign_close(io_err)
+                {
+                    return Ok(frames_written);
+                }
+                return Err(err);
+            }
+            frames_written = frames_written.saturating_add(1);
+        }
+    }
+    Ok(frames_written)
 }
 
 fn ensure_dir_mode(dir: &Path, mode: u32) -> Result<(), BrokerError> {
@@ -1332,5 +1890,165 @@ mod tests {
             "all four non-host connections must be dropped before accepting VMADDR_CID_HOST"
         );
         assert!(incoming.is_empty());
+    }
+
+    #[test]
+    fn annex_b_splitter_groups_sps_pps_idr_and_splits_non_idr_slices() {
+        let sps = [0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xE0, 0x1F];
+        let pps = [0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80];
+        let idr = [0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21];
+        let p1 = [0x00, 0x00, 0x01, 0x41, 0x9A, 0x22, 0x33];
+        let p2 = [0x00, 0x00, 0x00, 0x01, 0x41, 0x9B, 0x44];
+        let aud = [0x00, 0x00, 0x00, 0x01, 0x09, 0x10];
+        let sei = [0x00, 0x00, 0x01, 0x06, 0x05, 0x01, 0xAA];
+        let idr2 = [0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0xFF];
+
+        let mut expected_au0 = Vec::new();
+        expected_au0.extend_from_slice(&sps);
+        expected_au0.extend_from_slice(&pps);
+        expected_au0.extend_from_slice(&idr);
+
+        let mut expected_au3 = Vec::new();
+        expected_au3.extend_from_slice(&aud);
+        expected_au3.extend_from_slice(&sei);
+        expected_au3.extend_from_slice(&sps);
+        expected_au3.extend_from_slice(&pps);
+        expected_au3.extend_from_slice(&idr2);
+
+        let mut full_stream = vec![0xDE, 0xAD]; // leading garbage before first start code
+        full_stream.extend_from_slice(&expected_au0);
+        full_stream.extend_from_slice(&p1);
+        full_stream.extend_from_slice(&p2);
+        full_stream.extend_from_slice(&expected_au3);
+
+        // Single-shot feed
+        let mut splitter = AnnexBAccessUnitSplitter::new();
+        let mut aus = splitter.push(&full_stream);
+        if let Some(last) = splitter.finish() {
+            aus.push(last);
+        }
+        assert_eq!(aus.len(), 4);
+        assert_eq!(aus[0], expected_au0);
+        assert_eq!(aus[1], p1);
+        assert_eq!(aus[2], p2);
+        assert_eq!(aus[3], expected_au3);
+
+        // Byte-by-byte streaming must yield the exact same Access Units
+        let mut byte_splitter = AnnexBAccessUnitSplitter::new();
+        let mut byte_aus = Vec::new();
+        for b in &full_stream {
+            byte_aus.extend(byte_splitter.push(&[*b]));
+        }
+        if let Some(last) = byte_splitter.finish() {
+            byte_aus.push(last);
+        }
+        assert_eq!(byte_aus, aus);
+    }
+
+    #[test]
+    fn annex_b_splitter_enforces_buffer_cap_and_ignores_non_vcl_only_eof() {
+        let mut splitter = AnnexBAccessUnitSplitter::with_max_buffer_bytes(1024);
+        // Only SPS + PPS with no VCL slice must not emit an incomplete AU on finish()
+        assert!(splitter.push(&[0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0xCE]).is_empty());
+        assert!(splitter.finish().is_none());
+
+        // Oversized garbage with a start code gets reset instead of growing unboundedly
+        let mut big = vec![0, 0, 0, 1, 0x65];
+        big.resize(2048, 0xAA);
+        assert!(splitter.push(&big).is_empty());
+        assert!(splitter.finish().is_none());
+    }
+
+    #[tokio::test]
+    async fn media_au_frame_roundtrip_and_serve_h264_stream() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x42, 0xE0, 0x1F]);
+        raw.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80]);
+        raw.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x84]);
+        raw.extend_from_slice(&[0, 0, 0, 1, 0x41, 0x9A, 0x01]);
+
+        let (mut tx, mut rx) = tokio::io::duplex(4096);
+        let writer = tokio::spawn(async move {
+            let count = serve_h264_stream(std::io::Cursor::new(raw), &mut tx, 1280, 720)
+                .await
+                .unwrap();
+            assert_eq!(count, 2);
+        });
+
+        let f1 = read_media_au_frame(&mut rx).await.unwrap().unwrap();
+        assert_eq!(f1.width, 1280);
+        assert_eq!(f1.height, 720);
+        assert_eq!(
+            f1.annex_b,
+            vec![
+                0, 0, 0, 1, 0x67, 0x42, 0xE0, 0x1F, 0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80, 0, 0, 0,
+                1, 0x65, 0x88, 0x84,
+            ]
+        );
+
+        let f2 = read_media_au_frame(&mut rx).await.unwrap().unwrap();
+        assert_eq!(f2.annex_b, vec![0, 0, 0, 1, 0x41, 0x9A, 0x01]);
+        assert!(read_media_au_frame(&mut rx).await.unwrap().is_none());
+        writer.await.unwrap();
+
+        // Reject zero-length and oversized frames
+        let mut bad_zero = std::io::Cursor::new([0u8; 12]);
+        assert!(read_media_au_frame(&mut bad_zero).await.is_err());
+
+        let mut bad_big = [0u8; 12];
+        bad_big[0..4].copy_from_slice(&((MAX_MEDIA_AU_BYTES as u32) + 1).to_be_bytes());
+        assert!(read_media_au_frame(&mut std::io::Cursor::new(bad_big)).await.is_err());
+    }
+
+    #[test]
+    fn h264_capture_command_builders_enforce_flags_and_non_root_uid() {
+        let cfg = H264CaptureConfig::new(1280, 720);
+        let args = build_ffmpeg_x11grab_args(&cfg).unwrap();
+        for required in [
+            "-f",
+            "x11grab",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-tune",
+            "zerolatency",
+            "-pix_fmt",
+            "yuv420p",
+            "-crf",
+            "28",
+            "-maxrate",
+            "2500k",
+            "-bufsize",
+            "5000k",
+            "-g",
+            "48",
+            "h264",
+            "pipe:1",
+        ] {
+            assert!(
+                args.iter().any(|a| a == required),
+                "missing expected ffmpeg arg {required} in {args:?}"
+            );
+        }
+        assert!(build_xvfb_command(&cfg).is_ok());
+        assert!(build_ffmpeg_command(&cfg).is_ok());
+
+        let mut root_cfg = cfg.clone();
+        root_cfg.uid = 0;
+        assert!(build_xvfb_command(&root_cfg).is_err());
+        assert!(build_ffmpeg_command(&root_cfg).is_err());
+
+        let mut bad_display = cfg;
+        bad_display.display = "tcp/evil:99".to_owned();
+        assert!(build_xvfb_command(&bad_display).is_err());
+        assert!(build_ffmpeg_x11grab_args(&bad_display).is_err());
+
+        let mut ch_cfg = ChromiumLaunchConfig::hardened("https://app.internal/");
+        ch_cfg.x11_display = Some(":99".to_owned());
+        let spec = build_chromium_launch_spec(&ch_cfg).unwrap();
+        assert_eq!(spec.x11_display.as_deref(), Some(":99"));
+        assert!(!spec.args.iter().any(|a| a == "--headless=new"));
+        assert!(spec.args.iter().any(|a| a == "--remote-debugging-pipe"));
+        assert!(spec.args.iter().any(|a| a == "--window-position=0,0"));
     }
 }
