@@ -13,6 +13,8 @@ mod session_handle;
 mod session_storage;
 
 use std::fmt::Debug;
+use std::net::IpAddr;
+use std::str::FromStr;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -344,34 +346,45 @@ impl ProtocolServer for HTTPProtocolServer {
         // the base host and all its subdomains (e.g., "foo.warp.tavahealth.com").
         // This is more restrictive than using the parent domain and ensures cookies only
         // work for the base host and its subdomains, not sibling domains.
+        // Host-only cookies (None) are used for IP literals and "localhost" because
+        // RFC 6265 / browsers reject Domain=.10.10.10.33 or Domain=.localhost.
         let base_cookie_domain: Option<String> = {
             let config = self.services.config.lock().await;
             match construct_external_url(None, &config, None).await {
-                Ok(url) => {
-                    if let Some(host) = url.host_str() {
-                        // Use the base host directly with a leading dot (e.g., ".warp.tavahealth.com")
-                        // This allows cookies to work for:
-                        // - warp.tavahealth.com (exact match)
-                        // - foo.warp.tavahealth.com (subdomain)
-                        // - bar.warp.tavahealth.com (subdomain)
-                        // But NOT for:
-                        // - tavahealth.com (parent domain)
-                        // - reporting.tavahealth.com (sibling domain)
-                        let domain = format!(".{host}");
-                        tracing::info!(
-                            "Cookie domain configured: {} (base host: {}) - cookies will work for {} and all its subdomains",
-                            domain,
-                            host,
-                            host
-                        );
-                        Some(domain)
-                    } else {
+                Ok(url) => match url.host_str() {
+                    Some(host) => match base_cookie_domain_for_host(host) {
+                        Some(domain) => {
+                            // Use the base host directly with a leading dot (e.g., ".warp.tavahealth.com")
+                            // This allows cookies to work for:
+                            // - warp.tavahealth.com (exact match)
+                            // - foo.warp.tavahealth.com (subdomain)
+                            // - bar.warp.tavahealth.com (subdomain)
+                            // But NOT for:
+                            // - tavahealth.com (parent domain)
+                            // - reporting.tavahealth.com (sibling domain)
+                            tracing::info!(
+                                "Cookie domain configured: {} (base host: {}) - cookies will work for {} and all its subdomains",
+                                domain,
+                                host,
+                                host
+                            );
+                            Some(domain)
+                        }
+                        None => {
+                            tracing::info!(
+                                "External host {} is an IP literal or localhost; using host-only cookies (no Domain attribute).",
+                                host
+                            );
+                            None
+                        }
+                    },
+                    None => {
                         tracing::warn!(
                             "Failed to determine cookie domain - external_host may not be configured. Cookies will be scoped to request host, which may prevent cross-subdomain authentication."
                         );
                         None
                     }
-                }
+                },
                 Err(e) => {
                     tracing::warn!(
                         "Failed to construct external URL for cookie domain: {:?}. Cookies will be scoped to request host.",
@@ -440,5 +453,80 @@ impl ProtocolServer for HTTPProtocolServer {
 impl Debug for HTTPProtocolServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "HTTPProtocolServer")
+    }
+}
+
+/// Computes the `Domain` cookie attribute for an external URL's host.
+///
+/// Returns `None` (host-only cookie) when `host` is empty, `"localhost"`
+/// (case-insensitive), or an IPv4/IPv6 literal (including bracketed IPv6 as
+/// returned by [`url::Url::host_str`]). Otherwise returns `Some(".{host}")`.
+fn base_cookie_domain_for_host(host: &str) -> Option<String> {
+    let unbracketed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if unbracketed.is_empty()
+        || unbracketed.eq_ignore_ascii_case("localhost")
+        || IpAddr::from_str(unbracketed).is_ok()
+    {
+        return None;
+    }
+    Some(format!(".{host}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::base_cookie_domain_for_host;
+
+    #[test]
+    fn base_cookie_domain_returns_none_for_ip_literals_and_localhost() {
+        for host in [
+            "10.10.10.33",
+            "127.0.0.1",
+            "::1",
+            "[::1]",
+            "[2001:db8::1]",
+            "localhost",
+            "LOCALHOST",
+            "",
+        ] {
+            assert_eq!(
+                base_cookie_domain_for_host(host),
+                None,
+                "expected host-only cookie for {host:?}"
+            );
+        }
+
+        // Also check values produced directly by url::Url::host_str().
+        for raw_url in [
+            "https://10.10.10.33:8888/",
+            "https://[::1]:8888/",
+            "https://localhost:8888/",
+        ] {
+            let url = url::Url::parse(raw_url).unwrap();
+            assert_eq!(
+                url.host_str().and_then(base_cookie_domain_for_host),
+                None,
+                "expected host-only cookie for {raw_url}"
+            );
+        }
+    }
+
+    #[test]
+    fn base_cookie_domain_prefixes_dns_hosts_with_dot() {
+        assert_eq!(
+            base_cookie_domain_for_host("warp.tavahealth.com").as_deref(),
+            Some(".warp.tavahealth.com")
+        );
+        assert_eq!(
+            base_cookie_domain_for_host("gateway.example.internal").as_deref(),
+            Some(".gateway.example.internal")
+        );
+        let url = url::Url::parse("https://warp.tavahealth.com:8888/").unwrap();
+        assert_eq!(
+            url.host_str().and_then(base_cookie_domain_for_host).as_deref(),
+            Some(".warp.tavahealth.com")
+        );
     }
 }
