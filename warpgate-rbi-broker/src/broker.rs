@@ -36,6 +36,112 @@ pub const DEFAULT_MAX_SESSIONS: usize = 64;
 /// Default broker UDS permissions (`rw-rw----`, owner + group only).
 pub const DEFAULT_SOCKET_MODE: u32 = 0o660;
 
+/// Default maximum concurrent `AF_VSOCK` / hybrid-vsock egress connections per guest CID (session).
+pub const DEFAULT_MAX_VSOCK_EGRESS_CONNS_PER_CID: usize = 128;
+
+/// Reason an inbound `AF_VSOCK` egress connection was rejected by [`KernelEgressRouter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KernelEgressRejectReason {
+    /// No active session route is registered for the peer CID.
+    UnknownCid,
+    /// The peer CID has exhausted its per-session concurrency quota.
+    QuotaExceeded,
+}
+
+#[derive(Debug, Clone)]
+struct KernelEgressRoute {
+    target_egress: PathBuf,
+    semaphore: Arc<tokio::sync::Semaphore>,
+}
+
+/// Per-CID routing table and independent concurrency quota manager for the host `AF_VSOCK`
+/// egress listener.
+///
+/// Each registered guest CID receives its own independent semaphore so a noisy or compromised
+/// microVM can never exhaust permits and starve other concurrent sessions on the same node.
+#[derive(Debug, Clone)]
+pub struct KernelEgressRouter {
+    routes: Arc<std::sync::Mutex<HashMap<u32, KernelEgressRoute>>>,
+    max_conns_per_cid: usize,
+}
+
+impl KernelEgressRouter {
+    /// Creates a new router enforcing `max_conns_per_cid` concurrent streams per guest CID
+    /// (values less than 1 are clamped to 1).
+    pub fn new(max_conns_per_cid: usize) -> Self {
+        Self {
+            routes: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            max_conns_per_cid: max_conns_per_cid.max(1),
+        }
+    }
+
+    /// Returns the configured per-CID concurrency quota.
+    pub const fn max_conns_per_cid(&self) -> usize {
+        self.max_conns_per_cid
+    }
+
+    /// Registers an egress UDS route for `cid` with a fresh per-CID concurrency quota.
+    pub fn register(&self, cid: u32, target_egress: PathBuf) {
+        if let Ok(mut routes) = self.routes.lock() {
+            if let Some(prev) = routes.insert(
+                cid,
+                KernelEgressRoute {
+                    target_egress,
+                    semaphore: Arc::new(tokio::sync::Semaphore::new(self.max_conns_per_cid)),
+                },
+            ) {
+                prev.semaphore.close();
+            }
+        }
+    }
+
+    /// Removes the route for `cid` and closes its semaphore so no further permits can be acquired.
+    pub fn unregister(&self, cid: u32) {
+        if let Ok(mut routes) = self.routes.lock()
+            && let Some(prev) = routes.remove(&cid)
+        {
+            prev.semaphore.close();
+        }
+    }
+
+    /// Resolves `peer_cid` and attempts to acquire one permit from that CID's independent quota.
+    pub fn try_acquire(
+        &self,
+        peer_cid: u32,
+    ) -> Result<(PathBuf, tokio::sync::OwnedSemaphorePermit), KernelEgressRejectReason> {
+        let route = self
+            .routes
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&peer_cid).cloned())
+            .ok_or(KernelEgressRejectReason::UnknownCid)?;
+        let permit = route
+            .semaphore
+            .try_acquire_owned()
+            .map_err(|_| KernelEgressRejectReason::QuotaExceeded)?;
+        Ok((route.target_egress, permit))
+    }
+
+    /// Dispatches an accepted guest egress stream for `peer_cid` to its session's egress UDS,
+    /// holding that CID's permit for the lifetime of the bidirectional proxy task.
+    pub fn dispatch_stream<S>(
+        &self,
+        peer_cid: u32,
+        mut stream: S,
+    ) -> Result<JoinHandle<()>, KernelEgressRejectReason>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let (target_path, permit) = self.try_acquire(peer_cid)?;
+        Ok(tokio::spawn(async move {
+            let _permit = permit;
+            if let Ok(mut egress_stream) = UnixStream::connect(&target_path).await {
+                let _ = tokio::io::copy_bidirectional(&mut stream, &mut egress_stream).await;
+            }
+        }))
+    }
+}
+
 /// Configuration for `BrokerService`.
 #[derive(Debug, Clone)]
 pub struct BrokerConfig {
@@ -64,6 +170,7 @@ struct SessionLease {
     runtime_id: Uuid,
     vsock_uds_path: PathBuf,
     state: SessionState,
+    cancel_requested: bool,
     expires_at: Instant,
 }
 
@@ -95,7 +202,7 @@ pub struct BrokerService {
     egress_socket_dir: PathBuf,
     egress_bridges: Mutex<HashMap<Uuid, Vec<(PathBuf, JoinHandle<()>)>>>,
     session_cids: Mutex<HashMap<Uuid, u32>>,
-    kernel_egress_routes: Arc<std::sync::Mutex<HashMap<u32, PathBuf>>>,
+    kernel_egress_router: KernelEgressRouter,
     kernel_egress_listener: Arc<Mutex<Option<JoinHandle<()>>>>,
     warm_pool: Mutex<VecDeque<WarmSlot>>,
     warm_inflight: Mutex<HashSet<Uuid>>,
@@ -122,7 +229,7 @@ impl BrokerService {
             egress_socket_dir,
             egress_bridges: Mutex::new(HashMap::new()),
             session_cids: Mutex::new(HashMap::new()),
-            kernel_egress_routes: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            kernel_egress_router: KernelEgressRouter::new(DEFAULT_MAX_VSOCK_EGRESS_CONNS_PER_CID),
             kernel_egress_listener: Arc::new(Mutex::new(None)),
             warm_pool: Mutex::new(VecDeque::new()),
             warm_inflight: Mutex::new(HashSet::new()),
@@ -185,6 +292,7 @@ impl BrokerService {
                     runtime_id,
                     vsock_uds_path: vsock_uds_path.clone(),
                     state: SessionState::Starting,
+                    cancel_requested: false,
                     expires_at,
                 },
             );
@@ -213,6 +321,31 @@ impl BrokerService {
                 return Err(err);
             }
 
+            // Short-circuit before booting a microVM if `destroy_session()` already requested
+            // cancellation while setting up the cgroup.
+            let cancelled_before_spawn = {
+                let mut leases = self.leases.lock().await;
+                match leases.get_mut(&session_id) {
+                    Some(lease) if lease.cancel_requested => {
+                        lease.state = SessionState::Destroying;
+                        Some(true)
+                    }
+                    None => Some(false),
+                    Some(_) => None,
+                }
+            };
+            if let Some(was_cancelled) = cancelled_before_spawn {
+                let _ = self.cgroup.destroy_session_cgroup(session_id);
+                Self::remove_stale_file(&vsock_uds_path);
+                self.leases.lock().await.remove(&session_id);
+                self.warm_notify.notify_one();
+                return Err(if was_cancelled {
+                    BrokerError::Runtime(format!("session {session_id} was cancelled while starting"))
+                } else {
+                    BrokerError::SessionNotFound(session_id)
+                });
+            }
+
             let spec = RuntimeSpawnSpec {
                 session_id,
                 container_id: container_id_for_session(session_id),
@@ -233,114 +366,232 @@ impl BrokerService {
                         );
                     }
                     self.leases.lock().await.remove(&session_id);
+                    self.warm_notify.notify_one();
                     return Err(err);
                 }
             }
         };
 
-        let mut leases = self.leases.lock().await;
-        if let Some(lease) = leases.get_mut(&session_id) {
-            lease.state = SessionState::Running;
-            let is_ch_hvsock = task_info
-                .vsock_uds_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                == Some("ch-vm.sock");
-            lease.vsock_uds_path = if is_ch_hvsock {
-                vsock_uds_path.clone()
-            } else {
-                task_info.vsock_uds_path.clone()
-            };
-            let info = lease.to_info();
-            drop(leases);
-
-            if let Some(cid) = task_info.guest_cid {
-                let target_egress = self
-                    .egress_socket_dir
-                    .join(format!("rbi-egress-{session_id}.sock"));
-                if let Err(err) = self
-                    .register_kernel_vsock_session(
-                        session_id,
-                        cid,
-                        &task_info.vsock_uds_path,
-                        &target_egress,
-                    )
-                    .await
-                {
-                    tracing::error!(
-                        session_id = %session_id,
-                        guest_cid = cid,
-                        error = %err,
-                        "Failed to set up kernel vhost-vsock bridges; rolling back session"
-                    );
-                    let _ = self.runtime.destroy(runtime_id).await;
-                    let _ = self.cgroup.destroy_session_cgroup(runtime_id);
-                    Self::remove_stale_file(&task_info.vsock_uds_path);
-                    Self::remove_stale_file(&vsock_uds_path);
-                    self.leases.lock().await.remove(&session_id);
-                    return Err(err);
+        // Check whether `destroy_session()` requested cancellation (or the lease was reaped) while
+        // `runtime.spawn()` was running; if so, immediately tear down the microVM, cgroup, routes,
+        // and lease instead of transitioning to `Running`.
+        let cancelled_after_spawn = {
+            let mut leases = self.leases.lock().await;
+            match leases.get_mut(&session_id) {
+                Some(lease) if lease.cancel_requested => {
+                    lease.state = SessionState::Destroying;
+                    Some(true)
                 }
-            } else if let Some(kata_hvsock) = resolve_kata_hvsock_target(&task_info.vsock_uds_path) {
-                let bridge_path = PathBuf::from(format!(
-                    "{}_{}",
-                    kata_hvsock.display(),
-                    DEFAULT_EGRESS_VSOCK_PORT
-                ));
-                let target_egress = self
-                    .egress_socket_dir
-                    .join(format!("rbi-egress-{session_id}.sock"));
-                match spawn_hvsock_egress_bridge(&bridge_path, &target_egress) {
-                    Ok(handle) => {
-                        let mut bridges = vec![(bridge_path, handle)];
-                        if is_ch_hvsock {
-                            if let Err(err) = self
-                                .spawn_hvsock_control_bridge(
-                                    session_id,
-                                    &vsock_uds_path,
-                                    &kata_hvsock,
-                                    &mut bridges,
-                                )
-                                .await
-                            {
-                                for (path, h) in bridges {
-                                    h.abort();
-                                    Self::remove_stale_file(&path);
-                                }
-                                let _ = self.runtime.destroy(runtime_id).await;
-                                let _ = self.cgroup.destroy_session_cgroup(runtime_id);
-                                Self::remove_stale_file(&vsock_uds_path);
-                                self.leases.lock().await.remove(&session_id);
-                                return Err(err);
-                            }
-                        }
-                        self.egress_bridges.lock().await.insert(session_id, bridges);
-                    }
-                    Err(err) => {
-                        tracing::error!(
-                            session_id = %session_id,
-                            bridge_path = %bridge_path.display(),
-                            error = %err,
-                            "Failed to bind Kata hybrid-vsock egress bridge; rolling back session"
-                        );
-                        let _ = self.runtime.destroy(runtime_id).await;
-                        let _ = self.cgroup.destroy_session_cgroup(runtime_id);
-                        Self::remove_stale_file(&task_info.vsock_uds_path);
-                        Self::remove_stale_file(&vsock_uds_path);
-                        self.leases.lock().await.remove(&session_id);
-                        return Err(err);
-                    }
-                }
+                None => Some(false),
+                Some(_) => None,
             }
-
-            return Ok(info);
+        };
+        if let Some(was_cancelled) = cancelled_after_spawn {
+            tracing::info!(
+                session_id = %session_id,
+                runtime_id = %runtime_id,
+                was_cancelled,
+                "Tearing down newly spawned sandbox due to cancellation during Starting"
+            );
+            self.rollback_spawned_session(
+                session_id,
+                runtime_id,
+                &vsock_uds_path,
+                &task_info.vsock_uds_path,
+            )
+            .await;
+            return Err(if was_cancelled {
+                BrokerError::Runtime(format!("session {session_id} was cancelled while starting"))
+            } else {
+                BrokerError::SessionNotFound(session_id)
+            });
         }
 
-        // Edge case: destroyed concurrently while starting.
-        Err(BrokerError::SessionNotFound(session_id))
+        let is_ch_hvsock = task_info
+            .vsock_uds_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            == Some("ch-vm.sock");
+        let effective_vsock_path = if is_ch_hvsock {
+            vsock_uds_path.clone()
+        } else {
+            task_info.vsock_uds_path.clone()
+        };
+
+        // Set up host egress/control bridges while the lease remains in `SessionState::Starting`
+        // so any concurrent `destroy_session()` marks `cancel_requested` and we cleanly roll back.
+        if let Some(cid) = task_info.guest_cid {
+            let target_egress = self
+                .egress_socket_dir
+                .join(format!("rbi-egress-{session_id}.sock"));
+            if let Err(err) = self
+                .register_kernel_vsock_session(
+                    session_id,
+                    cid,
+                    &task_info.vsock_uds_path,
+                    &target_egress,
+                )
+                .await
+            {
+                tracing::error!(
+                    session_id = %session_id,
+                    guest_cid = cid,
+                    error = %err,
+                    "Failed to set up kernel vhost-vsock bridges; rolling back session"
+                );
+                self.rollback_spawned_session(
+                    session_id,
+                    runtime_id,
+                    &vsock_uds_path,
+                    &task_info.vsock_uds_path,
+                )
+                .await;
+                return Err(err);
+            }
+        } else if let Some(kata_hvsock) = resolve_kata_hvsock_target(&task_info.vsock_uds_path) {
+            let bridge_path = PathBuf::from(format!(
+                "{}_{}",
+                kata_hvsock.display(),
+                DEFAULT_EGRESS_VSOCK_PORT
+            ));
+            let target_egress = self
+                .egress_socket_dir
+                .join(format!("rbi-egress-{session_id}.sock"));
+            match spawn_hvsock_egress_bridge(&bridge_path, &target_egress) {
+                Ok(handle) => {
+                    let mut bridges = vec![(bridge_path, handle)];
+                    if is_ch_hvsock {
+                        if let Err(err) = self
+                            .spawn_hvsock_control_bridge(
+                                session_id,
+                                &vsock_uds_path,
+                                &kata_hvsock,
+                                &mut bridges,
+                            )
+                            .await
+                        {
+                            for (path, h) in bridges {
+                                h.abort();
+                                Self::remove_stale_file(&path);
+                            }
+                            self.rollback_spawned_session(
+                                session_id,
+                                runtime_id,
+                                &vsock_uds_path,
+                                &task_info.vsock_uds_path,
+                            )
+                            .await;
+                            return Err(err);
+                        }
+                    }
+                    self.egress_bridges.lock().await.insert(session_id, bridges);
+                }
+                Err(err) => {
+                    tracing::error!(
+                        session_id = %session_id,
+                        bridge_path = %bridge_path.display(),
+                        error = %err,
+                        "Failed to bind Kata hybrid-vsock egress bridge; rolling back session"
+                    );
+                    self.rollback_spawned_session(
+                        session_id,
+                        runtime_id,
+                        &vsock_uds_path,
+                        &task_info.vsock_uds_path,
+                    )
+                    .await;
+                    return Err(err);
+                }
+            }
+        }
+
+        // Final check under lock before transitioning `Starting -> Running`: if cancellation
+        // arrived while setting up bridges, roll back bridges, routes, VM, cgroup, and lease.
+        let mut leases = self.leases.lock().await;
+        match leases.get_mut(&session_id) {
+            Some(lease) if lease.cancel_requested => {
+                lease.state = SessionState::Destroying;
+                drop(leases);
+                tracing::info!(
+                    session_id = %session_id,
+                    runtime_id = %runtime_id,
+                    "Tearing down sandbox cancelled during bridge setup"
+                );
+                self.rollback_spawned_session(
+                    session_id,
+                    runtime_id,
+                    &vsock_uds_path,
+                    &task_info.vsock_uds_path,
+                )
+                .await;
+                Err(BrokerError::Runtime(format!(
+                    "session {session_id} was cancelled while starting"
+                )))
+            }
+            Some(lease) => {
+                lease.state = SessionState::Running;
+                lease.vsock_uds_path = effective_vsock_path;
+                Ok(lease.to_info())
+            }
+            None => {
+                drop(leases);
+                self.rollback_spawned_session(
+                    session_id,
+                    runtime_id,
+                    &vsock_uds_path,
+                    &task_info.vsock_uds_path,
+                )
+                .await;
+                Err(BrokerError::SessionNotFound(session_id))
+            }
+        }
+    }
+
+    async fn rollback_spawned_session(
+        &self,
+        session_id: Uuid,
+        runtime_id: Uuid,
+        vsock_uds_path: &Path,
+        task_vsock_path: &Path,
+    ) {
+        // Ensure the lease is marked `Destroying` on all rollback paths (including bridge setup
+        // failures in `spawn_session()`) before awaiting teardown so `reap_orphans()` and
+        // concurrent `destroy_session()` calls never race with rollback.
+        if let Some(lease) = self.leases.lock().await.get_mut(&session_id) {
+            lease.state = SessionState::Destroying;
+        }
+        self.cleanup_session_bridges(session_id).await;
+        if let Err(err) = self.runtime.destroy(runtime_id).await {
+            tracing::warn!(
+                session_id = %session_id,
+                runtime_id = %runtime_id,
+                error = %err,
+                "Failed to destroy runtime task during spawn rollback"
+            );
+        }
+        if let Err(err) = self.cgroup.destroy_session_cgroup(runtime_id) {
+            tracing::warn!(
+                session_id = %session_id,
+                runtime_id = %runtime_id,
+                error = %err,
+                "Failed to destroy session cgroup during spawn rollback"
+            );
+        }
+        Self::remove_stale_file(task_vsock_path);
+        Self::remove_stale_file(vsock_uds_path);
+        if runtime_id != session_id {
+            Self::remove_stale_file(&self.vsock_uds_path(runtime_id));
+        }
+        self.leases.lock().await.remove(&session_id);
+        self.warm_notify.notify_one();
     }
 
     /// Destroys a running session: stops/removes the container task, kills & deletes its host
     /// cgroup v2 directory, and removes any stale vsock UDS file.
+    ///
+    /// If the session is still in [`SessionState::Starting`], marks it for cancellation so
+    /// [`Self::spawn_session`] immediately tears down the microVM, cgroup, routes, and lease as
+    /// soon as `runtime.spawn()` completes instead of transitioning to `Running`.
     pub async fn destroy_session(&self, session_id: Uuid) -> Result<(), BrokerError> {
         let (runtime_id, vsock_path) = {
             let mut leases = self.leases.lock().await;
@@ -348,9 +599,15 @@ impl BrokerService {
                 return Err(BrokerError::SessionNotFound(session_id));
             };
             if lease.state == SessionState::Starting {
-                return Err(BrokerError::Runtime(format!(
-                    "session {session_id} is still starting"
-                )));
+                lease.cancel_requested = true;
+                tracing::info!(
+                    session_id = %session_id,
+                    "Marked starting session for cancellation upon spawn completion"
+                );
+                return Ok(());
+            }
+            if lease.state == SessionState::Destroying {
+                return Ok(());
             }
             lease.state = SessionState::Destroying;
             (lease.runtime_id, lease.vsock_uds_path.clone())
@@ -796,7 +1053,9 @@ fn spawn_hvsock_egress_bridge(
         vec![0, broker_uid]
     });
     let target = target_egress.to_path_buf();
-    let sem = Arc::new(tokio::sync::Semaphore::new(256));
+    let sem = Arc::new(tokio::sync::Semaphore::new(
+        DEFAULT_MAX_VSOCK_EGRESS_CONNS_PER_CID,
+    ));
     Ok(tokio::spawn(async move {
         while let Ok((mut hvsock_stream, _)) = listener.accept().await {
             if let Err(err) = verify_peer_cred(&hvsock_stream, &egress_peer_policy) {
@@ -832,10 +1091,8 @@ impl BrokerService {
                 Self::remove_stale_file(&bridge_path);
             }
         }
-        if let Some(cid) = self.session_cids.lock().await.remove(&session_id)
-            && let Ok(mut routes) = self.kernel_egress_routes.lock()
-        {
-            routes.remove(&cid);
+        if let Some(cid) = self.session_cids.lock().await.remove(&session_id) {
+            self.kernel_egress_router.unregister(cid);
         }
     }
 
@@ -887,46 +1144,37 @@ impl BrokerService {
                         )));
                     }
                 };
-                let routes = Arc::clone(&self.kernel_egress_routes);
-                let sem = Arc::new(tokio::sync::Semaphore::new(256));
+                let router = self.kernel_egress_router.clone();
                 let handle = tokio::spawn(async move {
                     loop {
-                        let Ok((mut vsock_stream, peer_cid)) = listener.accept().await else {
+                        let Ok((vsock_stream, peer_cid)) = listener.accept().await else {
                             tokio::time::sleep(Duration::from_millis(50)).await;
                             continue;
                         };
-                        let target = routes
-                            .lock()
-                            .ok()
-                            .and_then(|map| map.get(&peer_cid).cloned());
-                        let Some(target_path) = target else {
-                            tracing::warn!(peer_cid, "Rejecting AF_VSOCK egress connection from unknown guest CID");
-                            drop(vsock_stream);
-                            continue;
-                        };
-                        let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
-                            drop(vsock_stream);
-                            continue;
-                        };
-                        tokio::spawn(async move {
-                            let _permit = permit;
-                            if let Ok(mut egress_stream) = UnixStream::connect(&target_path).await {
-                                let _ = tokio::io::copy_bidirectional(
-                                    &mut vsock_stream,
-                                    &mut egress_stream,
-                                )
-                                .await;
+                        match router.dispatch_stream(peer_cid, vsock_stream) {
+                            Ok(_task) => {}
+                            Err(KernelEgressRejectReason::UnknownCid) => {
+                                tracing::warn!(
+                                    peer_cid,
+                                    "Rejecting AF_VSOCK egress connection from unknown guest CID"
+                                );
                             }
-                        });
+                            Err(KernelEgressRejectReason::QuotaExceeded) => {
+                                tracing::warn!(
+                                    peer_cid,
+                                    max_conns = router.max_conns_per_cid(),
+                                    "Per-CID AF_VSOCK egress concurrency limit reached; dropping stream"
+                                );
+                            }
+                        }
                     }
                 });
                 *guard = Some(handle);
             }
         }
 
-        if let Ok(mut routes) = self.kernel_egress_routes.lock() {
-            routes.insert(guest_cid, target_egress.to_path_buf());
-        }
+        self.kernel_egress_router
+            .register(guest_cid, target_egress.to_path_buf());
         self.session_cids.lock().await.insert(session_id, guest_cid);
 
         let peer_auth = self.config.peer_auth.clone();

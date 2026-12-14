@@ -499,9 +499,18 @@ pub(crate) mod tests {
             "https://*.orange..com",
             "https://*.1.2.3.4",
             "https://*.co.uk",
+            "https://*.co.jp",
+            "https://*.com.br",
+            "https://*.co.nz",
             "https://*.github.io",
             "https://*.s3.amazonaws.com",
             "https://*.amazonaws.com",
+            "https://*.trycloudflare.com",
+            "https://*.nip.io",
+            "https://*.sslip.io",
+            "https://*.duckdns.org",
+            "https://*.storage.googleapis.com",
+            "https://*.blob.core.windows.net",
             "https://*.orange.com:0",
         ] {
             let req = target(

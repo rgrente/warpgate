@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use async_trait::async_trait;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tracing::{debug, warn};
 use warpgate_common::{
     RemoteBrowserClipboardMode, RemoteBrowserSessionLimits, RemoteBrowserTransferPolicy,
@@ -131,11 +131,67 @@ pub trait CdpTransport: Send + Sync {
     async fn close(&self) -> Result<(), RbiError>;
 }
 
+/// Bounded channel depth for the dedicated NUL-delimited CDP writer task.
+const NUL_WRITER_CHANNEL_CAPACITY: usize = 64;
+
+enum NulWriterCommand {
+    Frame {
+        bytes: Vec<u8>,
+        reply: oneshot::Sender<Result<(), RbiError>>,
+    },
+    Close {
+        reply: oneshot::Sender<Result<(), RbiError>>,
+    },
+}
+
+enum NulWriterState<W> {
+    Idle(Option<W>),
+    Spawned(mpsc::Sender<NulWriterCommand>),
+    Closed,
+}
+
+async fn run_nul_writer_task<W>(mut writer: W, mut rx: mpsc::Receiver<NulWriterCommand>)
+where
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    while let Some(cmd) = rx.recv().await {
+        match cmd {
+            NulWriterCommand::Frame { bytes, reply } => {
+                let res = async {
+                    writer.write_all(&bytes).await?;
+                    writer.flush().await?;
+                    Ok::<(), RbiError>(())
+                }
+                .await;
+                let failed = res.is_err();
+                let _ = reply.send(res);
+                if failed {
+                    // Underlying writer errored (possibly mid-write); exit so no subsequent
+                    // frame can be concatenated onto a partial write.
+                    break;
+                }
+            }
+            NulWriterCommand::Close { reply } => {
+                let _ = writer.shutdown().await;
+                let _ = reply.send(Ok(()));
+                break;
+            }
+        }
+    }
+}
+
 /// Chromium `--remote-debugging-pipe` NUL-delimited (`\0`) CDP transport over any async stream
 /// (Unix domain socket, vsock bridge, or in-memory duplex stream).
+///
+/// Both [`CdpTransport::recv`] and [`CdpTransport::send`] are cancel-safe:
+/// - `recv` buffers partial inbound bytes inside `self.reader`, so cancelling mid-frame never drops
+///   bytes already read from the stream.
+/// - `send` dispatches complete NUL-terminated frames to a dedicated writer task over a bounded
+///   `mpsc` channel so cancelling a `send` future can never split `message` and its trailing `\0`
+///   byte on the wire.
 pub struct NulDelimitedCdpTransport<R, W> {
     reader: Mutex<(BufReader<R>, Vec<u8>)>,
-    writer: Mutex<W>,
+    writer: Mutex<NulWriterState<W>>,
     max_frame_bytes: usize,
 }
 
@@ -152,12 +208,12 @@ where
 impl<R, W> NulDelimitedCdpTransport<R, W>
 where
     R: AsyncRead + Unpin + Send,
-    W: AsyncWrite + Unpin + Send,
+    W: AsyncWrite + Unpin + Send + 'static,
 {
     pub fn new(reader: R, writer: W) -> Self {
         Self {
             reader: Mutex::new((BufReader::new(reader), Vec::new())),
-            writer: Mutex::new(writer),
+            writer: Mutex::new(NulWriterState::Idle(Some(writer))),
             max_frame_bytes: MAX_CDP_FRAME_BYTES,
         }
     }
@@ -167,13 +223,31 @@ where
         self.max_frame_bytes = max_frame_bytes;
         self
     }
+
+    async fn writer_sender(&self) -> Result<mpsc::Sender<NulWriterCommand>, RbiError> {
+        let mut guard = self.writer.lock().await;
+        match &mut *guard {
+            NulWriterState::Spawned(tx) => Ok(tx.clone()),
+            NulWriterState::Idle(slot) => {
+                let Some(writer) = slot.take() else {
+                    *guard = NulWriterState::Closed;
+                    return Err(RbiError::TransportClosed);
+                };
+                let (tx, rx) = mpsc::channel(NUL_WRITER_CHANNEL_CAPACITY);
+                tokio::spawn(run_nul_writer_task(writer, rx));
+                *guard = NulWriterState::Spawned(tx.clone());
+                Ok(tx)
+            }
+            NulWriterState::Closed => Err(RbiError::TransportClosed),
+        }
+    }
 }
 
 #[async_trait]
 impl<R, W> CdpTransport for NulDelimitedCdpTransport<R, W>
 where
     R: AsyncRead + Unpin + Send,
-    W: AsyncWrite + Unpin + Send,
+    W: AsyncWrite + Unpin + Send + 'static,
 {
     async fn send(&self, message: String) -> Result<(), RbiError> {
         if message.as_bytes().contains(&0) {
@@ -189,11 +263,18 @@ where
             )));
         }
 
-        let mut writer = self.writer.lock().await;
-        writer.write_all(message.as_bytes()).await?;
-        writer.write_all(&[0u8]).await?;
-        writer.flush().await?;
-        Ok(())
+        let mut bytes = message.into_bytes();
+        bytes.push(0u8);
+
+        let tx = self.writer_sender().await?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        tx.send(NulWriterCommand::Frame {
+            bytes,
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|_| RbiError::TransportClosed)?;
+        reply_rx.await.map_err(|_| RbiError::TransportClosed)?
     }
 
     async fn recv(&self) -> Result<Option<String>, RbiError> {
@@ -243,8 +324,26 @@ where
     }
 
     async fn close(&self) -> Result<(), RbiError> {
-        let mut writer = self.writer.lock().await;
-        let _ = writer.shutdown().await;
+        let prev = {
+            let mut guard = self.writer.lock().await;
+            std::mem::replace(&mut *guard, NulWriterState::Closed)
+        };
+        match prev {
+            NulWriterState::Idle(Some(mut writer)) => {
+                let _ = writer.shutdown().await;
+            }
+            NulWriterState::Spawned(tx) => {
+                let (reply_tx, reply_rx) = oneshot::channel();
+                if tx
+                    .send(NulWriterCommand::Close { reply: reply_tx })
+                    .await
+                    .is_ok()
+                {
+                    let _ = reply_rx.await;
+                }
+            }
+            NulWriterState::Idle(None) | NulWriterState::Closed => {}
+        }
         Ok(())
     }
 }
@@ -989,8 +1088,396 @@ impl CdpDriver {
         }
     }
 
+    /// Cancel-safely receives the next raw inbound CDP JSON-RPC frame string from the transport,
+    /// or `Ok(None)` on clean EOF.
+    ///
+    /// Callers using `tokio::select!` MUST poll `recv_raw_frame()` inside the `select!` branch and
+    /// execute [`Self::process_raw_frame`] in the match body outside `select!` so an already-consumed
+    /// CDP frame is never dropped while awaiting outbound CDP responses (`Page.screencastFrameAck`,
+    /// `apply_child_target_policies`, `Browser.cancelDownload`, etc.).
+    pub async fn recv_raw_frame(&self) -> Result<Option<String>, RbiError> {
+        self.transport.recv().await
+    }
+
+    /// Processes a single already-received raw CDP JSON-RPC frame, executing any required outbound
+    /// CDP responses/policies and returning `Ok(Some(event))` when a high-level [`CdpDriverEvent`]
+    /// is produced, or `Ok(None)` if the frame was handled internally or ignored.
+    pub async fn process_raw_frame(
+        &self,
+        raw: &str,
+        policy: &RemoteBrowserTransferPolicy,
+        session_meta: &SessionMetadata,
+        media: &mut AdaptiveMediaController,
+    ) -> Result<Option<CdpDriverEvent>, RbiError> {
+        let parsed: Value = match serde_json::from_str(raw) {
+            Ok(v) => v,
+            Err(err) => {
+                warn!(session_id = %session_meta.session_id, error = %err, "Ignoring malformed CDP frame");
+                return Ok(None);
+            }
+        };
+
+        let Some(method) = parsed.get("method").and_then(Value::as_str) else {
+            let cmd_id = parsed.get("id").and_then(Value::as_u64);
+            let pending_cmd = match cmd_id {
+                Some(id) => self.take_pending_command(id).await,
+                None => None,
+            };
+            let cmd_method = pending_cmd.map(|cmd| cmd.method);
+            if let Some(err) = parsed.get("error") {
+                let error_code = err.get("code").and_then(Value::as_i64);
+                let error_message = err
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown CDP error");
+                warn!(
+                    session_id = %session_meta.session_id,
+                    command_id = ?cmd_id,
+                    method = cmd_method.unwrap_or("<unknown>"),
+                    cdp_error_code = ?error_code,
+                    cdp_error_message = error_message,
+                    "CDP command returned error response"
+                );
+            }
+            if cmd_method == Some("Target.getTargets")
+                && let Some(infos) = parsed
+                    .get("result")
+                    .and_then(|r| r.get("targetInfos"))
+                    .and_then(Value::as_array)
+            {
+                for info in infos {
+                    let is_page = info.get("type").and_then(Value::as_str) == Some("page");
+                    let attached = info
+                        .get("attached")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    if is_page
+                        && !attached
+                        && let Some(target_id) = info.get("targetId").and_then(Value::as_str)
+                        && let Err(err) = self
+                            .send_command(
+                                "Target.attachToTarget",
+                                json!({
+                                    "targetId": target_id,
+                                    "flatten": true,
+                                }),
+                                None,
+                            )
+                            .await
+                    {
+                        warn!(
+                            session_id = %session_meta.session_id,
+                            target_id = %target_id,
+                            error = %err,
+                            "Failed to send CDP Target.attachToTarget"
+                        );
+                    }
+                }
+            }
+            if cmd_method == Some("Page.getNavigationHistory")
+                && let Some(result) = parsed.get("result")
+                && let (Some(current_index), Some(entries)) = (
+                    result
+                        .get("currentIndex")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| usize::try_from(v).ok()),
+                    result.get("entries").and_then(Value::as_array),
+                )
+            {
+                let min_back_index = usize::from(
+                    entries
+                        .first()
+                        .and_then(|entry| entry.get("url"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|u| u.eq_ignore_ascii_case("about:blank")),
+                );
+                let can_go_back = current_index > min_back_index && current_index < entries.len();
+                let can_go_forward = current_index.saturating_add(1) < entries.len();
+                *self.nav_state_flags.lock().await = (can_go_back, can_go_forward);
+
+                let target_index = match pending_cmd.and_then(|c| c.history_action) {
+                    Some(HistoryNavigationAction::GoBack) if can_go_back => Some(current_index - 1),
+                    Some(HistoryNavigationAction::GoForward) if can_go_forward => {
+                        Some(current_index + 1)
+                    }
+                    _ => None,
+                };
+                if let Some(target_idx) = target_index
+                    && let Some(entry_id) = entries
+                        .get(target_idx)
+                        .and_then(|entry| entry.get("id"))
+                        .and_then(Value::as_i64)
+                    && let Some(page_sid) = self.primary_page_session_id().await
+                {
+                    self.send_command(
+                        "Page.navigateToHistoryEntry",
+                        json!({ "entryId": entry_id }),
+                        Some(&page_sid),
+                    )
+                    .await?;
+                }
+
+                let current_url = entries
+                    .get(current_index)
+                    .and_then(|entry| entry.get("url"))
+                    .and_then(Value::as_str)
+                    .map(strip_url_credentials)
+                    .unwrap_or_default();
+
+                if let Some(evt) = self
+                    .emit_navigation_state_if_changed(current_url, can_go_back, can_go_forward)
+                    .await
+                {
+                    return Ok(Some(evt));
+                }
+            }
+            return Ok(None);
+        };
+
+        let cdp_session_id = parsed.get("sessionId").and_then(Value::as_str);
+        let params = parsed.get("params");
+        tracing::debug!(method = %method, cdp_session_id = ?cdp_session_id, "CDP inbound event");
+
+        match method {
+            "Page.screencastFrame" => {
+                let Some(params) = params else {
+                    return Ok(None);
+                };
+                let Some(data) = params.get("data").and_then(Value::as_str) else {
+                    return Ok(None);
+                };
+                if let Some(sc_sid) = params.get("sessionId").and_then(Value::as_u64) {
+                    self.ack_screencast_frame(sc_sid, cdp_session_id).await?;
+                }
+                let metadata = params.get("metadata");
+                let width = metadata
+                    .and_then(|m| m.get("deviceWidth"))
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u16::try_from(v).ok())
+                    .filter(|&v| v > 0)
+                    .unwrap_or_else(|| media.current_params().max_width);
+                let height = metadata
+                    .and_then(|m| m.get("deviceHeight"))
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u16::try_from(v).ok())
+                    .filter(|&v| v > 0)
+                    .unwrap_or_else(|| media.current_params().max_height);
+
+                let format =
+                    FrameFormat::detect_from_base64(data).unwrap_or_else(|| media.format());
+                let seq = media.next_seq();
+                return Ok(Some(CdpDriverEvent::Frame(
+                    RbiServerMessage::frame_with_format(
+                        data.to_owned(),
+                        width,
+                        height,
+                        seq,
+                        format,
+                    ),
+                )));
+            }
+            "Page.frameNavigated" => {
+                let primary_sid = self.primary_page_session_id().await;
+                let is_primary_session = match (cdp_session_id, primary_sid.as_deref()) {
+                    (Some(sid), Some(primary)) => sid == primary,
+                    _ => true,
+                };
+                if !is_primary_session {
+                    return Ok(None);
+                }
+                let Some(frame) = params.and_then(|p| p.get("frame")) else {
+                    return Ok(None);
+                };
+                let is_top_level = frame.get("parentId").is_none_or(Value::is_null);
+                if !is_top_level {
+                    return Ok(None);
+                }
+                if let Some(frame_id) = frame.get("id").and_then(Value::as_str) {
+                    *self.primary_frame_id.lock().await = Some(frame_id.to_owned());
+                }
+                let Some(raw_url) = frame.get("url").and_then(Value::as_str) else {
+                    return Ok(None);
+                };
+                if let Some(page_sid) = primary_sid.as_deref() {
+                    let _ = self
+                        .send_command_with_history_action(
+                            "Page.getNavigationHistory",
+                            json!({}),
+                            Some(page_sid),
+                            Some(HistoryNavigationAction::SyncOnly),
+                        )
+                        .await;
+                }
+                let (can_go_back, can_go_forward) = *self.nav_state_flags.lock().await;
+                if let Some(evt) = self
+                    .emit_navigation_state_if_changed(
+                        strip_url_credentials(raw_url),
+                        can_go_back,
+                        can_go_forward,
+                    )
+                    .await
+                {
+                    return Ok(Some(evt));
+                }
+            }
+            "Page.navigatedWithinDocument" => {
+                let primary_sid = self.primary_page_session_id().await;
+                let is_primary_session = match (cdp_session_id, primary_sid.as_deref()) {
+                    (Some(sid), Some(primary)) => sid == primary,
+                    _ => true,
+                };
+                if !is_primary_session {
+                    return Ok(None);
+                }
+                let Some(params) = params else {
+                    return Ok(None);
+                };
+                if let Some(frame_id) = params.get("frameId").and_then(Value::as_str) {
+                    let primary_frame = self.primary_frame_id.lock().await.clone();
+                    if let Some(expected_id) = primary_frame
+                        && expected_id != frame_id
+                    {
+                        return Ok(None);
+                    }
+                }
+                let Some(raw_url) = params.get("url").and_then(Value::as_str) else {
+                    return Ok(None);
+                };
+                if let Some(page_sid) = primary_sid.as_deref() {
+                    let _ = self
+                        .send_command_with_history_action(
+                            "Page.getNavigationHistory",
+                            json!({}),
+                            Some(page_sid),
+                            Some(HistoryNavigationAction::SyncOnly),
+                        )
+                        .await;
+                }
+                let (can_go_back, can_go_forward) = *self.nav_state_flags.lock().await;
+                if let Some(evt) = self
+                    .emit_navigation_state_if_changed(
+                        strip_url_credentials(raw_url),
+                        can_go_back,
+                        can_go_forward,
+                    )
+                    .await
+                {
+                    return Ok(Some(evt));
+                }
+            }
+            "Runtime.bindingCalled" => {
+                if let Some(params) = params
+                    && params.get("name").and_then(Value::as_str) == Some(CURSOR_BINDING_NAME)
+                {
+                    let raw_cursor = params
+                        .get("payload")
+                        .and_then(Value::as_str)
+                        .unwrap_or("default");
+                    let cursor = sanitize_css_cursor(raw_cursor);
+                    let mut last = self.last_cursor.lock().await;
+                    if *last == Some(cursor) {
+                        return Ok(None);
+                    }
+                    *last = Some(cursor);
+                    return Ok(Some(CdpDriverEvent::CursorChanged {
+                        cursor: cursor.to_owned(),
+                    }));
+                }
+            }
+            "Page.fileChooserOpened" => {
+                if !policy.upload {
+                    emit_transfer_blocked(
+                        session_meta,
+                        TransferChannel::Upload,
+                        "file_chooser_intercepted",
+                    );
+                    return Ok(Some(CdpDriverEvent::TransferBlocked(
+                        TransferChannel::Upload,
+                    )));
+                }
+            }
+            "Browser.downloadWillBegin" => {
+                if !policy.download {
+                    if let Some(guid) = params
+                        .and_then(|p| p.get("guid"))
+                        .and_then(Value::as_str)
+                    {
+                        let _ = self.cancel_download(guid, cdp_session_id).await;
+                    }
+                    emit_transfer_blocked(
+                        session_meta,
+                        TransferChannel::Download,
+                        "download_denied",
+                    );
+                    return Ok(Some(CdpDriverEvent::TransferBlocked(
+                        TransferChannel::Download,
+                    )));
+                }
+            }
+            "Target.attachedToTarget" => {
+                if let Some(child_sid) = params
+                    .and_then(|p| p.get("sessionId"))
+                    .and_then(Value::as_str)
+                {
+                    let target_type = params
+                        .and_then(|p| p.get("targetInfo"))
+                        .and_then(|info| info.get("type"))
+                        .and_then(Value::as_str);
+                    let is_page_target = target_type.is_none_or(|t| t == "page");
+                    let is_frame_target = matches!(target_type, None | Some("page" | "iframe"));
+                    let mut is_primary_page = false;
+                    if is_page_target {
+                        {
+                            let mut pages = self.page_sessions.lock().await;
+                            if !pages.iter().any(|id| id == child_sid) {
+                                pages.push(child_sid.to_owned());
+                            }
+                        }
+                        let mut guard = self.primary_page_session_id.lock().await;
+                        if guard.is_none() {
+                            *guard = Some(child_sid.to_owned());
+                            is_primary_page = true;
+                        }
+                    }
+                    if is_frame_target {
+                        self.apply_child_target_policies(child_sid, policy).await?;
+                    }
+
+                    return Ok(Some(CdpDriverEvent::ChildTargetAttached {
+                        session_id: child_sid.to_owned(),
+                        is_primary_page,
+                    }));
+                }
+            }
+            "Target.detachedFromTarget" => {
+                if let Some(detached_sid) = params
+                    .and_then(|p| p.get("sessionId"))
+                    .and_then(Value::as_str)
+                {
+                    let fallback_page = {
+                        let mut pages = self.page_sessions.lock().await;
+                        pages.retain(|id| id != detached_sid);
+                        pages.first().cloned()
+                    };
+                    let mut guard = self.primary_page_session_id.lock().await;
+                    if guard.as_deref() == Some(detached_sid) {
+                        *guard = fallback_page;
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        Ok(None)
+    }
+
     /// Reads and processes inbound CDP JSON-RPC messages until a high-level [`CdpDriverEvent`]
     /// is produced or the CDP transport closes cleanly (`Ok(None)`).
+    ///
+    /// Note: this convenience method is NOT cancel-safe across `tokio::select!` because it awaits
+    /// outbound CDP commands after consuming an inbound frame. Callers using `tokio::select!`
+    /// should poll [`Self::recv_raw_frame`] in the `select!` branch and call
+    /// [`Self::process_raw_frame`] outside `select!`.
     pub async fn next_event(
         &self,
         policy: &RemoteBrowserTransferPolicy,
@@ -998,374 +1485,14 @@ impl CdpDriver {
         media: &mut AdaptiveMediaController,
     ) -> Result<Option<CdpDriverEvent>, RbiError> {
         loop {
-            let Some(raw) = self.transport.recv().await? else {
+            let Some(raw) = self.recv_raw_frame().await? else {
                 return Ok(None);
             };
-            let parsed: Value = match serde_json::from_str(&raw) {
-                Ok(v) => v,
-                Err(err) => {
-                    warn!(session_id = %session_meta.session_id, error = %err, "Ignoring malformed CDP frame");
-                    continue;
-                }
-            };
-
-            let Some(method) = parsed.get("method").and_then(Value::as_str) else {
-                let cmd_id = parsed.get("id").and_then(Value::as_u64);
-                let pending_cmd = match cmd_id {
-                    Some(id) => self.take_pending_command(id).await,
-                    None => None,
-                };
-                let cmd_method = pending_cmd.map(|cmd| cmd.method);
-                if let Some(err) = parsed.get("error") {
-                    let error_code = err.get("code").and_then(Value::as_i64);
-                    let error_message = err
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown CDP error");
-                    warn!(
-                        session_id = %session_meta.session_id,
-                        command_id = ?cmd_id,
-                        method = cmd_method.unwrap_or("<unknown>"),
-                        cdp_error_code = ?error_code,
-                        cdp_error_message = error_message,
-                        "CDP command returned error response"
-                    );
-                }
-                if cmd_method == Some("Target.getTargets")
-                    && let Some(infos) = parsed
-                        .get("result")
-                        .and_then(|r| r.get("targetInfos"))
-                        .and_then(Value::as_array)
-                {
-                    for info in infos {
-                        let is_page = info.get("type").and_then(Value::as_str) == Some("page");
-                        let attached = info
-                            .get("attached")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(false);
-                        if is_page
-                            && !attached
-                            && let Some(target_id) = info.get("targetId").and_then(Value::as_str)
-                            && let Err(err) = self
-                                .send_command(
-                                    "Target.attachToTarget",
-                                    json!({
-                                        "targetId": target_id,
-                                        "flatten": true,
-                                    }),
-                                    None,
-                                )
-                                .await
-                        {
-                            warn!(
-                                session_id = %session_meta.session_id,
-                                target_id = %target_id,
-                                error = %err,
-                                "Failed to send CDP Target.attachToTarget"
-                            );
-                        }
-                    }
-                }
-                if cmd_method == Some("Page.getNavigationHistory")
-                    && let Some(result) = parsed.get("result")
-                    && let (Some(current_index), Some(entries)) = (
-                        result
-                            .get("currentIndex")
-                            .and_then(Value::as_u64)
-                            .and_then(|v| usize::try_from(v).ok()),
-                        result.get("entries").and_then(Value::as_array),
-                    )
-                {
-                    let min_back_index = usize::from(
-                        entries
-                            .first()
-                            .and_then(|entry| entry.get("url"))
-                            .and_then(Value::as_str)
-                            .is_some_and(|u| u.eq_ignore_ascii_case("about:blank")),
-                    );
-                    let can_go_back =
-                        current_index > min_back_index && current_index < entries.len();
-                    let can_go_forward = current_index.saturating_add(1) < entries.len();
-                    *self.nav_state_flags.lock().await = (can_go_back, can_go_forward);
-
-                    let target_index = match pending_cmd.and_then(|c| c.history_action) {
-                        Some(HistoryNavigationAction::GoBack) if can_go_back => {
-                            Some(current_index - 1)
-                        }
-                        Some(HistoryNavigationAction::GoForward) if can_go_forward => {
-                            Some(current_index + 1)
-                        }
-                        _ => None,
-                    };
-                    if let Some(target_idx) = target_index
-                        && let Some(entry_id) = entries
-                            .get(target_idx)
-                            .and_then(|entry| entry.get("id"))
-                            .and_then(Value::as_i64)
-                        && let Some(page_sid) = self.primary_page_session_id().await
-                    {
-                        self.send_command(
-                            "Page.navigateToHistoryEntry",
-                            json!({ "entryId": entry_id }),
-                            Some(&page_sid),
-                        )
-                        .await?;
-                    }
-
-                    let current_url = entries
-                        .get(current_index)
-                        .and_then(|entry| entry.get("url"))
-                        .and_then(Value::as_str)
-                        .map(strip_url_credentials)
-                        .unwrap_or_default();
-
-                    if let Some(evt) = self
-                        .emit_navigation_state_if_changed(
-                            current_url,
-                            can_go_back,
-                            can_go_forward,
-                        )
-                        .await
-                    {
-                        return Ok(Some(evt));
-                    }
-                }
-                continue;
-            };
-
-            let cdp_session_id = parsed.get("sessionId").and_then(Value::as_str);
-            let params = parsed.get("params");
-            tracing::debug!(method = %method, cdp_session_id = ?cdp_session_id, "CDP inbound event");
-
-            match method {
-                "Page.screencastFrame" => {
-                    let Some(params) = params else {
-                        continue;
-                    };
-                    let Some(data) = params.get("data").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    if let Some(sc_sid) = params.get("sessionId").and_then(Value::as_u64) {
-                        self.ack_screencast_frame(sc_sid, cdp_session_id).await?;
-                    }
-                    let metadata = params.get("metadata");
-                    let width = metadata
-                        .and_then(|m| m.get("deviceWidth"))
-                        .and_then(Value::as_u64)
-                        .and_then(|v| u16::try_from(v).ok())
-                        .filter(|&v| v > 0)
-                        .unwrap_or_else(|| media.current_params().max_width);
-                    let height = metadata
-                        .and_then(|m| m.get("deviceHeight"))
-                        .and_then(Value::as_u64)
-                        .and_then(|v| u16::try_from(v).ok())
-                        .filter(|&v| v > 0)
-                        .unwrap_or_else(|| media.current_params().max_height);
-
-                    let format = FrameFormat::detect_from_base64(data)
-                        .unwrap_or_else(|| media.format());
-                    let seq = media.next_seq();
-                    return Ok(Some(CdpDriverEvent::Frame(
-                        RbiServerMessage::frame_with_format(
-                            data.to_owned(),
-                            width,
-                            height,
-                            seq,
-                            format,
-                        ),
-                    )));
-                }
-                "Page.frameNavigated" => {
-                    let primary_sid = self.primary_page_session_id().await;
-                    let is_primary_session = match (cdp_session_id, primary_sid.as_deref()) {
-                        (Some(sid), Some(primary)) => sid == primary,
-                        _ => true,
-                    };
-                    if !is_primary_session {
-                        continue;
-                    }
-                    let Some(frame) = params.and_then(|p| p.get("frame")) else {
-                        continue;
-                    };
-                    let is_top_level = frame.get("parentId").is_none_or(Value::is_null);
-                    if !is_top_level {
-                        continue;
-                    }
-                    if let Some(frame_id) = frame.get("id").and_then(Value::as_str) {
-                        *self.primary_frame_id.lock().await = Some(frame_id.to_owned());
-                    }
-                    let Some(raw_url) = frame.get("url").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    if let Some(page_sid) = primary_sid.as_deref() {
-                        let _ = self
-                            .send_command_with_history_action(
-                                "Page.getNavigationHistory",
-                                json!({}),
-                                Some(page_sid),
-                                Some(HistoryNavigationAction::SyncOnly),
-                            )
-                            .await;
-                    }
-                    let (can_go_back, can_go_forward) = *self.nav_state_flags.lock().await;
-                    if let Some(evt) = self
-                        .emit_navigation_state_if_changed(
-                            strip_url_credentials(raw_url),
-                            can_go_back,
-                            can_go_forward,
-                        )
-                        .await
-                    {
-                        return Ok(Some(evt));
-                    }
-                }
-                "Page.navigatedWithinDocument" => {
-                    let primary_sid = self.primary_page_session_id().await;
-                    let is_primary_session = match (cdp_session_id, primary_sid.as_deref()) {
-                        (Some(sid), Some(primary)) => sid == primary,
-                        _ => true,
-                    };
-                    if !is_primary_session {
-                        continue;
-                    }
-                    let Some(params) = params else {
-                        continue;
-                    };
-                    if let Some(frame_id) = params.get("frameId").and_then(Value::as_str) {
-                        let primary_frame = self.primary_frame_id.lock().await.clone();
-                        if let Some(expected_id) = primary_frame
-                            && expected_id != frame_id
-                        {
-                            continue;
-                        }
-                    }
-                    let Some(raw_url) = params.get("url").and_then(Value::as_str) else {
-                        continue;
-                    };
-                    if let Some(page_sid) = primary_sid.as_deref() {
-                        let _ = self
-                            .send_command_with_history_action(
-                                "Page.getNavigationHistory",
-                                json!({}),
-                                Some(page_sid),
-                                Some(HistoryNavigationAction::SyncOnly),
-                            )
-                            .await;
-                    }
-                    let (can_go_back, can_go_forward) = *self.nav_state_flags.lock().await;
-                    if let Some(evt) = self
-                        .emit_navigation_state_if_changed(
-                            strip_url_credentials(raw_url),
-                            can_go_back,
-                            can_go_forward,
-                        )
-                        .await
-                    {
-                        return Ok(Some(evt));
-                    }
-                }
-                "Runtime.bindingCalled" => {
-                    if let Some(params) = params
-                        && params.get("name").and_then(Value::as_str) == Some(CURSOR_BINDING_NAME)
-                    {
-                        let raw_cursor = params
-                            .get("payload")
-                            .and_then(Value::as_str)
-                            .unwrap_or("default");
-                        let cursor = sanitize_css_cursor(raw_cursor);
-                        let mut last = self.last_cursor.lock().await;
-                        if *last == Some(cursor) {
-                            continue;
-                        }
-                        *last = Some(cursor);
-                        return Ok(Some(CdpDriverEvent::CursorChanged {
-                            cursor: cursor.to_owned(),
-                        }));
-                    }
-                }
-                "Page.fileChooserOpened" => {
-                    if !policy.upload {
-                        emit_transfer_blocked(
-                            session_meta,
-                            TransferChannel::Upload,
-                            "file_chooser_intercepted",
-                        );
-                        return Ok(Some(CdpDriverEvent::TransferBlocked(
-                            TransferChannel::Upload,
-                        )));
-                    }
-                }
-                "Browser.downloadWillBegin" => {
-                    if !policy.download {
-                        if let Some(guid) = params
-                            .and_then(|p| p.get("guid"))
-                            .and_then(Value::as_str)
-                        {
-                            let _ = self.cancel_download(guid, cdp_session_id).await;
-                        }
-                        emit_transfer_blocked(
-                            session_meta,
-                            TransferChannel::Download,
-                            "download_denied",
-                        );
-                        return Ok(Some(CdpDriverEvent::TransferBlocked(
-                            TransferChannel::Download,
-                        )));
-                    }
-                }
-                "Target.attachedToTarget" => {
-                    if let Some(child_sid) = params
-                        .and_then(|p| p.get("sessionId"))
-                        .and_then(Value::as_str)
-                    {
-                        let target_type = params
-                            .and_then(|p| p.get("targetInfo"))
-                            .and_then(|info| info.get("type"))
-                            .and_then(Value::as_str);
-                        let is_page_target = target_type.is_none_or(|t| t == "page");
-                        let is_frame_target =
-                            matches!(target_type, None | Some("page" | "iframe"));
-                        let mut is_primary_page = false;
-                        if is_page_target {
-                            {
-                                let mut pages = self.page_sessions.lock().await;
-                                if !pages.iter().any(|id| id == child_sid) {
-                                    pages.push(child_sid.to_owned());
-                                }
-                            }
-                            let mut guard = self.primary_page_session_id.lock().await;
-                            if guard.is_none() {
-                                *guard = Some(child_sid.to_owned());
-                                is_primary_page = true;
-                            }
-                        }
-                        if is_frame_target {
-                            self.apply_child_target_policies(child_sid, policy).await?;
-                        }
-
-                        return Ok(Some(CdpDriverEvent::ChildTargetAttached {
-                            session_id: child_sid.to_owned(),
-                            is_primary_page,
-                        }));
-                    }
-                }
-                "Target.detachedFromTarget" => {
-                    if let Some(detached_sid) = params
-                        .and_then(|p| p.get("sessionId"))
-                        .and_then(Value::as_str)
-                    {
-                        let fallback_page = {
-                            let mut pages = self.page_sessions.lock().await;
-                            pages.retain(|id| id != detached_sid);
-                            pages.first().cloned()
-                        };
-                        let mut guard = self.primary_page_session_id.lock().await;
-                        if guard.as_deref() == Some(detached_sid) {
-                            *guard = fallback_page;
-                        }
-                    }
-                }
-                _ => {}
+            if let Some(event) = self
+                .process_raw_frame(&raw, policy, session_meta, media)
+                .await?
+            {
+                return Ok(Some(event));
             }
         }
     }
