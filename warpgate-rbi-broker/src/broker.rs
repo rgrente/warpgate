@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, Notify, watch};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -46,12 +46,22 @@ pub struct BrokerConfig {
     pub max_lease_ttl: Duration,
     pub reconcile_interval: Duration,
     pub max_sessions: usize,
+    pub warm_pool_size: usize,
+}
+
+/// Pre-booted, secret-free standby sandbox waiting in the warm pool.
+#[derive(Debug, Clone)]
+struct WarmSlot {
+    slot_id: Uuid,
+    vsock_uds_path: PathBuf,
+    guest_cid: Option<u32>,
 }
 
 /// Active lease tracked in-memory by `BrokerService`.
 #[derive(Debug, Clone)]
 struct SessionLease {
     session_id: Uuid,
+    runtime_id: Uuid,
     vsock_uds_path: PathBuf,
     state: SessionState,
     expires_at: Instant,
@@ -87,6 +97,9 @@ pub struct BrokerService {
     session_cids: Mutex<HashMap<Uuid, u32>>,
     kernel_egress_routes: Arc<std::sync::Mutex<HashMap<u32, PathBuf>>>,
     kernel_egress_listener: Arc<Mutex<Option<JoinHandle<()>>>>,
+    warm_pool: Mutex<VecDeque<WarmSlot>>,
+    warm_inflight: Mutex<HashSet<Uuid>>,
+    warm_notify: Arc<Notify>,
 }
 
 impl BrokerService {
@@ -111,6 +124,9 @@ impl BrokerService {
             session_cids: Mutex::new(HashMap::new()),
             kernel_egress_routes: Arc::new(std::sync::Mutex::new(HashMap::new())),
             kernel_egress_listener: Arc::new(Mutex::new(None)),
+            warm_pool: Mutex::new(VecDeque::new()),
+            warm_inflight: Mutex::new(HashSet::new()),
+            warm_notify: Arc::new(Notify::new()),
         }
     }
 
@@ -148,18 +164,36 @@ impl BrokerService {
             .checked_add(self.config.max_lease_ttl)
             .unwrap_or(now);
 
+        let warm_slot = if profile == SessionProfile::Standard {
+            let slot = self.warm_pool.lock().await.pop_front();
+            if slot.is_some() {
+                self.warm_notify.notify_one();
+            }
+            slot
+        } else {
+            None
+        };
+        let runtime_id = warm_slot.as_ref().map_or(session_id, |s| s.slot_id);
+
         {
             let mut leases = self.leases.lock().await;
             if leases.contains_key(&session_id) {
+                if let Some(slot) = warm_slot {
+                    self.warm_pool.lock().await.push_front(slot);
+                }
                 return Err(BrokerError::SessionAlreadyExists(session_id));
             }
             if leases.len() >= self.config.max_sessions {
+                if let Some(slot) = warm_slot {
+                    self.warm_pool.lock().await.push_front(slot);
+                }
                 return Err(BrokerError::MaxSessionsReached(self.config.max_sessions));
             }
             leases.insert(
                 session_id,
                 SessionLease {
                     session_id,
+                    runtime_id,
                     vsock_uds_path: vsock_uds_path.clone(),
                     state: SessionState::Starting,
                     expires_at,
@@ -167,33 +201,47 @@ impl BrokerService {
             );
         }
 
-        let limits = profile.default_cgroup_limits();
-        if let Err(err) = self.cgroup.create_session_cgroup(session_id, &limits) {
-            self.leases.lock().await.remove(&session_id);
-            return Err(err);
-        }
-
-        let spec = RuntimeSpawnSpec {
-            session_id,
-            container_id: container_id_for_session(session_id),
-            profile,
-            cgroup_path: self.cgroup.ctr_cgroup_path(session_id),
-            vsock_uds_path: vsock_uds_path.clone(),
-        };
-
-        let task_info = match self.runtime.spawn(&spec).await {
-            Ok(info) => info,
-            Err(err) => {
-                // Roll back host cgroup and lease cleanly on runtime failure.
-                if let Err(cg_err) = self.cgroup.destroy_session_cgroup(session_id) {
-                    tracing::warn!(
-                        session_id = %session_id,
-                        error = %cg_err,
-                        "Failed to clean up cgroup after runtime spawn failure"
-                    );
-                }
+        let task_info = if let Some(slot) = warm_slot {
+            tracing::info!(
+                session_id = %session_id,
+                slot_id = %slot.slot_id,
+                "Claimed pre-booted sandbox from warm pool"
+            );
+            crate::runtime::RuntimeTaskInfo {
+                session_id: slot.slot_id,
+                container_id: container_id_for_session(slot.slot_id),
+                vsock_uds_path: slot.vsock_uds_path,
+                guest_cid: slot.guest_cid,
+            }
+        } else {
+            let limits = profile.default_cgroup_limits();
+            if let Err(err) = self.cgroup.create_session_cgroup(session_id, &limits) {
                 self.leases.lock().await.remove(&session_id);
                 return Err(err);
+            }
+
+            let spec = RuntimeSpawnSpec {
+                session_id,
+                container_id: container_id_for_session(session_id),
+                profile,
+                cgroup_path: self.cgroup.ctr_cgroup_path(session_id),
+                vsock_uds_path: vsock_uds_path.clone(),
+            };
+
+            match self.runtime.spawn(&spec).await {
+                Ok(info) => info,
+                Err(err) => {
+                    // Roll back host cgroup and lease cleanly on runtime failure.
+                    if let Err(cg_err) = self.cgroup.destroy_session_cgroup(session_id) {
+                        tracing::warn!(
+                            session_id = %session_id,
+                            error = %cg_err,
+                            "Failed to clean up cgroup after runtime spawn failure"
+                        );
+                    }
+                    self.leases.lock().await.remove(&session_id);
+                    return Err(err);
+                }
             }
         };
 
@@ -232,9 +280,10 @@ impl BrokerService {
                         error = %err,
                         "Failed to set up kernel vhost-vsock bridges; rolling back session"
                     );
-                    let _ = self.runtime.destroy(session_id).await;
-                    let _ = self.cgroup.destroy_session_cgroup(session_id);
+                    let _ = self.runtime.destroy(runtime_id).await;
+                    let _ = self.cgroup.destroy_session_cgroup(runtime_id);
                     Self::remove_stale_file(&task_info.vsock_uds_path);
+                    Self::remove_stale_file(&vsock_uds_path);
                     self.leases.lock().await.remove(&session_id);
                     return Err(err);
                 }
@@ -264,8 +313,8 @@ impl BrokerService {
                                     h.abort();
                                     Self::remove_stale_file(&path);
                                 }
-                                let _ = self.runtime.destroy(session_id).await;
-                                let _ = self.cgroup.destroy_session_cgroup(session_id);
+                                let _ = self.runtime.destroy(runtime_id).await;
+                                let _ = self.cgroup.destroy_session_cgroup(runtime_id);
                                 Self::remove_stale_file(&vsock_uds_path);
                                 self.leases.lock().await.remove(&session_id);
                                 return Err(err);
@@ -280,9 +329,10 @@ impl BrokerService {
                             error = %err,
                             "Failed to bind Kata hybrid-vsock egress bridge; rolling back session"
                         );
-                        let _ = self.runtime.destroy(session_id).await;
-                        let _ = self.cgroup.destroy_session_cgroup(session_id);
+                        let _ = self.runtime.destroy(runtime_id).await;
+                        let _ = self.cgroup.destroy_session_cgroup(runtime_id);
                         Self::remove_stale_file(&task_info.vsock_uds_path);
+                        Self::remove_stale_file(&vsock_uds_path);
                         self.leases.lock().await.remove(&session_id);
                         return Err(err);
                     }
@@ -299,20 +349,23 @@ impl BrokerService {
     /// Destroys a running session: stops/removes the container task, kills & deletes its host
     /// cgroup v2 directory, and removes any stale vsock UDS file.
     pub async fn destroy_session(&self, session_id: Uuid) -> Result<(), BrokerError> {
-        let vsock_path = {
+        let (runtime_id, vsock_path) = {
             let mut leases = self.leases.lock().await;
             let Some(lease) = leases.get_mut(&session_id) else {
                 return Err(BrokerError::SessionNotFound(session_id));
             };
             lease.state = SessionState::Destroying;
-            lease.vsock_uds_path.clone()
+            (lease.runtime_id, lease.vsock_uds_path.clone())
         };
 
         self.cleanup_session_bridges(session_id).await;
 
-        let runtime_res = self.runtime.destroy(session_id).await;
-        let cgroup_res = self.cgroup.destroy_session_cgroup(session_id);
+        let runtime_res = self.runtime.destroy(runtime_id).await;
+        let cgroup_res = self.cgroup.destroy_session_cgroup(runtime_id);
         Self::remove_stale_file(&vsock_path);
+        if runtime_id != session_id {
+            Self::remove_stale_file(&self.vsock_uds_path(runtime_id));
+        }
 
         self.leases.lock().await.remove(&session_id);
 
@@ -356,14 +409,23 @@ impl BrokerService {
     pub async fn reap_orphans(&self) -> Result<Vec<ReapedOrphan>, BrokerError> {
         let now = Instant::now();
 
-        // Map of orphan session_id -> (reason, source)
-        let mut to_reap: BTreeMap<Uuid, (OrphanReapReason, OrphanReapSource)> = BTreeMap::new();
+        // Map of orphan runtime_id -> (audit_session_id, reason, source)
+        let mut to_reap: BTreeMap<Uuid, (Uuid, OrphanReapReason, OrphanReapSource)> =
+            BTreeMap::new();
 
         {
             // Hold `self.leases` across listing and classification so a concurrent
             // `destroy_session` cannot remove its lease between `list_*` and the lease check and
             // trigger a spurious `rbi_orphan_reaped` audit event.
             let mut leases = self.leases.lock().await;
+            let warm_ids: HashSet<Uuid> = {
+                let pool = self.warm_pool.lock().await;
+                let inflight = self.warm_inflight.lock().await;
+                pool.iter()
+                    .map(|s| s.slot_id)
+                    .chain(inflight.iter().copied())
+                    .collect()
+            };
 
             let cgroup_sessions: HashSet<Uuid> = self
                 .cgroup
@@ -379,27 +441,39 @@ impl BrokerService {
 
             // 1. Identify expired leases (skipping any currently tearing down via `destroy_session`)
             //    and remove them from active leases.
-            let expired_ids: Vec<Uuid> = leases
+            let expired: Vec<(Uuid, Uuid)> = leases
                 .iter()
                 .filter(|(_, lease)| {
                     lease.state != SessionState::Destroying && now >= lease.expires_at
                 })
-                .map(|(id, _)| *id)
+                .map(|(id, lease)| (*id, lease.runtime_id))
                 .collect();
 
-            for id in expired_ids {
-                leases.remove(&id);
-                let source = match (cgroup_sessions.contains(&id), runtime_sessions.contains(&id)) {
+            for (session_id, runtime_id) in expired {
+                leases.remove(&session_id);
+                let source = match (
+                    cgroup_sessions.contains(&runtime_id),
+                    runtime_sessions.contains(&runtime_id),
+                ) {
                     (true, true) => OrphanReapSource::Both,
                     (true, false) => OrphanReapSource::Cgroup,
                     (false, true | false) => OrphanReapSource::Runtime,
                 };
-                to_reap.insert(id, (OrphanReapReason::LeaseExpired, source));
+                to_reap.insert(
+                    runtime_id,
+                    (session_id, OrphanReapReason::LeaseExpired, source),
+                );
             }
 
-            // 2. Identify any cgroup or runtime tasks that have no active lease.
+            let active_runtime_ids: HashSet<Uuid> = leases
+                .values()
+                .map(|l| l.runtime_id)
+                .chain(warm_ids.into_iter())
+                .collect();
+
+            // 2. Identify any cgroup or runtime tasks that have no active lease or warm slot.
             for &id in cgroup_sessions.union(&runtime_sessions) {
-                if leases.contains_key(&id) || to_reap.contains_key(&id) {
+                if active_runtime_ids.contains(&id) || to_reap.contains_key(&id) {
                     continue;
                 }
                 let source = match (cgroup_sessions.contains(&id), runtime_sessions.contains(&id)) {
@@ -408,30 +482,35 @@ impl BrokerService {
                     (false, true) => OrphanReapSource::Runtime,
                     (false, false) => continue,
                 };
-                to_reap.insert(id, (OrphanReapReason::NotInActiveLeases, source));
+                to_reap.insert(id, (id, OrphanReapReason::NotInActiveLeases, source));
             }
         }
 
         let mut reaped = Vec::with_capacity(to_reap.len());
-        for (session_id, (reason, source)) in to_reap {
+        for (runtime_id, (session_id, reason, source)) in to_reap {
             self.cleanup_session_bridges(session_id).await;
-            let runtime_res = self.runtime.destroy(session_id).await;
+            let runtime_res = self.runtime.destroy(runtime_id).await;
             if let Err(ref err) = runtime_res {
                 tracing::warn!(
                     session_id = %session_id,
+                    runtime_id = %runtime_id,
                     error = %err,
                     "Failed to destroy orphaned runtime task; continuing cgroup kill"
                 );
             }
-            let cgroup_res = self.cgroup.destroy_session_cgroup(session_id);
+            let cgroup_res = self.cgroup.destroy_session_cgroup(runtime_id);
             if let Err(ref err) = cgroup_res {
                 tracing::warn!(
                     session_id = %session_id,
+                    runtime_id = %runtime_id,
                     error = %err,
                     "Failed to destroy orphaned session cgroup"
                 );
             }
             Self::remove_stale_file(&self.vsock_uds_path(session_id));
+            if runtime_id != session_id {
+                Self::remove_stale_file(&self.vsock_uds_path(runtime_id));
+            }
 
             if runtime_res.is_ok() && cgroup_res.is_ok() {
                 emit_orphan_reaped(session_id, reason, source);
@@ -504,6 +583,40 @@ impl BrokerService {
             }
         });
 
+        let warm_service = Arc::clone(&self);
+        let mut warm_shutdown = shutdown_rx.clone();
+        let warm_pool_task = tokio::spawn(async move {
+            let target = warm_service.config.warm_pool_size.min(8);
+            if target == 0 {
+                return;
+            }
+            loop {
+                if *warm_shutdown.borrow() {
+                    break;
+                }
+                let current = warm_service.warm_pool.lock().await.len();
+                if current < target {
+                    if let Err(err) = warm_service.spawn_warm_slot().await {
+                        tracing::warn!(error = %err, "Failed to pre-warm RBI sandbox slot");
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                            _ = warm_shutdown.changed() => break,
+                        }
+                    }
+                    continue;
+                }
+                tokio::select! {
+                    _ = warm_service.warm_notify.notified() => {}
+                    changed = warm_shutdown.changed() => {
+                        if changed.is_err() || *warm_shutdown.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+            warm_service.drain_warm_pool().await;
+        });
+
         let accept_service = Arc::clone(&self);
         let mut accept_shutdown = shutdown_rx;
         let conn_semaphore = Arc::new(tokio::sync::Semaphore::new(64));
@@ -546,6 +659,7 @@ impl BrokerService {
             shutdown_tx,
             accept_task,
             reconcile_task,
+            warm_pool_task,
             kernel_egress_listener: Arc::clone(&self.kernel_egress_listener),
         })
     }
@@ -962,6 +1076,57 @@ impl BrokerService {
         bridges.push((control_uds_path.to_path_buf(), control_handle));
         Ok(())
     }
+
+    async fn spawn_warm_slot(&self) -> Result<(), BrokerError> {
+        let slot_id = Uuid::new_v4();
+        let vsock_uds_path = self.vsock_uds_path(slot_id);
+        self.warm_inflight.lock().await.insert(slot_id);
+
+        let limits = SessionProfile::Standard.default_cgroup_limits();
+        if let Err(err) = self.cgroup.create_session_cgroup(slot_id, &limits) {
+            self.warm_inflight.lock().await.remove(&slot_id);
+            return Err(err);
+        }
+
+        let spec = RuntimeSpawnSpec {
+            session_id: slot_id,
+            container_id: container_id_for_session(slot_id),
+            profile: SessionProfile::Standard,
+            cgroup_path: self.cgroup.ctr_cgroup_path(slot_id),
+            vsock_uds_path: vsock_uds_path.clone(),
+        };
+
+        let task_info = match self.runtime.spawn(&spec).await {
+            Ok(info) => info,
+            Err(err) => {
+                let _ = self.cgroup.destroy_session_cgroup(slot_id);
+                self.warm_inflight.lock().await.remove(&slot_id);
+                return Err(err);
+            }
+        };
+
+        self.warm_pool.lock().await.push_back(WarmSlot {
+            slot_id,
+            vsock_uds_path: task_info.vsock_uds_path,
+            guest_cid: task_info.guest_cid,
+        });
+        self.warm_inflight.lock().await.remove(&slot_id);
+        tracing::info!(slot_id = %slot_id, "Pre-warmed standby RBI sandbox ready");
+        Ok(())
+    }
+
+    async fn drain_warm_pool(&self) {
+        let slots: Vec<WarmSlot> = {
+            let mut pool = self.warm_pool.lock().await;
+            pool.drain(..).collect()
+        };
+        for slot in slots {
+            let _ = self.runtime.destroy(slot.slot_id).await;
+            let _ = self.cgroup.destroy_session_cgroup(slot.slot_id);
+            Self::remove_stale_file(&slot.vsock_uds_path);
+            Self::remove_stale_file(&self.vsock_uds_path(slot.slot_id));
+        }
+    }
 }
 
 /// Handle to a running background `BrokerService` UDS server.
@@ -970,6 +1135,7 @@ pub struct BrokerServerHandle {
     shutdown_tx: watch::Sender<bool>,
     accept_task: JoinHandle<()>,
     reconcile_task: JoinHandle<()>,
+    warm_pool_task: JoinHandle<()>,
     kernel_egress_listener: Arc<Mutex<Option<JoinHandle<()>>>>,
 }
 
@@ -985,6 +1151,7 @@ impl BrokerServerHandle {
         let _ = self.shutdown_tx.send(true);
         let _ = self.accept_task.await;
         let _ = self.reconcile_task.await;
+        let _ = self.warm_pool_task.await;
         if let Some(handle) = self.kernel_egress_listener.lock().await.take() {
             handle.abort();
             let _ = handle.await;

@@ -97,6 +97,10 @@ struct Cli {
     /// Maximum concurrent RBI sessions managed by this broker instance.
     #[arg(long, default_value_t = DEFAULT_MAX_SESSIONS)]
     max_sessions: usize,
+
+    /// Number of secret-free pre-booted standby sandboxes to keep warm (default: 0, max: 8).
+    #[arg(long, default_value_t = 0)]
+    warm_pool_size: usize,
 }
 
 fn parse_octal_mode(raw: &str) -> Result<u32, String> {
@@ -156,6 +160,7 @@ async fn main() -> ExitCode {
         max_lease_ttl: Duration::from_secs(cli.max_lease_ttl_secs),
         reconcile_interval: Duration::from_secs(cli.reconcile_interval_secs.max(1)),
         max_sessions: cli.max_sessions,
+        warm_pool_size: cli.warm_pool_size.min(8),
     };
 
     let runtime_config = CtrKataConfig {

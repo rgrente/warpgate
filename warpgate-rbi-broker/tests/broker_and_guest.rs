@@ -95,6 +95,7 @@ fn make_broker_config(
         max_lease_ttl,
         reconcile_interval,
         max_sessions: 16,
+        warm_pool_size: 0,
     }
 }
 
@@ -1643,4 +1644,67 @@ fn find_qemu_guest_cid_validates_cgroup_uid_exe_and_rejects_reserved_cids() {
         find_qemu_guest_cid_in_proc(&proc_root, target_id, Some(&cgroup_procs), &[0, 1234]),
         Some(77)
     );
+}
+
+#[tokio::test]
+async fn warm_pool_claims_prebooted_slot_skips_reap_and_drains_on_shutdown() {
+    let tmp = TempDir::new().unwrap();
+    let uid = unsafe { libc::geteuid() };
+    let mut cfg = make_broker_config(
+        &tmp,
+        PeerAuthPolicy::allow_uids(vec![uid]),
+        Duration::from_secs(600),
+        Duration::from_secs(60),
+    );
+    cfg.warm_pool_size = 1;
+
+    let cgroup = CgroupManager::new(tmp.path().join("cgroup"));
+    let runtime = Arc::new(MockContainerRuntime::new());
+    let service = Arc::new(BrokerService::new(cfg.clone(), cgroup, runtime.clone()));
+    let handle = Arc::clone(&service).start_background().await.unwrap();
+
+    // Wait for the background warm pool task to pre-boot 1 standby sandbox.
+    for _ in 0..50 {
+        if runtime.active_session_ids().len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let active_before = runtime.active_session_ids();
+    assert_eq!(active_before.len(), 1);
+    let prebooted_slot_id = active_before.into_iter().next().unwrap();
+
+    // Orphan reconciliation must NOT reap the standby warm slot.
+    let reaped = service.reap_orphans().await.unwrap();
+    assert!(reaped.is_empty());
+    assert_eq!(
+        runtime.active_session_ids(),
+        std::collections::HashSet::from([prebooted_slot_id])
+    );
+
+    // Claiming a Standard session must reuse the pre-booted slot_id.
+    let client = BrokerClient::new(&cfg.socket_path);
+    let session_id = Uuid::new_v4();
+    let spawned = client
+        .spawn_session(session_id, SessionProfile::Standard)
+        .await
+        .unwrap();
+    assert_eq!(spawned.session_id, session_id);
+    assert!(runtime.active_session_ids().contains(&prebooted_slot_id));
+
+    // Destroying the session must destroy the underlying pre-booted slot_id.
+    client.destroy_session(session_id).await.unwrap();
+    assert!(runtime.destroyed_sessions().contains(&prebooted_slot_id));
+
+    // Wait for background refill of 1 warm slot, then verify shutdown drains it cleanly.
+    for _ in 0..50 {
+        if runtime.active_session_ids().len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(runtime.active_session_ids().len(), 1);
+
+    handle.shutdown().await;
+    assert!(runtime.active_session_ids().is_empty());
 }
