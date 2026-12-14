@@ -13,6 +13,7 @@ pub const DEFAULT_TLS_PEEK_TIMEOUT: Duration = Duration::from_secs(5);
 const TLS_CONTENT_TYPE_HANDSHAKE: u8 = 0x16;
 const TLS_HANDSHAKE_CLIENT_HELLO: u8 = 0x01;
 const TLS_EXT_SERVER_NAME: u16 = 0x0000;
+#[cfg(test)]
 const TLS_EXT_ENCRYPTED_CLIENT_HELLO: u16 = 0xfe0d;
 const TLS_SNI_HOST_NAME_TYPE: u8 = 0x00;
 const TLS_RECORD_HEADER_LEN: usize = 5;
@@ -311,9 +312,11 @@ fn parse_client_hello_sni_with_policy(
         let ext_len = usize::from(ext_cursor.read_u16()?);
         let ext_data = ext_cursor.read_exact(ext_len)?;
 
-        if ext_type == TLS_EXT_ENCRYPTED_CLIENT_HELLO {
-            return Err(TlsPeekError::EncryptedClientHelloForbidden);
-        }
+        // Do not unconditionally reject TLS_EXT_ENCRYPTED_CLIENT_HELLO (0xfe0d):
+        // Chromium 135+ (BoringSSL) sends GREASE ECH (0xfe0d) on all TLS 1.3
+        // ClientHellos, even when real ECH is disabled. Real ECH is disabled via
+        // `--disable-features=EncryptedClientHello` + `DnsOverHttpsMode: "off"`
+        // and mitigated by enforcing `SNI == CONNECT host`.
 
         if ext_type == TLS_EXT_SERVER_NAME {
             if found_sni.is_some() {
@@ -475,37 +478,37 @@ mod tests {
     }
 
     #[test]
-    fn rejects_encrypted_client_hello_extension_even_with_outer_sni() {
-        // Synthetic ECH extension payload (type = outer (0x00), dummy cipher/config/enc/payload).
+    fn allows_grease_ech_extension_when_outer_sni_is_present() {
+        // Synthetic GREASE ECH extension payload (type = outer (0x00), dummy cipher/config/enc/payload).
         let ech_payload = [0x00, 0x00, 0x01, 0x00, 0x01, 0xaa, 0x00, 0x02, 0xbb, 0xcc];
 
-        // 1. ClientHello with both valid outer SNI and ECH (0xfe0d) must be rejected.
+        // 1. ClientHello with both valid outer SNI and GREASE ECH (0xfe0d) succeeds and returns the SNI.
         let with_sni_and_ech = build_client_hello_handshake(
             Some("outer.example.com"),
             &[(TLS_EXT_ENCRYPTED_CLIENT_HELLO, &ech_payload)],
         );
-        let err = parse_client_hello_sni(&with_sni_and_ech).unwrap_err();
-        assert!(matches!(err, TlsPeekError::EncryptedClientHelloForbidden));
         assert_eq!(
-            err.to_block_reason(),
-            EgressBlockReason::TlsEncryptedClientHelloForbidden
+            parse_client_hello_sni(&with_sni_and_ech).unwrap(),
+            "outer.example.com"
         );
 
-        // 2. ClientHello with ECH (0xfe0d) and require_sni = false (IP literal target) must also be rejected.
-        let err_no_sni_req =
-            parse_client_hello_sni_with_policy(&with_sni_and_ech, false).unwrap_err();
-        assert!(matches!(
-            err_no_sni_req,
-            TlsPeekError::EncryptedClientHelloForbidden
-        ));
+        // 2. ClientHello with GREASE ECH (0xfe0d) and require_sni = false (IP literal target) succeeds.
+        assert_eq!(
+            parse_client_hello_sni_with_policy(&with_sni_and_ech, false).unwrap(),
+            "outer.example.com"
+        );
 
-        // 3. ClientHello with ECH (0xfe0d) alone (no SNI) must be rejected with EncryptedClientHelloForbidden.
+        // 3. ClientHello with ECH (0xfe0d) alone (no SNI) is still rejected with MissingSni when SNI is required.
         let ech_only =
             build_client_hello_handshake(None, &[(TLS_EXT_ENCRYPTED_CLIENT_HELLO, &ech_payload)]);
         assert!(matches!(
             parse_client_hello_sni(&ech_only),
-            Err(TlsPeekError::EncryptedClientHelloForbidden)
+            Err(TlsPeekError::MissingSni)
         ));
+        assert_eq!(
+            parse_client_hello_sni_with_policy(&ech_only, false).unwrap(),
+            ""
+        );
 
         // 4. Normal ClientHello with SNI and a benign non-ECH extension still succeeds.
         let benign = build_client_hello_handshake(Some("app.example.com"), &[(0x002b, &[0x02, 0x03, 0x04])]);
