@@ -1187,6 +1187,7 @@ pub const fn protocol_name(protocol: Protocol) -> &'static str {
         Protocol::Kubernetes => "kubernetes",
         Protocol::Vnc => "vnc",
         Protocol::Rdp => "rdp",
+        Protocol::RemoteBrowser => "remote_browser",
     }
 }
 

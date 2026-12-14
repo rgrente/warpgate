@@ -95,6 +95,20 @@ impl SessionHandle for WebSessionHandle {
 /// framebuffer deltas but never a resize. Each crate's `ServerMessage` implements this.
 pub trait Sheddable {
     fn is_droppable(&self) -> bool;
+
+    /// Optional payload byte footprint for droppable messages (used when a byte cap is enforced).
+    /// Non-droppable messages are never counted against byte caps.
+    fn droppable_bytes(&self) -> usize {
+        0
+    }
+}
+
+/// Snapshot of an [`Outbox`]'s droppable-message occupancy and cumulative drop counter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutboxStats {
+    pub queued_droppable: usize,
+    pub queued_droppable_bytes: usize,
+    pub dropped_droppable: u64,
 }
 
 /// outbound queue and latest phase
@@ -102,40 +116,83 @@ struct Outbox<M> {
     buffer: VecDeque<M>,
     /// Max retained *droppable* messages; non-droppable ones are never counted or shed.
     shed_cap: usize,
+    /// Optional max retained *droppable* payload bytes; non-droppable ones are never counted or shed.
+    shed_byte_cap: Option<usize>,
+    /// Current count of queued droppable messages in `buffer`.
+    queued_droppable: usize,
+    /// Current total payload bytes of queued droppable messages in `buffer`.
+    queued_droppable_bytes: usize,
+    /// Cumulative number of droppable messages dropped (evicted oldest or rejected oversized).
+    dropped_droppable: u64,
     phase: SessionPhase,
     /// The latest phase is still in `buffer`, not yet delivered
     phase_queued: bool,
 }
 
 impl<M: Sheddable + From<SessionPhase>> Outbox<M> {
-    fn new(initial_capacity: usize, shed_cap: usize) -> Self {
+    fn new(initial_capacity: usize, shed_cap: usize, shed_byte_cap: Option<usize>) -> Self {
         Self {
             buffer: VecDeque::with_capacity(initial_capacity),
             shed_cap,
+            shed_byte_cap,
+            queued_droppable: 0,
+            queued_droppable_bytes: 0,
+            dropped_droppable: 0,
             phase: SessionPhase::Connecting,
             phase_queued: false,
         }
     }
 
-    /// Queue a message, shedding the oldest droppable messages beyond `shed_cap` (never a
-    /// structural one). The buffer stays small, so the scan is over a handful of items.
-    fn enqueue(&mut self, msg: M) {
-        let droppable = msg.is_droppable();
-        self.buffer.push_back(msg);
-        if droppable {
-            while self.buffer.iter().filter(|m| m.is_droppable()).count() > self.shed_cap {
-                let Some(idx) = self.buffer.iter().position(Sheddable::is_droppable) else {
-                    break;
-                };
-                self.buffer.remove(idx);
+    /// Queue a message, evicting the oldest droppable messages whenever `shed_cap` or
+    /// `shed_byte_cap` would be exceeded (never evicting non-droppable structural messages).
+    ///
+    /// Returns `(enqueued, dropped_now)` where `enqueued` is `false` only if a single droppable
+    /// message alone exceeds `shed_byte_cap` (or `shed_cap == 0`) and is shed immediately.
+    fn enqueue(&mut self, msg: M) -> (bool, u64) {
+        if !msg.is_droppable() {
+            self.buffer.push_back(msg);
+            return (true, 0);
+        }
+
+        let msg_bytes = msg.droppable_bytes();
+        if self.shed_cap == 0
+            || self
+                .shed_byte_cap
+                .is_some_and(|byte_cap| msg_bytes > byte_cap)
+        {
+            self.dropped_droppable = self.dropped_droppable.saturating_add(1);
+            return (false, 1);
+        }
+
+        let mut dropped_now = 0u64;
+        while self.queued_droppable >= self.shed_cap
+            || self
+                .shed_byte_cap
+                .is_some_and(|cap| self.queued_droppable_bytes.saturating_add(msg_bytes) > cap)
+        {
+            let Some(idx) = self.buffer.iter().position(Sheddable::is_droppable) else {
+                break;
+            };
+            if let Some(evicted) = self.buffer.remove(idx) {
+                self.queued_droppable = self.queued_droppable.saturating_sub(1);
+                self.queued_droppable_bytes = self
+                    .queued_droppable_bytes
+                    .saturating_sub(evicted.droppable_bytes());
+                self.dropped_droppable = self.dropped_droppable.saturating_add(1);
+                dropped_now = dropped_now.saturating_add(1);
             }
         }
+
+        self.queued_droppable = self.queued_droppable.saturating_add(1);
+        self.queued_droppable_bytes = self.queued_droppable_bytes.saturating_add(msg_bytes);
+        self.buffer.push_back(msg);
+        (true, dropped_now)
     }
 
     fn transition(&mut self, phase: SessionPhase) {
         self.phase = phase.clone();
         self.phase_queued = true;
-        self.enqueue(M::from(phase));
+        let _ = self.enqueue(M::from(phase));
     }
 
     /// Re-send the current phase to a newly attached client, unless it is already
@@ -148,7 +205,17 @@ impl<M: Sheddable + From<SessionPhase>> Outbox<M> {
 
     fn drain(&mut self) -> Vec<M> {
         self.phase_queued = false;
+        self.queued_droppable = 0;
+        self.queued_droppable_bytes = 0;
         self.buffer.drain(..).collect()
+    }
+
+    const fn stats(&self) -> OutboxStats {
+        OutboxStats {
+            queued_droppable: self.queued_droppable,
+            queued_droppable_bytes: self.queued_droppable_bytes,
+            dropped_droppable: self.dropped_droppable,
+        }
     }
 }
 
@@ -171,6 +238,7 @@ pub struct WebSession<M> {
     output_notify: Notify,
 
     is_dead: AtomicBool,
+    disconnect_grace_expired: Arc<AtomicBool>,
     disconnect_timer: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -186,6 +254,31 @@ impl<M: Sheddable + From<SessionPhase>> WebSession<M> {
         initial_capacity: usize,
         shed_cap: usize,
     ) -> Self {
+        Self::new_with_byte_cap(
+            id,
+            user_id,
+            target_name,
+            target_kind,
+            server_handle,
+            cancel,
+            initial_capacity,
+            shed_cap,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_byte_cap(
+        id: UserSessionId,
+        user_id: UserId,
+        target_name: String,
+        target_kind: TargetKind,
+        server_handle: Arc<Mutex<WarpgateServerHandle>>,
+        cancel: CancellationToken,
+        initial_capacity: usize,
+        shed_cap: usize,
+        shed_byte_cap: Option<usize>,
+    ) -> Self {
         Self {
             id,
             user_id,
@@ -193,17 +286,32 @@ impl<M: Sheddable + From<SessionPhase>> WebSession<M> {
             target_kind,
             server_handle,
             cancel,
-            outbox: Mutex::new(Outbox::new(initial_capacity, shed_cap)),
+            outbox: Mutex::new(Outbox::new(initial_capacity, shed_cap, shed_byte_cap)),
             output_notify: Notify::new(),
             is_dead: AtomicBool::new(false),
+            disconnect_grace_expired: Arc::new(AtomicBool::new(false)),
             disconnect_timer: Mutex::new(None),
         }
     }
 
     /// Queue an outbound message and wake any waiting sender.
     pub async fn push(&self, msg: M) {
-        self.outbox.lock().await.enqueue(msg);
-        self.output_notify.notify_waiters();
+        let _ = self.push_counted(msg).await;
+    }
+
+    /// Queue an outbound message, returning how many droppable messages were shed during enqueue
+    /// (oldest evicted or oversized rejected). Updates byte/count accounting atomically.
+    pub async fn push_counted(&self, msg: M) -> u64 {
+        let (enqueued, dropped) = self.outbox.lock().await.enqueue(msg);
+        if enqueued {
+            self.output_notify.notify_waiters();
+        }
+        dropped
+    }
+
+    /// Returns the current droppable queue occupancy and cumulative drop count.
+    pub async fn outbox_stats(&self) -> OutboxStats {
+        self.outbox.lock().await.stats()
     }
 
     pub async fn set_phase(&self, phase: LiveSessionPhase) {
@@ -279,12 +387,32 @@ impl<M: Sheddable + From<SessionPhase>> WebSession<M> {
 
     /// Arm the grace timer that reaps this session if no client attaches in time.
     pub async fn start_disconnect_timer<S: ManagedSession>(&self, registry: ClientManager<S>) {
+        self.start_disconnect_timer_with_grace(registry, DISCONNECT_GRACE)
+            .await;
+    }
+
+    /// Arm a disconnect grace timer with an explicit duration (useful for deterministic tests).
+    pub async fn start_disconnect_timer_with_grace<S: ManagedSession>(
+        &self,
+        registry: ClientManager<S>,
+        grace: Duration,
+    ) {
         let id = self.id;
+        let expired = Arc::clone(&self.disconnect_grace_expired);
         let timer = tokio::spawn(async move {
-            tokio::time::sleep(DISCONNECT_GRACE).await;
+            tokio::time::sleep(grace).await;
+            expired.store(true, Ordering::SeqCst);
             registry.remove_session(id).await;
         });
-        *self.disconnect_timer.lock().await = Some(timer);
+        let mut slot = self.disconnect_timer.lock().await;
+        if let Some(prev) = slot.replace(timer) {
+            prev.abort();
+        }
+    }
+
+    /// Returns `true` if this session was reaped because its disconnect grace timer expired.
+    pub fn is_disconnect_grace_expired(&self) -> bool {
+        self.disconnect_grace_expired.load(Ordering::SeqCst)
     }
 
     pub async fn cancel_disconnect_timer(&self) {
@@ -432,12 +560,45 @@ impl<S: ManagedSession> ClientManager<S> {
             .cloned()
     }
 
+    pub async fn list_user_sessions(&self, user: &FullUserAuthorization) -> Vec<Arc<S>> {
+        self.list_sessions_for_user(user.user_id()).await
+    }
+
+    pub async fn list_sessions_for_user(&self, user_id: UserId) -> Vec<Arc<S>> {
+        self.sessions
+            .lock()
+            .await
+            .values()
+            .filter(|session| session.user_id() == user_id)
+            .cloned()
+            .collect()
+    }
+
+    pub async fn total_sessions(&self) -> usize {
+        self.sessions.lock().await.len()
+    }
+
     pub async fn try_insert(
         &self,
         session: Arc<S>,
         max_per_user: usize,
     ) -> Result<(), WarpgateError> {
+        self.try_insert_with_limits(session, max_per_user, None)
+            .await
+    }
+
+    pub async fn try_insert_with_limits(
+        &self,
+        session: Arc<S>,
+        max_per_user: usize,
+        max_total: Option<usize>,
+    ) -> Result<(), WarpgateError> {
         let mut sessions = self.sessions.lock().await;
+        if let Some(limit) = max_total
+            && sessions.len() >= limit
+        {
+            return Err(WarpgateError::SessionLimitReached);
+        }
         let live = sessions
             .values()
             .filter(|s| s.user_id() == session.user_id())
@@ -473,6 +634,8 @@ pub async fn run_stream_loop<S, M, Fut>(
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     keepalive.tick().await; // consume the immediate first tick
 
+    let cancel = session.cancellation();
+
     loop {
         let notified = session.wait_buffer();
         tokio::pin!(notified);
@@ -491,11 +654,15 @@ pub async fn run_stream_loop<S, M, Fut>(
         if !closed && had_messages && sink.flush().await.is_err() {
             closed = true;
         }
-        if closed || session.is_dead() {
+        if closed || session.is_dead() || cancel.is_cancelled() {
             break;
         }
 
         tokio::select! {
+            biased;
+
+            () = cancel.cancelled() => break,
+
             () = notified.as_mut() => {}
 
             maybe_msg = stream.next() => {
@@ -514,7 +681,12 @@ pub async fn run_stream_loop<S, M, Fut>(
         }
     }
 
-    session.start_disconnect_timer(registry).await;
+    if cancel.is_cancelled() || session.is_dead() {
+        session.cancel_disconnect_timer().await;
+        registry.remove_session(session.id()).await;
+    } else {
+        session.start_disconnect_timer(registry).await;
+    }
 }
 
 #[cfg(test)]
@@ -537,7 +709,7 @@ mod tests {
     }
 
     fn outbox() -> Outbox<TestMessage> {
-        Outbox::new(0, 16)
+        Outbox::new(0, 16, None)
     }
 
     #[test]
@@ -569,5 +741,357 @@ mod tests {
         outbox.replay_phase();
 
         assert_eq!(outbox.drain(), vec![TestMessage(SessionPhase::Connected)]);
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum SizedMessage {
+        Phase(SessionPhase),
+        Frame { id: u64, bytes: usize },
+    }
+
+    impl From<SessionPhase> for SizedMessage {
+        fn from(phase: SessionPhase) -> Self {
+            Self::Phase(phase)
+        }
+    }
+
+    impl Sheddable for SizedMessage {
+        fn is_droppable(&self) -> bool {
+            matches!(self, Self::Frame { .. })
+        }
+
+        fn droppable_bytes(&self) -> usize {
+            match self {
+                Self::Frame { bytes, .. } => *bytes,
+                Self::Phase(_) => 0,
+            }
+        }
+    }
+
+    #[test]
+    fn outbox_evicts_oldest_on_byte_and_count_caps_and_resets_atomically_on_drain() {
+        let mut outbox = Outbox::<SizedMessage>::new(8, 3, Some(100));
+        outbox.transition(SessionPhase::Connected);
+        assert_eq!(outbox.enqueue(SizedMessage::Frame { id: 1, bytes: 40 }), (true, 0));
+        assert_eq!(outbox.enqueue(SizedMessage::Frame { id: 2, bytes: 40 }), (true, 0));
+        // Exceeding 100B evicts oldest frame (id=1), retaining id=2 (40B) + id=3 (50B) = 90B.
+        assert_eq!(outbox.enqueue(SizedMessage::Frame { id: 3, bytes: 50 }), (true, 1));
+        assert_eq!(
+            outbox.stats(),
+            OutboxStats {
+                queued_droppable: 2,
+                queued_droppable_bytes: 90,
+                dropped_droppable: 1,
+            }
+        );
+
+        // Single oversized frame (> 100B) is shed immediately without evicting valid frames.
+        assert_eq!(
+            outbox.enqueue(SizedMessage::Frame { id: 4, bytes: 101 }),
+            (false, 1)
+        );
+        assert_eq!(outbox.stats().queued_droppable, 2);
+        assert_eq!(outbox.stats().queued_droppable_bytes, 90);
+        assert_eq!(outbox.stats().dropped_droppable, 2);
+
+        let drained = outbox.drain();
+        assert_eq!(outbox.stats().queued_droppable, 0);
+        assert_eq!(outbox.stats().queued_droppable_bytes, 0);
+        assert_eq!(
+            drained,
+            vec![
+                SizedMessage::Phase(SessionPhase::Connected),
+                SizedMessage::Frame { id: 2, bytes: 40 },
+                SizedMessage::Frame { id: 3, bytes: 50 },
+            ]
+        );
+    }
+
+    struct TestSession {
+        inner: WebSession<TestMessage>,
+        removed: AtomicBool,
+    }
+
+    impl Deref for TestSession {
+        type Target = WebSession<TestMessage>;
+
+        fn deref(&self) -> &Self::Target {
+            &self.inner
+        }
+    }
+
+    impl ManagedSession for TestSession {
+        fn id(&self) -> UserSessionId {
+            self.inner.id()
+        }
+
+        fn user_id(&self) -> UserId {
+            self.inner.user_id()
+        }
+
+        fn on_removed(&self) {
+            self.removed.store(true, Ordering::SeqCst);
+            self.inner.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn run_stream_loop_exits_and_removes_immediately_on_cancellation() {
+        use poem::listener::{Acceptor, Listener, TcpListener};
+        use poem::web::websocket::WebSocket;
+        use poem::{IntoResponse, Route, Server, handler};
+        use sea_orm::Database;
+        use tokio::sync::oneshot;
+        use uuid::Uuid;
+        use warpgate_common::NodeId;
+        use warpgate_core::rate_limiting::RateLimiterRegistry;
+        use warpgate_core::CachedParameter;
+        use warpgate_db_entities::Parameters::{
+            self, ConfigMigrationValues, set_config_migration_values,
+        };
+        use warpgate_db_migrations::migrate_database;
+
+        set_config_migration_values(ConfigMigrationValues::default());
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        migrate_database(&db).await.unwrap();
+
+        let rate_limiters = Arc::new(Mutex::new(RateLimiterRegistry::new(db.clone())));
+        let policy = Arc::new(CachedParameter::new(db.clone(), |db| {
+            Box::pin(Parameters::Entity::post_quantum_policy(db))
+        }));
+        let state = State::new(&db, &rate_limiters, NodeId(Uuid::new_v4()), policy);
+
+        let cancel = CancellationToken::new();
+        let server_handle = State::register_node_local_user_session(
+            &state,
+            Protocol::RemoteBrowser,
+            UserSessionStateInit {
+                remote_address: None,
+                handle: Box::new(WebSessionHandle(cancel.clone())),
+            },
+        )
+        .await
+        .unwrap();
+        let session_id = server_handle.lock().await.user_session_id();
+
+        let session = Arc::new(TestSession {
+            inner: WebSession::new(
+                session_id,
+                UserId(Uuid::new_v4()),
+                "rbi-target".into(),
+                TargetKind::RemoteBrowser,
+                server_handle,
+                cancel.clone(),
+                8,
+                8,
+            ),
+            removed: AtomicBool::new(false),
+        });
+        let registry: ClientManager<TestSession> = ClientManager::new();
+        registry.try_insert(session.clone(), 4).await.unwrap();
+
+        let (started_tx, started_rx) = oneshot::channel::<()>();
+        let (finished_tx, finished_rx) = oneshot::channel::<()>();
+        let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+        let finished_tx = Arc::new(Mutex::new(Some(finished_tx)));
+
+        let session_for_ws = session.clone();
+        let registry_for_ws = registry.clone();
+
+        #[handler]
+        fn ws_handler(
+            ws: WebSocket,
+            poem::web::Data(ctx): poem::web::Data<&(
+                Arc<TestSession>,
+                ClientManager<TestSession>,
+                Arc<Mutex<Option<oneshot::Sender<()>>>>,
+                Arc<Mutex<Option<oneshot::Sender<()>>>>,
+            )>,
+        ) -> impl IntoResponse {
+            let (session, registry, started_tx, finished_tx) = ctx.clone();
+            ws.on_upgrade(move |socket| async move {
+                if let Some(tx) = started_tx.lock().await.take() {
+                    let _ = tx.send(());
+                }
+                run_stream_loop(
+                    &session,
+                    registry,
+                    socket,
+                    |_| Message::Text("phase".into()),
+                    |_| async {},
+                )
+                .await;
+                if let Some(tx) = finished_tx.lock().await.take() {
+                    let _ = tx.send(());
+                }
+            })
+        }
+
+        let app = Route::new().at(
+            "/ws",
+            poem::EndpointExt::data(
+                ws_handler,
+                (session_for_ws, registry_for_ws, started_tx, finished_tx),
+            ),
+        );
+        let acceptor = TcpListener::bind("127.0.0.1:0")
+            .into_acceptor()
+            .await
+            .unwrap();
+        let addr = *acceptor.local_addr()[0].as_socket_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = Server::new_with_acceptor(acceptor).run(app).await;
+        });
+
+        // Keep client WebSocket open so loop exit can only come from cancellation.
+        let (_client_ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .unwrap();
+        started_rx.await.unwrap();
+
+        let started_at = std::time::Instant::now();
+        cancel.cancel();
+
+        tokio::time::timeout(Duration::from_secs(2), finished_rx)
+            .await
+            .expect("run_stream_loop did not exit promptly on cancellation")
+            .unwrap();
+
+        assert!(
+            started_at.elapsed() < Duration::from_secs(2),
+            "cancellation should bypass the 60s DISCONNECT_GRACE timer"
+        );
+        assert!(session.removed.load(Ordering::SeqCst));
+        assert!(registry.sessions.lock().await.is_empty());
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn run_stream_loop_exits_and_removes_immediately_when_dead() {
+        use poem::listener::{Acceptor, Listener, TcpListener};
+        use poem::web::websocket::WebSocket;
+        use poem::{IntoResponse, Route, Server, handler};
+        use sea_orm::Database;
+        use tokio::sync::oneshot;
+        use uuid::Uuid;
+        use warpgate_common::NodeId;
+        use warpgate_core::CachedParameter;
+        use warpgate_core::rate_limiting::RateLimiterRegistry;
+        use warpgate_db_entities::Parameters::{
+            self, ConfigMigrationValues, set_config_migration_values,
+        };
+        use warpgate_db_migrations::migrate_database;
+
+        set_config_migration_values(ConfigMigrationValues::default());
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        migrate_database(&db).await.unwrap();
+
+        let rate_limiters = Arc::new(Mutex::new(RateLimiterRegistry::new(db.clone())));
+        let policy = Arc::new(CachedParameter::new(db.clone(), |db| {
+            Box::pin(Parameters::Entity::post_quantum_policy(db))
+        }));
+        let state = State::new(&db, &rate_limiters, NodeId(Uuid::new_v4()), policy);
+
+        let cancel = CancellationToken::new();
+        let server_handle = State::register_node_local_user_session(
+            &state,
+            Protocol::RemoteBrowser,
+            UserSessionStateInit {
+                remote_address: None,
+                handle: Box::new(WebSessionHandle(cancel.clone())),
+            },
+        )
+        .await
+        .unwrap();
+        let session_id = server_handle.lock().await.user_session_id();
+
+        let session = Arc::new(TestSession {
+            inner: WebSession::new(
+                session_id,
+                UserId(Uuid::new_v4()),
+                "rbi-target".into(),
+                TargetKind::RemoteBrowser,
+                server_handle,
+                cancel,
+                8,
+                8,
+            ),
+            removed: AtomicBool::new(false),
+        });
+        let registry: ClientManager<TestSession> = ClientManager::new();
+        registry.try_insert(session.clone(), 4).await.unwrap();
+
+        let (started_tx, started_rx) = oneshot::channel::<()>();
+        let (finished_tx, finished_rx) = oneshot::channel::<()>();
+        let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+        let finished_tx = Arc::new(Mutex::new(Some(finished_tx)));
+
+        let session_for_ws = session.clone();
+        let registry_for_ws = registry.clone();
+
+        #[handler]
+        fn ws_handler(
+            ws: WebSocket,
+            poem::web::Data(ctx): poem::web::Data<&(
+                Arc<TestSession>,
+                ClientManager<TestSession>,
+                Arc<Mutex<Option<oneshot::Sender<()>>>>,
+                Arc<Mutex<Option<oneshot::Sender<()>>>>,
+            )>,
+        ) -> impl IntoResponse {
+            let (session, registry, started_tx, finished_tx) = ctx.clone();
+            ws.on_upgrade(move |socket| async move {
+                if let Some(tx) = started_tx.lock().await.take() {
+                    let _ = tx.send(());
+                }
+                run_stream_loop(
+                    &session,
+                    registry,
+                    socket,
+                    |_| Message::Text("phase".into()),
+                    |_| async {},
+                )
+                .await;
+                if let Some(tx) = finished_tx.lock().await.take() {
+                    let _ = tx.send(());
+                }
+            })
+        }
+
+        let app = Route::new().at(
+            "/ws",
+            poem::EndpointExt::data(
+                ws_handler,
+                (session_for_ws, registry_for_ws, started_tx, finished_tx),
+            ),
+        );
+        let acceptor = TcpListener::bind("127.0.0.1:0")
+            .into_acceptor()
+            .await
+            .unwrap();
+        let addr = *acceptor.local_addr()[0].as_socket_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = Server::new_with_acceptor(acceptor).run(app).await;
+        });
+
+        let (_client_ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .unwrap();
+        started_rx.await.unwrap();
+
+        // Mark session dead without cancelling the token first.
+        session.end(CloseReason::Disconnected, None).await;
+
+        tokio::time::timeout(Duration::from_secs(2), finished_rx)
+            .await
+            .expect("run_stream_loop did not exit promptly when session ended")
+            .unwrap();
+
+        assert!(session.disconnect_timer.lock().await.is_none());
+        assert!(session.removed.load(Ordering::SeqCst));
+        assert!(registry.sessions.lock().await.is_empty());
+
+        server_task.abort();
     }
 }

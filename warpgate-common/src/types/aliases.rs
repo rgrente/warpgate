@@ -211,6 +211,7 @@ pub enum Protocol {
     Kubernetes,
     Vnc,
     Rdp,
+    RemoteBrowser,
 }
 
 impl Protocol {
@@ -227,6 +228,7 @@ impl Protocol {
             Self::Kubernetes => "Kubernetes",
             Self::Vnc => "VNC",
             Self::Rdp => "RDP",
+            Self::RemoteBrowser => "RemoteBrowser",
         }
     }
 }

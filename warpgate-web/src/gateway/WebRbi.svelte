@@ -1,0 +1,995 @@
+<script lang="ts">
+    import {
+        faArrowLeft,
+        faArrowRight,
+        faCompress,
+        faExpand,
+        faRotateRight,
+        faShieldHalved,
+        faTimes,
+        faWarning,
+    } from '@fortawesome/free-solid-svg-icons'
+    import { Alert, Button } from '@sveltestrap/sveltestrap'
+    import { stringifyError } from 'common/errors'
+    import { handleReauthError } from 'common/reauth'
+    import WebClientStatus from 'common/WebClientStatus.svelte'
+    import { debounceTime, distinctUntilChanged, Subject } from 'rxjs'
+    import { onDestroy, onMount } from 'svelte'
+    import Fa from 'svelte-fa'
+    import { loadTheme } from 'theme'
+    import { api, ResponseError, type WebClientSessionInfo } from './lib/api'
+    import {
+        ReconnectingWebSocket,
+        SocketState,
+    } from './lib/ReconnectingWebSocket.svelte'
+    import type { SessionPhase } from './lib/webClientSession'
+
+    interface Props {
+        params: { sessionId?: string; targetId?: string }
+    }
+    let { params }: Props = $props()
+
+    type TransferChannel = 'download' | 'upload' | 'clipboard' | 'print'
+
+    type RbiServerMessage =
+        | ({ type: 'phase' } & SessionPhase)
+        | {
+              type: 'frame'
+              data: string
+              width: number
+              height: number
+              seq: number
+              format?: 'jpeg' | 'webp'
+          }
+        | { type: 'resize_ack'; width: number; height: number }
+        | { type: 'transfer_blocked'; channel: TransferChannel }
+        | {
+              type: 'navigation_state'
+              url: string
+              can_go_back: boolean
+              can_go_forward: boolean
+          }
+        | { type: 'cursor_changed'; cursor: string }
+        | { type: 'error'; message: string }
+
+    interface TransferToast {
+        id: number
+        channel: TransferChannel
+        text: string
+    }
+
+    interface ErrorToast {
+        id: number
+        text: string
+    }
+
+    // svelte-ignore state_referenced_locally
+    let sessionId = $state(params.sessionId)
+
+    let rootElement: HTMLDivElement | undefined = $state()
+    let viewportArea: HTMLDivElement | undefined = $state()
+    let canvas: HTMLCanvasElement | undefined = $state()
+    let urlInputElement: HTMLInputElement | undefined = $state()
+    let ctx: CanvasRenderingContext2D | null = null
+
+    let painted = $state(false)
+    let isFullscreen = $state(false)
+    let phase = $state<SessionPhase | null>(null)
+    let notice: string | null = $state(null)
+    let sessionNotFound = $state(false)
+    let opening = $state(false)
+    let sessionInfo = $state<WebClientSessionInfo | null>(null)
+    let viewportWidth = $state(1280)
+    let viewportHeight = $state(720)
+    let currentUrl = $state('')
+    let urlInput = $state('')
+    let urlInputFocused = $state(false)
+    let canGoBack = $state(false)
+    let canGoForward = $state(false)
+    let remoteCursor = $state('default')
+    let transferToast: TransferToast | null = $state(null)
+    let toastTimer: ReturnType<typeof setTimeout> | null = null
+    let errorToast: ErrorToast | null = $state(null)
+    let errorToastTimer: ReturnType<typeof setTimeout> | null = null
+    let nextToastId = 1
+    const suppressedKeys = new Set<string>()
+
+    let ws = $state<ReconnectingWebSocket | undefined>()
+    let latestFrame: {
+        rawBytes?: Uint8Array<ArrayBuffer>
+        data?: string
+        width: number
+        height: number
+        format: 'jpeg' | 'webp'
+        seq: number
+    } | null = null
+    let renderingFrame = false
+    let pendingPointer: { x: number; y: number; modifiers: number } | null =
+        null
+    let pendingWheel: {
+        x: number
+        y: number
+        delta_x: number
+        delta_y: number
+        modifiers: number
+    } | null = null
+    let rafHandle: number | null = null
+    let pingTimer: ReturnType<typeof setInterval> | null = null
+
+    const connected = $derived(
+        phase?.phase === 'connected' && ws?.state === SocketState.Connected,
+    )
+    const isClosedOrRevoked = $derived(
+        sessionNotFound || phase?.phase === 'closed',
+    )
+
+    function send(msg: unknown) {
+        if (!connected) {
+            return
+        }
+        ws?.send(JSON.stringify(msg))
+    }
+
+    function transferBlockedLabel(channel: TransferChannel): string {
+        switch (channel) {
+            case 'download':
+                return 'File download blocked by session transfer policy.'
+            case 'upload':
+                return 'File upload blocked by session transfer policy.'
+            case 'clipboard':
+                return 'Clipboard access blocked by session transfer policy.'
+            case 'print':
+                return 'Printing blocked by session transfer policy.'
+        }
+    }
+
+    function showTransferBlockedToast(channel: TransferChannel) {
+        if (toastTimer) {
+            clearTimeout(toastTimer)
+        }
+        transferToast = {
+            id: nextToastId++,
+            channel,
+            text: transferBlockedLabel(channel),
+        }
+        toastTimer = setTimeout(() => {
+            transferToast = null
+            toastTimer = null
+        }, 4500)
+    }
+
+    function dismissToast() {
+        if (toastTimer) {
+            clearTimeout(toastTimer)
+            toastTimer = null
+        }
+        transferToast = null
+    }
+
+    function showErrorToast(message: string) {
+        if (errorToastTimer) {
+            clearTimeout(errorToastTimer)
+        }
+        errorToast = {
+            id: nextToastId++,
+            text: message,
+        }
+        errorToastTimer = setTimeout(() => {
+            errorToast = null
+            errorToastTimer = null
+        }, 6000)
+    }
+
+    function dismissErrorToast() {
+        if (errorToastTimer) {
+            clearTimeout(errorToastTimer)
+            errorToastTimer = null
+        }
+        errorToast = null
+    }
+
+    function viewportSize(): { width: number; height: number } | null {
+        const width = Math.floor(viewportArea?.clientWidth ?? window.innerWidth)
+        const height = Math.floor(
+            viewportArea?.clientHeight ?? window.innerHeight,
+        )
+        if (width < 1 || height < 1) {
+            return null
+        }
+        return { width, height }
+    }
+
+    interface ViewportSize {
+        width: number
+        height: number
+    }
+
+    const resizeRequests = new Subject<ViewportSize>()
+
+    function sendResize(size: ViewportSize) {
+        send({ type: 'resize', width: size.width, height: size.height })
+    }
+
+    const resizeSubscription = resizeRequests
+        .pipe(
+            debounceTime(250),
+            distinctUntilChanged(
+                (a, b) => a.width === b.width && a.height === b.height,
+            ),
+        )
+        .subscribe(sendResize)
+
+    function startStream() {
+        if (!sessionId) {
+            return
+        }
+        const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:'
+        ws = new ReconnectingWebSocket({
+            url: `${wsProto}//${location.host}/@warpgate/api/web-rbi/sessions/${sessionId}/stream`,
+            onOpen: () => {
+                if (pingTimer) {
+                    clearInterval(pingTimer)
+                }
+                pingTimer = setInterval(() => {
+                    if (ws?.state === SocketState.Connected) {
+                        ws.send(
+                            JSON.stringify({ type: 'ping', ts: Date.now() }),
+                        )
+                    }
+                }, 25000)
+            },
+            onMessage: onWsMessage,
+        })
+        ws.connect()
+    }
+
+    function onWsMessage(data: string | ArrayBuffer) {
+        if (!ws) {
+            return
+        }
+        if (data instanceof ArrayBuffer) {
+            if (data.byteLength < 18) {
+                return
+            }
+            const view = new DataView(data)
+            // Verify magic "WRBI" (0x57, 0x52, 0x42, 0x49) and protocol version 1
+            if (
+                view.getUint8(0) !== 0x57 ||
+                view.getUint8(1) !== 0x52 ||
+                view.getUint8(2) !== 0x42 ||
+                view.getUint8(3) !== 0x49 ||
+                view.getUint8(4) !== 1
+            ) {
+                return
+            }
+            const formatByte = view.getUint8(5)
+            if (formatByte !== 0 && formatByte !== 1) {
+                return
+            }
+            const format: 'jpeg' | 'webp' = formatByte === 1 ? 'webp' : 'jpeg'
+            const width = view.getUint16(6, false)
+            const height = view.getUint16(8, false)
+            if (width === 0 || height === 0) {
+                return
+            }
+            const seq = Number(view.getBigUint64(10, false))
+            const rawBytes = new Uint8Array(data, 18)
+            // Keep only the latest unrendered frame (drop-oldest on client side too)
+            latestFrame = { rawBytes, width, height, format, seq }
+            return
+        }
+        if (typeof data !== 'string') {
+            return
+        }
+        let msg: RbiServerMessage
+        try {
+            msg = JSON.parse(data) as RbiServerMessage
+        } catch {
+            return
+        }
+        switch (msg.type) {
+            case 'phase':
+                phase = msg
+                if (msg.phase === 'connected') {
+                    const size = viewportSize()
+                    if (size) {
+                        sendResize(size)
+                    }
+                }
+                if (msg.phase === 'closed') {
+                    pendingPointer = null
+                    pendingWheel = null
+                    ws.close()
+                }
+                break
+            case 'frame':
+                if (msg.width <= 0 || msg.height <= 0) {
+                    break
+                }
+                // Keep only the latest unrendered frame (drop-oldest on client side too)
+                latestFrame = {
+                    data: msg.data,
+                    width: msg.width,
+                    height: msg.height,
+                    format: msg.format ?? 'jpeg',
+                    seq: msg.seq,
+                }
+                break
+            case 'resize_ack':
+                viewportWidth = msg.width
+                viewportHeight = msg.height
+                if (canvas) {
+                    canvas.width = msg.width
+                    canvas.height = msg.height
+                }
+                break
+            case 'transfer_blocked':
+                showTransferBlockedToast(msg.channel)
+                break
+            case 'navigation_state':
+                currentUrl = msg.url
+                if (!urlInputFocused) {
+                    urlInput = msg.url
+                }
+                canGoBack = msg.can_go_back
+                canGoForward = msg.can_go_forward
+                dismissErrorToast()
+                break
+            case 'cursor_changed':
+                remoteCursor = msg.cursor || 'default'
+                break
+            case 'error':
+                showErrorToast(msg.message)
+                break
+        }
+    }
+
+    async function paintLatestFrame() {
+        if (renderingFrame || !latestFrame || !canvas || !ctx) {
+            return
+        }
+        const frame = latestFrame
+        latestFrame = null
+        renderingFrame = true
+        try {
+            if (frame.rawBytes) {
+                const mime =
+                    frame.format === 'webp' ? 'image/webp' : 'image/jpeg'
+                const blob = new Blob([frame.rawBytes], { type: mime })
+                const bitmap = await createImageBitmap(blob)
+                try {
+                    if (!canvas || !ctx) {
+                        return
+                    }
+                    if (
+                        canvas.width !== frame.width ||
+                        canvas.height !== frame.height
+                    ) {
+                        canvas.width = frame.width
+                        canvas.height = frame.height
+                    }
+                    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
+                    painted = true
+                } finally {
+                    bitmap.close()
+                }
+            } else if (frame.data !== undefined) {
+                const mime =
+                    frame.format === 'webp' ? 'image/webp' : 'image/jpeg'
+                const img = new Image()
+                await new Promise<void>((resolve, reject) => {
+                    img.onload = () => resolve()
+                    img.onerror = () => reject(new Error('Frame decode failed'))
+                    img.src = `data:${mime};base64,${frame.data}`
+                })
+                if (!canvas || !ctx) {
+                    return
+                }
+                if (
+                    canvas.width !== frame.width ||
+                    canvas.height !== frame.height
+                ) {
+                    canvas.width = frame.width
+                    canvas.height = frame.height
+                }
+                ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
+                painted = true
+            }
+        } catch {
+            // Skip corrupted frame and wait for the next live frame
+        } finally {
+            renderingFrame = false
+        }
+    }
+
+    function tick() {
+        if (latestFrame && !renderingFrame) {
+            void paintLatestFrame()
+        }
+        if (pendingPointer) {
+            send({ type: 'mouse_move', ...pendingPointer })
+            pendingPointer = null
+        }
+        if (pendingWheel) {
+            send({ type: 'wheel', ...pendingWheel })
+            pendingWheel = null
+        }
+        rafHandle = requestAnimationFrame(tick)
+    }
+
+    function cdpModifiers(e: MouseEvent | KeyboardEvent): number {
+        let m = 0
+        if (e.altKey) m |= 1
+        if (e.ctrlKey) m |= 2
+        if (e.metaKey) m |= 4
+        if (e.shiftKey) m |= 8
+        return m
+    }
+
+    function mouseButtonName(
+        button: number,
+    ): 'left' | 'middle' | 'right' | 'back' | 'forward' | 'none' {
+        switch (button) {
+            case 0:
+                return 'left'
+            case 1:
+                return 'middle'
+            case 2:
+                return 'right'
+            case 3:
+                return 'back'
+            case 4:
+                return 'forward'
+            default:
+                return 'none'
+        }
+    }
+
+    function canvasCoords(e: MouseEvent): { x: number; y: number } {
+        if (!canvas) {
+            return { x: 0, y: 0 }
+        }
+        const rect = canvas.getBoundingClientRect()
+        if (rect.width <= 0 || rect.height <= 0) {
+            return { x: 0, y: 0 }
+        }
+        const x = ((e.clientX - rect.left) * canvas.width) / rect.width
+        const y = ((e.clientY - rect.top) * canvas.height) / rect.height
+        return {
+            x: Math.max(0, Math.min(canvas.width, Math.round(x))),
+            y: Math.max(0, Math.min(canvas.height, Math.round(y))),
+        }
+    }
+
+    function onMouseMove(e: MouseEvent) {
+        if (!connected) {
+            return
+        }
+        const { x, y } = canvasCoords(e)
+        pendingPointer = { x, y, modifiers: cdpModifiers(e) }
+    }
+
+    function onMouseButton(e: MouseEvent, pressed: boolean) {
+        if (!connected) {
+            return
+        }
+        if (pressed) {
+            canvas?.focus()
+        }
+        e.preventDefault()
+        const { x, y } = canvasCoords(e)
+        pendingPointer = null
+        send({
+            type: 'mouse_button',
+            x,
+            y,
+            button: mouseButtonName(e.button),
+            pressed,
+            click_count: Math.min(255, Math.max(1, e.detail || 1)),
+            modifiers: cdpModifiers(e),
+        })
+    }
+
+    function onWheel(e: WheelEvent) {
+        if (!connected) {
+            return
+        }
+        e.preventDefault()
+        const { x, y } = canvasCoords(e)
+        const modifiers = cdpModifiers(e)
+        if (pendingWheel) {
+            pendingWheel.x = x
+            pendingWheel.y = y
+            pendingWheel.delta_x += e.deltaX
+            pendingWheel.delta_y += e.deltaY
+            pendingWheel.modifiers = modifiers
+        } else {
+            pendingWheel = {
+                x,
+                y,
+                delta_x: e.deltaX,
+                delta_y: e.deltaY,
+                modifiers,
+            }
+        }
+    }
+
+    function isLocalControlElement(el: EventTarget | null): boolean {
+        if (
+            el instanceof HTMLInputElement ||
+            el instanceof HTMLTextAreaElement ||
+            el instanceof HTMLButtonElement
+        ) {
+            return true
+        }
+        if (el instanceof Element) {
+            return el.closest('input, textarea, button') !== null
+        }
+        return false
+    }
+
+    function isLocalControlFocused(target: EventTarget | null): boolean {
+        return (
+            isLocalControlElement(target) ||
+            isLocalControlElement(document.activeElement)
+        )
+    }
+
+    function goBack() {
+        send({ type: 'go_back' })
+    }
+
+    function goForward() {
+        send({ type: 'go_forward' })
+    }
+
+    function reloadPage() {
+        send({ type: 'reload' })
+    }
+
+    function submitUrl(e: SubmitEvent) {
+        e.preventDefault()
+        const trimmed = urlInput.trim()
+        if (!trimmed) {
+            return
+        }
+        dismissErrorToast()
+        send({ type: 'navigate', url: trimmed })
+        urlInputElement?.blur()
+        canvas?.focus()
+    }
+
+    function onKey(e: KeyboardEvent, down: boolean) {
+        const keyId = e.code || e.key
+        if (!connected) {
+            if (!down) {
+                suppressedKeys.delete(keyId)
+            }
+            return
+        }
+        if (down) {
+            if (isLocalControlFocused(e.target)) {
+                suppressedKeys.add(keyId)
+                return
+            }
+            // Let Ctrl+V / Cmd+V trigger the browser's native paste event so onPaste can send clipboard_paste.
+            if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
+                suppressedKeys.add(keyId)
+                return
+            }
+        } else {
+            if (
+                suppressedKeys.delete(keyId) ||
+                isLocalControlFocused(e.target)
+            ) {
+                return
+            }
+            if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'v') {
+                return
+            }
+        }
+        e.preventDefault()
+        const text = down && e.key.length === 1 && !e.ctrlKey && !e.metaKey
+            ? e.key
+            : undefined
+        send({
+            type: 'key',
+            event_type: down ? 'key_down' : 'key_up',
+            key: e.key,
+            code: e.code,
+            text,
+            windows_virtual_key_code: e.keyCode || undefined,
+            modifiers: cdpModifiers(e),
+        })
+    }
+
+    function onPaste(e: ClipboardEvent) {
+        if (!connected || isLocalControlFocused(e.target)) {
+            return
+        }
+        const text = e.clipboardData?.getData('text/plain')
+        if (!text) {
+            return
+        }
+        e.preventDefault()
+        send({
+            type: 'clipboard_paste',
+            text,
+        })
+    }
+
+    function toggleFullscreen() {
+        if (document.fullscreenElement) {
+            void document.exitFullscreen()
+        } else {
+            void rootElement?.requestFullscreen()
+        }
+    }
+
+    async function disconnect() {
+        pendingPointer = null
+        pendingWheel = null
+        ws?.close()
+        if (sessionId) {
+            try {
+                await api.deleteWebRbiSession({ sessionId })
+            } catch {
+                // ignore
+            }
+        }
+        window.close()
+        location.href = '/@warpgate/#/'
+    }
+
+    async function startSession(targetId: string): Promise<void> {
+        const size = viewportSize()
+        const { sessionId: id } = await api.createWebRbiSession({
+            createWebRbiSessionBody: {
+                targetId,
+                width: size?.width,
+                height: size?.height,
+            },
+        })
+        sessionId = id
+        history.replaceState(history.state, '', `#/web-rbi/${id}`)
+    }
+
+    let resizeObserver: ResizeObserver | undefined
+
+    onMount(async () => {
+        if (canvas) {
+            canvas.width = viewportWidth
+            canvas.height = viewportHeight
+            ctx =
+                canvas.getContext('2d', { alpha: false, desynchronized: true }) ??
+                canvas.getContext('2d')
+        }
+        if (viewportArea) {
+            resizeObserver = new ResizeObserver(() => {
+                const size = viewportSize()
+                if (size) {
+                    resizeRequests.next(size)
+                }
+            })
+            resizeObserver.observe(viewportArea)
+        }
+        rafHandle = requestAnimationFrame(tick)
+        try {
+            if (!sessionId && params.targetId) {
+                opening = true
+                try {
+                    await startSession(params.targetId)
+                } finally {
+                    opening = false
+                }
+            }
+            if (!sessionId) {
+                sessionNotFound = true
+                return
+            }
+            sessionInfo = await api.getWebRbiSession({ sessionId })
+        } catch (e) {
+            if (await handleReauthError(e)) {
+                return
+            }
+            notice = await stringifyError(e)
+            if (e instanceof ResponseError && e.response.status === 404) {
+                sessionNotFound = true
+            }
+            return
+        }
+        startStream()
+    })
+
+    const originalTitle = document.title
+    $effect(() => {
+        const targetName = sessionInfo?.targetName
+        if (targetName) {
+            document.title = `${targetName} (Remote Browser) - ${originalTitle}`
+        }
+    })
+
+    onDestroy(() => {
+        pendingPointer = null
+        pendingWheel = null
+        ws?.close()
+        resizeObserver?.disconnect()
+        resizeSubscription.unsubscribe()
+        if (rafHandle !== null) {
+            cancelAnimationFrame(rafHandle)
+        }
+        if (pingTimer !== null) {
+            clearInterval(pingTimer)
+        }
+        if (toastTimer !== null) {
+            clearTimeout(toastTimer)
+        }
+        if (errorToastTimer !== null) {
+            clearTimeout(errorToastTimer)
+        }
+    })
+
+    loadTheme('dark')
+</script>
+
+<svelte:window
+    onkeydown={e => onKey(e, true)}
+    onkeyup={e => onKey(e, false)}
+    onblur={() => suppressedKeys.clear()}
+    onpaste={onPaste}
+/>
+<svelte:document
+    onfullscreenchange={() => (isFullscreen = !!document.fullscreenElement)}
+/>
+
+<div class="rbi-web-client d-flex flex-column" bind:this={rootElement}>
+    <div class="toolbar d-flex align-items-center gap-2 p-2">
+        <span class="badge bg-secondary d-flex align-items-center gap-1">
+            <Fa icon={faShieldHalved} fw />
+            Isolated Browser
+        </span>
+        <span class="text-muted small text-truncate target-name">
+            {sessionInfo?.targetName ?? ''}
+        </span>
+        <div class="nav-controls d-flex align-items-center gap-1">
+            <button
+                type="button"
+                class="btn btn-sm btn-link nav-btn"
+                title="Back"
+                aria-label="Back"
+                disabled={!connected || !canGoBack}
+                onclick={goBack}
+            >
+                <Fa icon={faArrowLeft} fw />
+            </button>
+            <button
+                type="button"
+                class="btn btn-sm btn-link nav-btn"
+                title="Forward"
+                aria-label="Forward"
+                disabled={!connected || !canGoForward}
+                onclick={goForward}
+            >
+                <Fa icon={faArrowRight} fw />
+            </button>
+            <button
+                type="button"
+                class="btn btn-sm btn-link nav-btn"
+                title="Reload"
+                aria-label="Reload"
+                disabled={!connected}
+                onclick={reloadPage}
+            >
+                <Fa icon={faRotateRight} fw />
+            </button>
+        </div>
+        <form class="url-bar-form flex-grow-1 me-auto" onsubmit={submitUrl}>
+            <input
+                bind:this={urlInputElement}
+                bind:value={urlInput}
+                type="url"
+                class="form-control form-control-sm url-input"
+                placeholder="https://..."
+                aria-label="URL"
+                disabled={!connected}
+                onfocus={() => {
+                    urlInputFocused = true
+                }}
+                onblur={() => {
+                    urlInputFocused = false
+                    urlInput = currentUrl
+                }}
+                onkeydown={e => {
+                    if (e.key === 'Escape') {
+                        urlInput = currentUrl
+                        urlInputElement?.blur()
+                        canvas?.focus()
+                    }
+                }}
+            >
+        </form>
+        {#if !opening}
+            <div class="me-3">
+                <WebClientStatus
+                    {phase}
+                    socket={ws}
+                    {sessionNotFound}
+                    {notice}
+                />
+            </div>
+        {/if}
+        <button
+            type="button"
+            class="btn btn-link"
+            title={isFullscreen ? 'Exit fullscreen' : 'Fullscreen'}
+            onclick={toggleFullscreen}
+        >
+            <Fa icon={isFullscreen ? faCompress : faExpand} fw />
+        </button>
+        <Button color="danger" size="sm" onclick={disconnect}>
+            Disconnect
+        </Button>
+    </div>
+
+    {#if errorToast || transferToast}
+        <div class="transfer-toast-container d-flex flex-column gap-2">
+            {#if errorToast}
+                <div role="alert" aria-live="assertive">
+                    <Alert
+                        color="danger"
+                        class="d-flex align-items-center gap-2 mb-0 shadow"
+                    >
+                        <Fa icon={faWarning} fw />
+                        <span class="flex-grow-1">{errorToast.text}</span>
+                        <button
+                            type="button"
+                            class="btn btn-sm btn-link text-reset p-0"
+                            aria-label="Dismiss error"
+                            onclick={dismissErrorToast}
+                        >
+                            <Fa icon={faTimes} fw />
+                        </button>
+                    </Alert>
+                </div>
+            {/if}
+            {#if transferToast}
+                <div role="status" aria-live="polite">
+                    <Alert
+                        color="warning"
+                        class="d-flex align-items-center gap-2 mb-0 shadow"
+                    >
+                        <Fa icon={faShieldHalved} fw />
+                        <span class="flex-grow-1">{transferToast.text}</span>
+                        <button
+                            type="button"
+                            class="btn btn-sm btn-link text-reset p-0"
+                            aria-label="Dismiss notification"
+                            onclick={dismissToast}
+                        >
+                            <Fa icon={faTimes} fw />
+                        </button>
+                    </Alert>
+                </div>
+            {/if}
+        </div>
+    {/if}
+
+    <div
+        bind:this={viewportArea}
+        class="viewport-area flex-grow-1 d-flex align-items-center justify-content-center position-relative"
+    >
+        {#if isClosedOrRevoked}
+            <div class="closed-overlay text-center p-4">
+                <h5 class="mb-2">Remote browser session ended</h5>
+                <p class="text-muted mb-3">
+                    {#if notice}
+                        {notice}
+                    {:else if sessionNotFound}
+                        This session was not found, expired, or was revoked.
+                    {:else}
+                        The isolated browser session has been closed or revoked.
+                    {/if}
+                </p>
+                <a class="btn btn-primary btn-sm" href="/@warpgate/#/">
+                    Return to targets
+                </a>
+            </div>
+        {:else}
+            <canvas
+                bind:this={canvas}
+                class:painted
+                style:cursor={remoteCursor}
+                tabindex="0"
+                onmousemove={onMouseMove}
+                onmousedown={e => onMouseButton(e, true)}
+                onmouseup={e => onMouseButton(e, false)}
+                onwheel={onWheel}
+                oncontextmenu={e => e.preventDefault()}
+            ></canvas>
+        {/if}
+    </div>
+</div>
+
+<style lang="scss">
+    :global(body) {
+        margin: 0;
+        overflow: hidden;
+    }
+
+    .rbi-web-client {
+        height: 100vh;
+        background: black;
+        position: relative;
+    }
+
+    .toolbar {
+        flex-shrink: 0;
+        margin: 10px;
+        background: black;
+        border-radius: 10px;
+    }
+
+    .target-name {
+        max-width: 180px;
+    }
+
+    .nav-btn {
+        color: #dee2e6;
+        padding: 0.2rem 0.4rem;
+
+        &:disabled {
+            opacity: 0.35;
+        }
+    }
+
+    .url-bar-form {
+        min-width: 180px;
+        max-width: 640px;
+    }
+
+    .url-input {
+        background: rgba(255, 255, 255, 0.08);
+        border-color: rgba(255, 255, 255, 0.18);
+        color: #f8f9fa;
+
+        &:focus {
+            background: rgba(255, 255, 255, 0.14);
+            border-color: rgba(255, 255, 255, 0.4);
+            color: #ffffff;
+            box-shadow: none;
+        }
+
+        &::placeholder {
+            color: rgba(255, 255, 255, 0.4);
+        }
+    }
+
+    .transfer-toast-container {
+        position: fixed;
+        top: 68px;
+        right: 20px;
+        z-index: 1050;
+        max-width: 420px;
+    }
+
+    .viewport-area {
+        overflow: auto;
+    }
+
+    .closed-overlay {
+        color: #f8f9fa;
+        max-width: 460px;
+    }
+
+    canvas {
+        max-width: 100%;
+        max-height: 100%;
+        outline: none;
+        opacity: 0;
+        transition: opacity 0.35s ease-in-out;
+
+        &.painted {
+            opacity: 1;
+        }
+    }
+</style>

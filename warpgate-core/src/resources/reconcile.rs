@@ -80,6 +80,9 @@ pub struct Applied {
     pub role_assignments: Vec<RoleAssignmentChange>,
     /// Sessions that deleted targets had admitted, for the caller to close
     pub admitted: AdmittedSessions,
+    /// RemoteBrowser targets updated or deleted, whose open sessions must be
+    /// closed so target-policy changes take effect immediately
+    pub revoked_remote_browser_targets: Vec<TargetId>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -131,6 +134,7 @@ pub async fn apply<C: ConnectionTrait + TransactionTrait>(
                 entries: vec![],
                 role_assignments: vec![],
                 admitted: AdmittedSessions(vec![]),
+                revoked_remote_browser_targets: vec![],
             });
         }
         return Err(ApplyError::Stale);
@@ -144,6 +148,7 @@ pub async fn apply<C: ConnectionTrait + TransactionTrait>(
     };
     let mut entries = Vec::new();
     let mut role_assignments = Vec::new();
+    let mut revoked_remote_browser_targets = Vec::new();
     let (targets, others): (Vec<&Change>, Vec<&Change>) = confirmed
         .changes
         .iter()
@@ -175,10 +180,19 @@ pub async fn apply<C: ConnectionTrait + TransactionTrait>(
             Resource::SshClientKey(manifest) => {
                 write.client_key(manifest, secrets).await.map(untyped)
             }
-            Resource::Target(manifest) => write
-                .target(manifest, &ids, &mut role_assignments)
-                .await
-                .map(untyped),
+            Resource::Target(manifest) => {
+                let written = write
+                    .target(manifest, &ids, &mut role_assignments)
+                    .await
+                    .map(untyped);
+                if id.is_some()
+                    && matches!(manifest.spec.options, TargetOptions::RemoteBrowser(_))
+                    && let Ok((target_id, _)) = &written
+                {
+                    revoked_remote_browser_targets.push(TargetId(*target_id));
+                }
+                written
+            }
         };
         let (id, entry) = result.map_err(|source| ApplyError::Resource {
             kind: change.kind(),
@@ -199,14 +213,17 @@ pub async fn apply<C: ConnectionTrait + TransactionTrait>(
             continue;
         };
         let deleted = match kind {
-            ResourceKind::Target => {
-                let deleted = targets::delete(&txn, actor, TargetId(*id)).await;
-                let deleted = deleted.map(|(target, sessions)| {
+            ResourceKind::Target => match targets::delete(&txn, actor, TargetId(*id)).await {
+                Ok((target, sessions)) => {
                     admitted.extend(sessions.0);
-                    target
-                });
-                entry_of(&txn, deleted).await
-            }
+                    let (row, entry) = target.deferred(&txn).await;
+                    if row.kind == Target::TargetKind::RemoteBrowser {
+                        revoked_remote_browser_targets.push(row.id);
+                    }
+                    Ok(entry)
+                }
+                Err(err) => Err(err),
+            },
             ResourceKind::SshClientKey => {
                 let deleted = ssh_client_keys::delete(&txn, actor, SshClientKeyId(*id)).await;
                 entry_of(&txn, deleted).await
@@ -231,6 +248,7 @@ pub async fn apply<C: ConnectionTrait + TransactionTrait>(
         entries,
         role_assignments,
         admitted: AdmittedSessions(admitted),
+        revoked_remote_browser_targets,
     })
 }
 
@@ -892,5 +910,46 @@ mod tests {
         let roles = Role::Entity::find().all(&db).await.unwrap();
         assert_eq!(roles.len(), 1, "dba must not have been created");
         assert_eq!(roles[0].provider, None);
+    }
+
+    #[tokio::test]
+    async fn remote_browser_updates_and_deletes_track_revoked_targets() {
+        let db = db().await;
+        let initial = resources(
+            "apiVersion: warpgate/v1\nkind: Target\nmetadata: {name: rbi}\n\
+             spec: {options: {remote_browser: {url: 'https://app.example.com'}}}\n---\n\
+             apiVersion: warpgate/v1\nkind: Target\nmetadata: {name: box}\n\
+             spec: {options: {ssh: {host: h}}}\n",
+        );
+        let first = plan_against(&db, &initial).await;
+        let applied = apply(&db, GITOPS, &initial, &first, &Keys).await.unwrap();
+        assert!(
+            applied.revoked_remote_browser_targets.is_empty(),
+            "creates should not revoke sessions"
+        );
+
+        let rbi_row = Target::Entity::find()
+            .filter(Target::Column::Name.eq("rbi"))
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let updated = resources(
+            "apiVersion: warpgate/v1\nkind: Target\nmetadata: {name: rbi}\n\
+             spec: {options: {remote_browser: {url: 'https://app.example.com', allow_private_egress: true}}}\n---\n\
+             apiVersion: warpgate/v1\nkind: Target\nmetadata: {name: box}\n\
+             spec: {options: {ssh: {host: h2}}}\n",
+        );
+        let update_plan = plan_against(&db, &updated).await;
+        let applied = apply(&db, GITOPS, &updated, &update_plan, &Keys)
+            .await
+            .unwrap();
+        assert_eq!(applied.revoked_remote_browser_targets, vec![rbi_row.id]);
+
+        let current = load_current(&db).await.unwrap();
+        let delete_plan = plan(GITOPS, &[], &current, Prune::Force);
+        let applied = apply(&db, GITOPS, &[], &delete_plan, &Keys).await.unwrap();
+        assert_eq!(applied.revoked_remote_browser_targets, vec![rbi_row.id]);
     }
 }

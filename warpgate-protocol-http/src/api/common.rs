@@ -152,12 +152,13 @@ const fn ssh_authzen_guards_browser_protocol(protocol: Protocol) -> bool {
     matches!(protocol, Protocol::Ssh)
 }
 
-/// only the protocols that can be proxied through a web client (SSH, RDP, VNC)
+/// Only the protocols that can be proxied through a web client (SSH, RDP, VNC, RemoteBrowser)
 const fn web_client_protocol(options: &TargetOptions) -> Option<Protocol> {
     match options {
         TargetOptions::Ssh(_) => Some(Protocol::Ssh),
         TargetOptions::Vnc(_) => Some(Protocol::Vnc),
         TargetOptions::Rdp(_) => Some(Protocol::Rdp),
+        TargetOptions::RemoteBrowser(_) => Some(Protocol::RemoteBrowser),
         _ => None,
     }
 }
@@ -189,6 +190,12 @@ mod tests {
                 serde_json::json!({"vnc": {"host": "vnc.example"}}),
             )),
             Some(Protocol::Vnc)
+        );
+        assert_eq!(
+            web_client_protocol(&options(
+                serde_json::json!({"remote_browser": {"url": "https://rbi.example"}}),
+            )),
+            Some(Protocol::RemoteBrowser)
         );
         assert_eq!(
             web_client_protocol(&options(

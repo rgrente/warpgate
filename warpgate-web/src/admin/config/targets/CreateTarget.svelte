@@ -5,6 +5,7 @@
         KubernetesImpersonation,
         RdpTargetCompression,
         RdpTlsSecurity,
+        RemoteBrowserClipboardMode,
         type TargetGroup,
         type TargetOptions,
         TlsMode,
@@ -114,6 +115,30 @@
                     interactiveLogon: false,
                     tlsSecurity: RdpTlsSecurity.Tls12,
                     compression: RdpTargetCompression.Remotefx,
+                },
+                RemoteBrowser: {
+                    kind: TargetKind.RemoteBrowser,
+                    url: 'https://example.internal',
+                    allowedOrigins: [],
+                    allowPrivateEgress: false,
+                    tls: {
+                        mode: TlsMode.Required,
+                        verify: true,
+                    },
+                    transferPolicy: {
+                        clipboard: RemoteBrowserClipboardMode.Disabled,
+                        upload: false,
+                        download: false,
+                        print: false,
+                    },
+                    sessionLimits: {
+                        maxDurationSeconds: 3600,
+                        idleTimeoutSeconds: 900,
+                        viewportMax: {
+                            width: 1920,
+                            height: 1080,
+                        },
+                    },
                 },
             }[params.kind]
             if (!options) {

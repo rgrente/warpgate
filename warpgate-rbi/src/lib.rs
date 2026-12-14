@@ -1,0 +1,72 @@
+//! Host-side Remote Browser Isolation (RBI) engine for Warpgate.
+//!
+//! Provides:
+//! - Host-side Rust HTTP/CONNECT egress proxy enforcing per-session origin allowlists, DNS
+//!   resolution with anti-DNS-rebinding IP filtering, TLS ClientHello SNI verification, and
+//!   selective TLS termination for `tls.verify == false` on `target_origin`.
+//! - RBI session manager (`RbiClientManager`), bounded drop-oldest frame queue, adaptive JPEG/WebP
+//!   screencast media pacing, strictly-typed CDP JSON-RPC driver with transfer policy enforcement,
+//!   `max_duration` / `idle_timeout` enforcement, WebSocket stream handler, and secret-free audit
+//!   logging.
+
+pub mod api;
+pub mod audit;
+pub mod cdp;
+pub mod dns;
+pub mod error;
+pub mod ip_filter;
+pub mod manager;
+pub mod media;
+pub mod origin;
+pub mod policy;
+pub mod protocol;
+pub mod proxy;
+pub mod session;
+pub mod tls_ca;
+pub mod tls_sni;
+
+pub use api::{encode_server_ws_message, ws_handler};
+pub use audit::{
+    EgressBlockReason, SessionCloseReason, SessionRevokeReason, emit_egress_blocked,
+    emit_session_admitted, emit_session_closed, emit_session_revoked, emit_transfer_blocked,
+    sanitize_destination_host,
+};
+pub use cdp::{
+    CURSOR_BINDING_NAME, CURSOR_EXECUTION_WORLD_NAME, CdpDriver, CdpDriverEvent, CdpTransport,
+    ChannelCdpPeer, ChannelCdpTransport, InputDispatchOutcome, MAX_CDP_FRAME_BYTES,
+    NulDelimitedCdpTransport, sanitize_css_cursor, strip_url_credentials,
+};
+pub use dns::{DEFAULT_DNS_TIMEOUT, DnsResolver, TokioDnsResolver, resolve_and_pin};
+pub use error::{EgressProxyError, RbiError};
+pub use ip_filter::{
+    IpBlockReason, PRIVATE_NETS, UNCONDITIONALLY_FORBIDDEN_NETS, check_ip, validate_all_ips,
+};
+pub use manager::{
+    BrokerSandboxLauncher, DEFAULT_BROKER_SOCKET_PATH, DEFAULT_EGRESS_SOCKET_DIR,
+    DEFAULT_MAX_SESSIONS_PER_USER, DEFAULT_MAX_TOTAL_SESSIONS, ENV_BROKER_SOCKET_PATH,
+    ENV_EGRESS_SOCKET_DIR, RbiClientManager, RbiManagerConfig, RbiSandboxInstance,
+    RbiSandboxLauncher, build_guest_session_config,
+};
+pub use media::{
+    AdaptiveMediaConfig, AdaptiveMediaController, BoundedFrameQueue, DEFAULT_INITIAL_QUALITY,
+    DEFAULT_MAX_BUFFERED_FRAME_BYTES, DEFAULT_MAX_BUFFERED_FRAMES, DEFAULT_MAX_EVERY_NTH_FRAME,
+    DEFAULT_MAX_QUALITY, DEFAULT_MIN_QUALITY, EnqueueOutcome, MIN_VIEWPORT_HEIGHT,
+    MIN_VIEWPORT_WIDTH, ScreencastParams, clamp_viewport,
+};
+pub use origin::{NormalizedOrigin, OriginAllowlist, OriginScheme, WildcardOrigin};
+pub use policy::{
+    DEFAULT_CONNECT_TIMEOUT, DEFAULT_HEADER_READ_TIMEOUT, DEFAULT_HTTP_BODY_TIMEOUT,
+    DEFAULT_MAX_HEADER_BYTES, DEFAULT_TLS_HANDSHAKE_TIMEOUT, EgressPolicy, SessionMetadata,
+};
+pub use protocol::{
+    FrameFormat, KeyEventType, MouseButtonKind, RbiClientMessage, RbiServerMessage, TransferChannel,
+};
+pub use proxy::{EgressProxy, TcpUpstreamConnector, UpstreamConnector};
+#[cfg(unix)]
+pub use proxy::{DEFAULT_MAX_CONCURRENT_CONNECTIONS, UdsEgressHandle, UdsEgressListener};
+pub use session::{INPUT_CHANNEL_CAPACITY, RbiSession, RbiSessionTimers, run_limit_timers};
+pub use tls_ca::{SessionTlsCa, build_insecure_upstream_client_config};
+pub use tls_sni::{
+    DEFAULT_MAX_CLIENT_HELLO_BYTES, DEFAULT_TLS_PEEK_TIMEOUT, PeekedClientHello, TlsPeekError,
+    parse_client_hello_sni, peek_client_hello,
+};

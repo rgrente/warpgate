@@ -543,3 +543,10 @@
     <CopyableTextArea label="VNC endpoint" value={protocolEndpoint('vnc')} />
     <CopyableTextArea label="VNC username" value={commonSelectorUsername} />
 {/if}
+
+{#if targetKind === TargetKind.RemoteBrowser}
+    <InfoBox>
+        Remote Browser targets run inside an isolated browser sandbox and are
+        opened directly from the Warpgate web portal.
+    </InfoBox>
+{/if}

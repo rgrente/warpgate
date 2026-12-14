@@ -5,9 +5,10 @@
     interface Props {
         value: Tls
         class?: string
+        allowCustomCa?: boolean
     }
 
-    let { value = $bindable(), class: className = '' }: Props = $props()
+    let { value = $bindable(), class: className = '', allowCustomCa }: Props = $props()
 </script>
 
 <div class="row align-items-center {className}">

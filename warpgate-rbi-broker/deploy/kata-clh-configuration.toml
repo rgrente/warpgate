@@ -1,0 +1,49 @@
+# Warpgate RBI — Hardened Kata Containers Configuration (Cloud Hypervisor, vsock-only)
+#
+# Owned exclusively by the privileged host `warpgate-rbi-broker` process.
+# Passed to containerd via `--runtime /opt/kata/runtime-rs/bin/containerd-shim-kata-v2 --runtime-config-path`.
+
+[hypervisor.clh]
+path = "/opt/kata/bin/cloud-hypervisor"
+kernel = "/opt/kata/share/kata-containers/vmlinux.container"
+image = "/opt/kata/share/kata-containers/kata-containers.img"
+rootfs_type = "erofs"
+vm_rootfs_driver = "virtio-blk-pci"
+valid_hypervisor_paths = ["/opt/kata/bin/cloud-hypervisor"]
+kernel_params = "cgroup_no_v1=all systemd.unified_cgroup_hierarchy=1"
+
+default_vcpus = 2
+default_maxvcpus = 2
+default_memory = 1536
+default_maxmemory = 4096
+memory_slots = 10
+entropy_source = "/dev/urandom"
+
+shared_fs = "virtio-fs"
+virtio_fs_daemon = "/opt/kata/libexec/virtiofsd"
+virtio_fs_cache_size = 0
+virtio_fs_queue_size = 1024
+virtio_fs_extra_args = ["-o", "announce_submounts"]
+virtio_fs_cache = "auto"
+
+queue_size = 128
+use_vsock = true
+disable_block_device_use = false
+enable_debug = false
+disable_guest_seccomp = false
+
+[agent.kata]
+enable_debug = false
+debug_console_enabled = false
+
+[runtime]
+name = "virt_container"
+hypervisor_name = "clh"
+agent_name = "kata"
+static_sandbox_resource_mgmt = true
+internetworking_model = "none"
+sandbox_cgroup_only = true
+disable_new_netns = true
+enable_debug = false
+disable_guest_empty_dir = false
+experimental_force_guest_pull = false

@@ -39,6 +39,10 @@
             value: TargetKind.Rdp,
             description: 'Access a Windows remote desktop in the browser',
         },
+        {
+            value: TargetKind.RemoteBrowser,
+            description: 'Access a web application in an isolated remote browser',
+        },
     ]
 </script>
 

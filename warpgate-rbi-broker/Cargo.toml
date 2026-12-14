@@ -1,0 +1,60 @@
+[package]
+name = "warpgate-rbi-broker"
+version = "0.32.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[[bin]]
+name = "warpgate-rbi-broker"
+path = "src/main.rs"
+
+[[bin]]
+name = "warpgate-rbi-guest"
+path = "src/bin/warpgate-rbi-guest.rs"
+
+[dependencies]
+async-trait.workspace = true
+clap = { version = "4.0", features = [
+    "derive",
+    "env",
+    "help",
+    "std",
+    "usage",
+], default-features = false }
+serde = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std"] }
+thiserror = { workspace = true, features = ["std"] }
+tokio = { workspace = true, features = [
+    "fs",
+    "io-util",
+    "macros",
+    "net",
+    "process",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "time",
+] }
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", default-features = false, features = [
+    "env-filter",
+    "fmt",
+    "std",
+] }
+uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+nix = { version = "0.31", default-features = false, features = [
+    "fs",
+    "signal",
+    "user",
+] }
+
+[dev-dependencies]
+tempfile = "3"
+tracing-subscriber = { version = "0.3", default-features = false, features = [
+    "registry",
+    "std",
+] }

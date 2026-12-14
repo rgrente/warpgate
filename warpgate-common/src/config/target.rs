@@ -130,6 +130,103 @@ pub struct TargetHTTPOptions {
     pub external_host: Option<String>,
 }
 
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default, Enum, JsonSchema)]
+pub enum RemoteBrowserClipboardMode {
+    #[default]
+    #[serde(rename = "disabled")]
+    #[oai(rename = "disabled")]
+    Disabled,
+    #[serde(rename = "copy_only")]
+    #[oai(rename = "copy_only")]
+    CopyOnly,
+    #[serde(rename = "paste_only")]
+    #[oai(rename = "paste_only")]
+    PasteOnly,
+    #[serde(rename = "bidirectional")]
+    #[oai(rename = "bidirectional")]
+    Bidirectional,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Default, Object, JsonSchema)]
+#[serde(default)]
+pub struct RemoteBrowserTransferPolicy {
+    // Plain comment and no `#[oai(default)]`: either wraps the enum in allOf,
+    // which typescript-fetch misgenerates.
+    pub clipboard: RemoteBrowserClipboardMode,
+    #[oai(default)]
+    pub upload: bool,
+    #[oai(default)]
+    pub download: bool,
+    #[oai(default)]
+    pub print: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Object, JsonSchema)]
+#[serde(default)]
+pub struct RemoteBrowserViewport {
+    #[oai(validator(minimum(value = "320"), maximum(value = "7680")))]
+    #[schemars(range(min = 320, max = 7680))]
+    pub width: u16,
+    #[oai(validator(minimum(value = "240"), maximum(value = "4320")))]
+    #[schemars(range(min = 240, max = 4320))]
+    pub height: u16,
+}
+
+impl Default for RemoteBrowserViewport {
+    fn default() -> Self {
+        Self {
+            width: 1920,
+            height: 1080,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Object, JsonSchema)]
+#[serde(default)]
+pub struct RemoteBrowserSessionLimits {
+    /// Maximum session duration in seconds
+    #[oai(validator(minimum(value = "60")))]
+    #[schemars(range(min = 60))]
+    pub max_duration_seconds: Option<u32>,
+    /// Idle timeout in seconds
+    #[oai(validator(minimum(value = "30")))]
+    #[schemars(range(min = 30))]
+    pub idle_timeout_seconds: Option<u32>,
+    /// Maximum viewport dimensions
+    pub viewport_max: Option<RemoteBrowserViewport>,
+}
+
+impl Default for RemoteBrowserSessionLimits {
+    fn default() -> Self {
+        Self {
+            max_duration_seconds: Some(3600),
+            idle_timeout_seconds: Some(900),
+            viewport_max: Some(RemoteBrowserViewport::default()),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Default, Object, JsonSchema)]
+#[serde(default)]
+pub struct TargetRemoteBrowserOptions {
+    pub url: String,
+
+    #[oai(default)]
+    pub allowed_origins: Vec<String>,
+
+    #[oai(default)]
+    pub allow_private_egress: bool,
+
+    #[oai(default)]
+    pub tls: Tls,
+
+    #[oai(default)]
+    pub transfer_policy: RemoteBrowserTransferPolicy,
+
+    #[oai(default)]
+    pub session_limits: RemoteBrowserSessionLimits,
+}
+
 // `#[serde(default)]` sits on the container, not on each field, so that
 // `Default` is the single source for both an absent `tls` block and an absent
 // key inside a present one. Spelling the two separately is how `verify` came to
@@ -493,9 +590,21 @@ pub enum TargetOptions {
     Vnc(TargetVncOptions),
     #[serde(rename = "rdp")]
     Rdp(TargetRdpOptions),
+    #[serde(rename = "remote_browser")]
+    RemoteBrowser(TargetRemoteBrowserOptions),
 }
 
 impl TargetOptions {
+    pub const fn tls(&self) -> Option<&Tls> {
+        match self {
+            Self::Http(TargetHTTPOptions { tls, .. })
+            | Self::Kubernetes(TargetKubernetesOptions { tls, .. })
+            | Self::MySql(TargetMySqlOptions { tls, .. })
+            | Self::Postgres(TargetPostgresOptions { tls, .. })
+            | Self::RemoteBrowser(TargetRemoteBrowserOptions { tls, .. }) => Some(tls),
+            Self::Ssh(_) | Self::Rdp(_) | Self::Vnc(_) => None,
+        }
+    }
     /// Every external secret reference among the credentials
     pub fn secret_references(&self) -> Vec<SecretRef> {
         self.clone()
@@ -507,13 +616,14 @@ impl TargetOptions {
 
     pub fn protocol(&self) -> Protocol {
         match self {
-            TargetOptions::Ssh(_) => Protocol::Ssh,
-            TargetOptions::Http(_) => Protocol::Http,
-            TargetOptions::Kubernetes(_) => Protocol::Kubernetes,
-            TargetOptions::MySql(_) => Protocol::MySql,
-            TargetOptions::Postgres(_) => Protocol::Postgres,
-            TargetOptions::Vnc(_) => Protocol::Vnc,
-            TargetOptions::Rdp(_) => Protocol::Rdp,
+            Self::Ssh(_) => Protocol::Ssh,
+            Self::Http(_) => Protocol::Http,
+            Self::Kubernetes(_) => Protocol::Kubernetes,
+            Self::MySql(_) => Protocol::MySql,
+            Self::Postgres(_) => Protocol::Postgres,
+            Self::Vnc(_) => Protocol::Vnc,
+            Self::Rdp(_) => Protocol::Rdp,
+            Self::RemoteBrowser(_) => Protocol::RemoteBrowser,
         }
     }
 
@@ -625,16 +735,50 @@ impl TargetSecrets for TargetRdpOptions {
     }
 }
 
+impl TargetSecrets for TargetRemoteBrowserOptions {
+    fn secrets_mut(&mut self) -> Vec<&mut MaybeSecretRef> {
+        vec![]
+    }
+}
+
+fn redact_url_userinfo(raw: &mut String) {
+    let Some(mut parsed) = url::Url::parse(raw).ok().filter(url::Url::has_host) else {
+        raw.clear();
+        return;
+    };
+    // Only a URL with credentials is rewritten. `Url` normalizes its
+    // output, and the GitOps plan treats every field that redaction
+    // changes as a credential.
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        // Infallible once the URL has a host
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        *raw = parsed.into();
+    }
+}
+
+impl TargetRemoteBrowserOptions {
+    pub fn redact_credentials(&mut self) {
+        // Redact auth from the URL and allowed origins, mirroring
+        // TargetHTTPOptions::redact_credentials.
+        redact_url_userinfo(&mut self.url);
+        for origin in &mut self.allowed_origins {
+            redact_url_userinfo(origin);
+        }
+    }
+}
+
 impl TargetSecrets for TargetOptions {
     fn secrets_mut(&mut self) -> Vec<&mut MaybeSecretRef> {
         match self {
-            TargetOptions::Ssh(o) => o.secrets_mut(),
-            TargetOptions::Http(o) => o.secrets_mut(),
-            TargetOptions::Kubernetes(o) => o.secrets_mut(),
-            TargetOptions::MySql(o) => o.secrets_mut(),
-            TargetOptions::Postgres(o) => o.secrets_mut(),
-            TargetOptions::Vnc(o) => o.secrets_mut(),
-            TargetOptions::Rdp(o) => o.secrets_mut(),
+            Self::Ssh(o) => o.secrets_mut(),
+            Self::Http(o) => o.secrets_mut(),
+            Self::Kubernetes(o) => o.secrets_mut(),
+            Self::MySql(o) => o.secrets_mut(),
+            Self::Postgres(o) => o.secrets_mut(),
+            Self::Vnc(o) => o.secrets_mut(),
+            Self::Rdp(o) => o.secrets_mut(),
+            Self::RemoteBrowser(o) => o.secrets_mut(),
         }
     }
 }
@@ -657,8 +801,10 @@ impl StoredSecrets for TargetOptions {
         for secret in self.stored_secrets_mut() {
             *secret = StoredSecret::default();
         }
-        if let Self::Http(options) = self {
-            options.redact_credentials();
+        match self {
+            Self::Http(options) => options.redact_credentials(),
+            Self::RemoteBrowser(options) => options.redact_credentials(),
+            _ => {}
         }
     }
 }
@@ -676,13 +822,17 @@ impl StoredSecrets for Target {
 #[cfg(test)]
 mod tests {
 
+    use serde_json::json;
+
     use super::{
         DatabaseTargetAuth, DatabaseTargetIamRoleAuth, DatabaseTargetPasswordAuth, MaybeSecretRef,
-        PostgresProtocolVersion, RdpTargetCompression, RdpTlsSecurity, SSHTargetAuth, SecretRef,
-        SshTargetCertificateAuth, SshTargetIamRoleAuth, SshTargetPasswordAuth,
-        SshTargetPublicKeyAuth, Target, TargetHTTPOptions, TargetKubernetesOptions,
-        TargetMySqlOptions, TargetOptions, TargetPostgresOptions, TargetRdpOptions,
-        TargetSSHOptions, Tls,
+        PostgresProtocolVersion, Protocol, RdpTargetCompression, RdpTlsSecurity,
+        RemoteBrowserClipboardMode, RemoteBrowserSessionLimits, RemoteBrowserTransferPolicy,
+        RemoteBrowserViewport, SSHTargetAuth, SecretRef, SshTargetCertificateAuth,
+        SshTargetIamRoleAuth, SshTargetPasswordAuth, SshTargetPublicKeyAuth, Target,
+        TargetHTTPOptions, TargetKubernetesOptions, TargetMySqlOptions, TargetOptions,
+        TargetPostgresOptions, TargetRdpOptions, TargetRemoteBrowserOptions, TargetSSHOptions, Tls,
+        TlsMode,
     };
     use crate::StoredSecrets;
 
@@ -800,6 +950,7 @@ mod tests {
         let mysql = |json: &str| from_str::<TargetMySqlOptions>(json).unwrap().tls;
         let postgres = |json: &str| from_str::<TargetPostgresOptions>(json).unwrap().tls;
         let kubernetes = |json: &str| from_str::<TargetKubernetesOptions>(json).unwrap().tls;
+        let remote_browser = |json: &str| from_str::<TargetRemoteBrowserOptions>(json).unwrap().tls;
 
         for tls in [
             http(r#"{"url":"http://t"}"#),
@@ -810,6 +961,8 @@ mod tests {
             postgres(r#"{"tls":{}}"#),
             kubernetes("{}"),
             kubernetes(r#"{"tls":{}}"#),
+            remote_browser(r#"{"url":"https://t"}"#),
+            remote_browser(r#"{"url":"https://t","tls":{}}"#),
         ] {
             assert!(tls.verify);
             assert_eq!(tls, Tls::default());
@@ -868,6 +1021,9 @@ mod tests {
             TargetOptions::Kubernetes(k8s_token),
             TargetOptions::Kubernetes(k8s_cert),
             TargetOptions::Http(serde_json::from_str(r#"{"url":"http://t"}"#).unwrap()),
+            TargetOptions::RemoteBrowser(
+                serde_json::from_str(r#"{"url":"https://app.example.com"}"#).unwrap(),
+            ),
         ] {
             let rendered = serde_json::to_value(&options).unwrap();
             assert_eq!(
@@ -968,5 +1124,126 @@ mod tests {
     #[test]
     fn malformed_reference_is_a_stored_secret() {
         assert_eq!(malformed_options().stored_secrets_mut().len(), 1);
+    }
+
+    #[test]
+    fn remote_browser_defaults_are_restrictive() {
+        let options: TargetRemoteBrowserOptions =
+            serde_json::from_str(r#"{"url":"https://app.example.com"}"#).unwrap();
+
+        assert_eq!(options.url, "https://app.example.com");
+        assert!(options.allowed_origins.is_empty());
+        assert!(!options.allow_private_egress);
+        assert_eq!(options.tls, Tls::default());
+        assert_eq!(
+            options.transfer_policy,
+            RemoteBrowserTransferPolicy {
+                clipboard: RemoteBrowserClipboardMode::Disabled,
+                upload: false,
+                download: false,
+                print: false,
+            }
+        );
+        assert_eq!(
+            options.session_limits,
+            RemoteBrowserSessionLimits {
+                max_duration_seconds: Some(3600),
+                idle_timeout_seconds: Some(900),
+                viewport_max: Some(RemoteBrowserViewport {
+                    width: 1920,
+                    height: 1080,
+                }),
+            }
+        );
+
+        let nested_empty: TargetRemoteBrowserOptions = serde_json::from_str(
+            r#"{"url":"https://app.example.com","tls":{},"transfer_policy":{},"session_limits":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(nested_empty, options);
+    }
+
+    #[test]
+    fn remote_browser_serde_roundtrip() {
+        let options = TargetOptions::RemoteBrowser(TargetRemoteBrowserOptions {
+            url: "https://internal.example.com:8443/dashboard".into(),
+            allowed_origins: vec![
+                "https://internal.example.com:8443".into(),
+                "https://sso.example.com".into(),
+            ],
+            allow_private_egress: true,
+            tls: Tls {
+                mode: TlsMode::Required,
+                verify: true,
+            },
+            transfer_policy: RemoteBrowserTransferPolicy {
+                clipboard: RemoteBrowserClipboardMode::CopyOnly,
+                upload: false,
+                download: true,
+                print: false,
+            },
+            session_limits: RemoteBrowserSessionLimits {
+                max_duration_seconds: Some(1800),
+                idle_timeout_seconds: Some(300),
+                viewport_max: Some(RemoteBrowserViewport {
+                    width: 2560,
+                    height: 1440,
+                }),
+            },
+        });
+
+        let json = serde_json::to_string(&options).unwrap();
+        let parsed: TargetOptions = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, options);
+        assert_eq!(parsed.protocol(), Protocol::RemoteBrowser);
+    }
+
+    #[test]
+    fn remote_browser_redaction_strips_url_credentials_and_keeps_policy() {
+        let target: Target = serde_json::from_value(serde_json::json!({
+            "name": "rbi", "description": "", "rate_limit_bytes_per_second": null,
+            "group_id": null, "ticket_max_duration_seconds": null,
+            "ticket_requests_disabled": false, "ticket_require_approval": false,
+            "require_approval": false, "ticket_max_uses": null,
+            "remote_browser": {
+                "url": "https://user:s3cr3t@app.example.com:8443/start?tab=1",
+                "allowed_origins": [
+                    "https://app.example.com:8443",
+                    "https://u:p@extra.example.com",
+                    "u:p@unparseable.example.com",
+                ],
+                "allow_private_egress": false,
+            },
+        }))
+        .unwrap();
+
+        for snapshot in [
+            serde_json::to_value(target.redacted()).unwrap(),
+            serde_json::to_value(target.options.redacted()).unwrap(),
+        ] {
+            let rbi = snapshot.get("remote_browser").unwrap();
+            assert_eq!(rbi["url"], "https://app.example.com:8443/start?tab=1");
+            assert_eq!(
+                rbi["allowed_origins"],
+                json!(["https://app.example.com:8443", "https://extra.example.com/", ""])
+            );
+            assert_eq!(rbi["allow_private_egress"], false);
+        }
+
+        // URL without credentials is untouched (no spurious normalization).
+        for (url, redacted) in [
+            ("https://app.example.com/a@b?c=@", "https://app.example.com/a@b?c=@"),
+            ("HTTPS://App.Example.Com", "HTTPS://App.Example.Com"),
+            ("https://a:b@c@app.example.com", "https://app.example.com/"),
+            ("u:p@app.example.com/x", ""),
+            ("", ""),
+        ] {
+            let mut options = TargetRemoteBrowserOptions {
+                url: url.into(),
+                ..Default::default()
+            };
+            options.redact_credentials();
+            assert_eq!(options.url, redacted, "{url}");
+        }
     }
 }
