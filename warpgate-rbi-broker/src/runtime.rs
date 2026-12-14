@@ -17,6 +17,10 @@ pub const CONTAINER_ID_PREFIX: &str = "warpgate-rbi-";
 /// (`/run/vc/vm/<container_id>/kata.hvsock`).
 pub const KATA_VM_RUN_ROOT: &str = "/run/vc/vm";
 
+/// Default host directory where Kata Containers (`runtime-rs` + Cloud Hypervisor) exposes
+/// per-VM hybrid vsock sockets (`/run/kata/<container_id>/ch-vm.sock`).
+pub const KATA_CLH_RUN_ROOT: &str = "/run/kata";
+
 /// Maximum number of bounded readiness polls for Kata's `kata.hvsock` socket after `ctr run --detach`
 /// (200 x 50ms = 10s total bound).
 pub const VSOCK_POLL_MAX_ATTEMPTS: usize = 200;
@@ -251,6 +255,9 @@ impl CtrKataRuntime {
         poll_interval: Duration,
     ) -> Result<(PathBuf, Option<u32>), BrokerError> {
         let kata_sock = kata_vm_root.join(&spec.container_id).join("kata.hvsock");
+        let clh_sock = Path::new(KATA_CLH_RUN_ROOT)
+            .join(&spec.container_id)
+            .join("ch-vm.sock");
         let allow_proc_cid = kata_vm_root == Path::new(KATA_VM_RUN_ROOT);
         let cgroup_procs_path = cgroup_procs_path_for_spec(&spec.cgroup_path);
         for attempt in 0..=max_attempts {
@@ -265,6 +272,9 @@ impl CtrKataRuntime {
                     return Ok((spec.vsock_uds_path.clone(), None));
                 }
                 return Ok((kata_sock, None));
+            }
+            if allow_proc_cid && clh_sock.exists() {
+                return Ok((clh_sock, None));
             }
             if allow_proc_cid {
                 let container_id = spec.container_id.clone();

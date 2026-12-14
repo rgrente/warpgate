@@ -83,7 +83,7 @@ pub struct BrokerService {
     runtime: Arc<dyn ContainerRuntime>,
     leases: Mutex<HashMap<Uuid, SessionLease>>,
     egress_socket_dir: PathBuf,
-    egress_bridges: Mutex<HashMap<Uuid, (PathBuf, JoinHandle<()>)>>,
+    egress_bridges: Mutex<HashMap<Uuid, Vec<(PathBuf, JoinHandle<()>)>>>,
     session_cids: Mutex<HashMap<Uuid, u32>>,
     kernel_egress_routes: Arc<std::sync::Mutex<HashMap<u32, PathBuf>>>,
     kernel_egress_listener: Arc<Mutex<Option<JoinHandle<()>>>>,
@@ -200,7 +200,16 @@ impl BrokerService {
         let mut leases = self.leases.lock().await;
         if let Some(lease) = leases.get_mut(&session_id) {
             lease.state = SessionState::Running;
-            lease.vsock_uds_path = task_info.vsock_uds_path.clone();
+            let is_ch_hvsock = task_info
+                .vsock_uds_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                == Some("ch-vm.sock");
+            lease.vsock_uds_path = if is_ch_hvsock {
+                vsock_uds_path.clone()
+            } else {
+                task_info.vsock_uds_path.clone()
+            };
             let info = lease.to_info();
             drop(leases);
 
@@ -240,10 +249,29 @@ impl BrokerService {
                     .join(format!("rbi-egress-{session_id}.sock"));
                 match spawn_hvsock_egress_bridge(&bridge_path, &target_egress) {
                     Ok(handle) => {
-                        self.egress_bridges
-                            .lock()
-                            .await
-                            .insert(session_id, (bridge_path, handle));
+                        let mut bridges = vec![(bridge_path, handle)];
+                        if is_ch_hvsock {
+                            if let Err(err) = self
+                                .spawn_hvsock_control_bridge(
+                                    session_id,
+                                    &vsock_uds_path,
+                                    &kata_hvsock,
+                                    &mut bridges,
+                                )
+                                .await
+                            {
+                                for (path, h) in bridges {
+                                    h.abort();
+                                    Self::remove_stale_file(&path);
+                                }
+                                let _ = self.runtime.destroy(session_id).await;
+                                let _ = self.cgroup.destroy_session_cgroup(session_id);
+                                Self::remove_stale_file(&vsock_uds_path);
+                                self.leases.lock().await.remove(&session_id);
+                                return Err(err);
+                            }
+                        }
+                        self.egress_bridges.lock().await.insert(session_id, bridges);
                     }
                     Err(err) => {
                         tracing::error!(
@@ -627,10 +655,9 @@ impl BrokerService {
 
 fn resolve_kata_hvsock_target(path: &Path) -> Option<PathBuf> {
     let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if canonical.file_name().and_then(|n| n.to_str()) == Some("kata.hvsock") {
-        Some(canonical)
-    } else {
-        None
+    match canonical.file_name().and_then(|n| n.to_str()) {
+        Some("kata.hvsock" | "ch-vm.sock") => Some(canonical),
+        _ => None,
     }
 }
 
@@ -664,9 +691,11 @@ fn spawn_hvsock_egress_bridge(
 
 impl BrokerService {
     async fn cleanup_session_bridges(&self, session_id: Uuid) {
-        if let Some((bridge_path, handle)) = self.egress_bridges.lock().await.remove(&session_id) {
-            handle.abort();
-            Self::remove_stale_file(&bridge_path);
+        if let Some(bridges) = self.egress_bridges.lock().await.remove(&session_id) {
+            for (bridge_path, handle) in bridges {
+                handle.abort();
+                Self::remove_stale_file(&bridge_path);
+            }
         }
         if let Some(cid) = self.session_cids.lock().await.remove(&session_id)
             && let Ok(mut routes) = self.kernel_egress_routes.lock()
@@ -830,7 +859,107 @@ impl BrokerService {
         self.egress_bridges
             .lock()
             .await
-            .insert(session_id, (control_uds_path.to_path_buf(), control_handle));
+            .entry(session_id)
+            .or_default()
+            .push((control_uds_path.to_path_buf(), control_handle));
+        Ok(())
+    }
+
+    async fn spawn_hvsock_control_bridge(
+        &self,
+        session_id: Uuid,
+        control_uds_path: &Path,
+        hvsock_path: &Path,
+        bridges: &mut Vec<(PathBuf, JoinHandle<()>)>,
+    ) -> Result<(), BrokerError> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        if let Some(parent) = control_uds_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        Self::remove_stale_file(control_uds_path);
+        let control_listener = UnixListener::bind(control_uds_path)?;
+        let _ = fs::set_permissions(
+            control_uds_path,
+            fs::Permissions::from_mode(self.config.socket_mode),
+        );
+
+        let peer_auth = self.config.peer_auth.clone();
+        let control_path_owned = control_uds_path.to_path_buf();
+        let hvsock_owned = hvsock_path.to_path_buf();
+        let control_handle = tokio::spawn(async move {
+            let mut uds_stream = loop {
+                match control_listener.accept().await {
+                    Ok((stream, _)) => match verify_peer_cred(&stream, &peer_auth) {
+                        Ok(_) => break stream,
+                        Err(err) => {
+                            tracing::warn!(
+                                session_id = %session_id,
+                                error = %err,
+                                "Failed to verify hvsock control UDS peer credentials; closing"
+                            );
+                            drop(stream);
+                        }
+                    },
+                    Err(err) => {
+                        tracing::warn!(
+                            session_id = %session_id,
+                            error = %err,
+                            "hvsock control UDS accept error"
+                        );
+                        return;
+                    }
+                }
+            };
+            drop(control_listener);
+            Self::remove_stale_file(&control_path_owned);
+
+            let mut target_stream = None;
+            for _ in 0..200 {
+                if let Ok(mut s) = UnixStream::connect(&hvsock_owned).await {
+                    let cmd = format!("CONNECT {DEFAULT_CONTROL_VSOCK_PORT}\n");
+                    if s.write_all(cmd.as_bytes()).await.is_ok() {
+                        let mut line = Vec::with_capacity(64);
+                        let mut b = [0u8; 1];
+                        let mut ok = false;
+                        while line.len() < 128 {
+                            match s.read_exact(&mut b).await {
+                                Ok(_) => {
+                                    if b[0] == b'\n' {
+                                        if let Ok(text) = std::str::from_utf8(&line)
+                                            && text.starts_with("OK ")
+                                        {
+                                            ok = true;
+                                        }
+                                        break;
+                                    }
+                                    line.push(b[0]);
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        if ok {
+                            target_stream = Some(s);
+                            break;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            let Some(mut target_stream) = target_stream else {
+                tracing::warn!(
+                    session_id = %session_id,
+                    hvsock = %hvsock_owned.display(),
+                    port = DEFAULT_CONTROL_VSOCK_PORT,
+                    "Timed out connecting to guest hybrid-vsock control listener"
+                );
+                return;
+            };
+            let _ = tokio::io::copy_bidirectional(&mut uds_stream, &mut target_stream).await;
+        });
+        bridges.push((control_uds_path.to_path_buf(), control_handle));
         Ok(())
     }
 }
