@@ -54,6 +54,8 @@ pub(crate) enum ConfigError {
     InvalidSearchTargetId,
     #[error("verified AuthZEN HTTP identity is unavailable")]
     MissingIdentity,
+    #[error("verified AuthZEN HTTP OIDC session expired")]
+    ExpiredIdentity,
     #[error("verified AuthZEN HTTP identity changed during Resource Search")]
     ChangedIdentity,
 }
@@ -218,20 +220,27 @@ pub(crate) async fn authorized_target_ids(
             return Err(error);
         }
     };
-    let result = search_target_ids(session, ctx, &config, candidates).await;
+    let result = search_target_ids(session, &ctx.auth, &config, candidates).await;
     if let Err(error) = &result {
         audit_list_operational(ctx, session, &error.to_string());
     }
     result.map(Some)
 }
 
-async fn search_target_ids(
+pub(crate) async fn search_target_ids(
     session: &Session,
-    ctx: &AuthenticatedRequestContext,
+    auth: &warpgate_common_http::RequestAuthorization,
     config: &AuthzenEnvConfig,
     candidates: &[AuthzenTargetResource],
 ) -> Result<HashSet<TargetId>, ConfigError> {
-    let binding = fresh_subject(session, ctx).ok_or(ConfigError::MissingIdentity)?;
+    if config.search_endpoint.is_none() && config.evaluations_endpoint.is_none() {
+        return Err(ConfigError::MissingSearchEndpoint);
+    }
+    let binding =
+        fresh_subject_from_auth_checked(session, auth).map_err(|failure| match failure {
+            SubjectFailure::Expired => ConfigError::ExpiredIdentity,
+            SubjectFailure::Missing => ConfigError::MissingIdentity,
+        })?;
     let parsed_ids: HashSet<TargetId> = if let Some(endpoint) = config.search_endpoint.clone() {
         let ids = config
             .client()?
@@ -267,47 +276,70 @@ async fn search_target_ids(
     } else {
         return Err(ConfigError::MissingSearchEndpoint);
     };
-    if fresh_subject(session, ctx).as_ref() != Some(&binding) {
-        return Err(ConfigError::ChangedIdentity);
+    match fresh_subject_from_auth_checked(session, auth) {
+        Ok(fresh) if fresh == binding => Ok(parsed_ids),
+        Err(SubjectFailure::Expired) => Err(ConfigError::ExpiredIdentity),
+        _ => Err(ConfigError::ChangedIdentity),
     }
-    Ok(parsed_ids)
 }
 
-fn fresh_subject(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SubjectFailure {
+    Missing,
+    Expired,
+}
+
+fn fresh_subject_from_auth_checked(
     session: &Session,
-    ctx: &AuthenticatedRequestContext,
-) -> Option<(UserId, UserSessionId, AuthzenSubject)> {
-    fresh_subject_from_auth(session, &ctx.auth)
+    auth: &warpgate_common_http::RequestAuthorization,
+) -> Result<(UserId, UserSessionId, AuthzenSubject), SubjectFailure> {
+    let warpgate_common_http::RequestAuthorization::Session(
+        warpgate_common_http::SessionAuthorization::User { user_id, .. },
+    ) = auth
+    else {
+        return Err(SubjectFailure::Missing);
+    };
+    let session_id = session.get_session_id().ok_or(SubjectFailure::Missing)?;
+    let state = session
+        .get_sso_login_state()
+        .ok_or(SubjectFailure::Missing)?;
+    let claims = state
+        .claims_for(*user_id, session_id)
+        .ok_or(SubjectFailure::Missing)?;
+    subject_from_verified_claims_checked(claims).map(|subject| (*user_id, session_id, subject))
 }
 
 fn fresh_subject_from_auth(
     session: &Session,
     auth: &warpgate_common_http::RequestAuthorization,
 ) -> Option<(UserId, UserSessionId, AuthzenSubject)> {
-    let user = auth.as_full_user()?;
-    let session_id = session.get_session_id()?;
-    let state = session.get_sso_login_state()?;
-    let claims = state.claims_for(user.user_id(), session_id)?;
-    subject_from_verified_claims(claims).map(|subject| (user.user_id(), session_id, subject))
+    fresh_subject_from_auth_checked(session, auth).ok()
 }
 
-fn subject_from_verified_claims(claims: &VerifiedOidcClaims) -> Option<AuthzenSubject> {
+fn subject_from_verified_claims_checked(
+    claims: &VerifiedOidcClaims,
+) -> Result<AuthzenSubject, SubjectFailure> {
     if claims.expires_at() <= OffsetDateTime::now_utc().unix_timestamp() {
-        return None;
+        return Err(SubjectFailure::Expired);
     }
     // An absent/malformed configured authorization claim is not equivalent to
     // a verified empty group set and therefore cannot authorize a request.
-    let groups = claims.groups()?.to_vec();
+    let groups = claims.groups().ok_or(SubjectFailure::Missing)?.to_vec();
     let extra_claims = warpgate_common::authzen::filter_forwarded_claims(
         claims.extra_claims(),
         &warpgate_common::authzen::runtime_forward_claims(),
     );
-    Some(AuthzenSubject {
+    Ok(AuthzenSubject {
         issuer: claims.issuer().to_owned(),
         sub: claims.subject().to_owned(),
         groups,
         extra_claims,
     })
+}
+
+#[cfg(test)]
+fn subject_from_verified_claims(claims: &VerifiedOidcClaims) -> Option<AuthzenSubject> {
+    subject_from_verified_claims_checked(claims).ok()
 }
 
 fn audit_identity(

@@ -283,9 +283,10 @@ pub trait AuthorizationDecisionService {
 }
 
 impl AuthzenDecisionRequest {
-    /// Construct a target decision with the existing per-protocol vocabulary.
+    /// Construct a target decision with the default target vocabulary.
     ///
-    /// In particular, SSH remains `connect` on `ssh_target`.
+    /// For example, SSH uses `connect` on `target` with
+    /// `properties.protocol = "ssh"`.
     pub fn target(subject: AuthzenSubject, target_id: Uuid, protocol: Protocol) -> Self {
         Self {
             subject,

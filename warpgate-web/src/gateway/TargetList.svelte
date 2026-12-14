@@ -24,7 +24,7 @@
     import CollapsibleGroupHeader from 'common/CollapsibleGroupHeader.svelte'
     import ConnectionInstructions from 'common/ConnectionInstructions.svelte'
     import EmptyState from 'common/EmptyState.svelte'
-    import { stringifyError } from 'common/errors'
+    import { errorStatus, stringifyError } from 'common/errors'
     import GettingStarted from 'common/GettingStarted.svelte'
     import { orderForGroupedList, resolveGroup } from 'common/groups'
     import ItemList, {
@@ -41,9 +41,17 @@
         TargetKind,
         type TargetSnapshot,
     } from 'gateway/lib/api'
-    import { from, map, type Observable } from 'rxjs'
+    import {
+        catchError,
+        from,
+        map,
+        type Observable,
+        of,
+        throwError,
+    } from 'rxjs'
     import { get } from 'svelte/store'
     import Fa from 'svelte-fa'
+    import { push } from 'svelte-spa-router'
     import {
         openTargetsInNewTab,
         openTargetsInNewTabForced,
@@ -52,21 +60,34 @@
     } from './lib/store'
     import { openWebDesktopSession, openWebSshSession } from './lib/webSessions'
 
+    interface TargetListError {
+        kind: 'session-expired' | 'sso-required' | 'pdp-unavailable'
+        title: string
+        message: string
+    }
+
     let instructionsTarget: TargetSnapshot | undefined = $state()
     // The target an in-browser session is being opened for. Opening one can
     // take as long as an administrator takes to approve it, and until then
     // there is nothing else on screen to say the click did anything.
     let openingTarget: TargetSnapshot | undefined = $state()
     let openError: string | undefined = $state()
+    let listError: TargetListError | undefined = $state()
 
     const canEditTargets = $derived(
         $serverInfo?.adminPermissions?.targetsEdit ?? false,
     )
     const webClientsEnabled = $derived($serverInfo?.webClientsEnabled ?? true)
 
+    function goToSsoLogin() {
+        const next = `${location.pathname}${location.hash}`
+        push(`/login?reauth=1&next=${encodeURIComponent(next)}`)
+    }
+
     function loadTargets(
         options: LoadOptions,
     ): Observable<PaginatedResponse<TargetSnapshot>> {
+        listError = undefined
         return from(api.getTargets({ search: options.search })).pipe(
             map(result => {
                 const items = orderForGroupedList(result, options.search, {
@@ -75,6 +96,37 @@
                     name: t => t.name,
                 })
                 return { items, offset: 0, total: items.length }
+            }),
+            catchError(err => {
+                const status = errorStatus(err)
+                if (status === 401) {
+                    listError = {
+                        kind: 'session-expired',
+                        title: 'SSO session expired',
+                        message:
+                            'Your OIDC session has expired. Please sign in again via SSO to view your targets.',
+                    }
+                    return of({ items: [], offset: 0, total: 0 })
+                }
+                if (status === 403) {
+                    listError = {
+                        kind: 'sso-required',
+                        title: 'SSO sign-in required',
+                        message:
+                            'OIDC SSO authentication is required to list targets governed by external authorization.',
+                    }
+                    return of({ items: [], offset: 0, total: 0 })
+                }
+                if (status === 503) {
+                    listError = {
+                        kind: 'pdp-unavailable',
+                        title: 'Authorization service unavailable',
+                        message:
+                            'Targets cannot be listed right now because the external authorization service is unavailable. Please try again later.',
+                    }
+                    return of({ items: [], offset: 0, total: 0 })
+                }
+                return throwError(() => err)
             }),
         )
     }
@@ -347,6 +399,28 @@
     <Alert color="danger">{openError}</Alert>
 {/if}
 
+{#if listError}
+    <Alert color={listError.kind === 'pdp-unavailable' ? 'danger' : 'warning'}>
+        <div class="d-flex align-items-center justify-content-between gap-3">
+            <div>
+                <strong class="d-block">{listError.title}</strong>
+                <span>{listError.message}</span>
+            </div>
+            {#if listError.kind === 'session-expired' ||
+                listError.kind === 'sso-required'}
+                <Button
+                    color="primary"
+                    size="sm"
+                    class="flex-shrink-0"
+                    onclick={goToSsoLogin}
+                >
+                    Sign in via SSO
+                </Button>
+            {/if}
+        </div>
+    </Alert>
+{/if}
+
 <ItemList
     load={loadTargets}
     showSearch={true}
@@ -391,25 +465,28 @@
         {/if}
     {/snippet}
     {#snippet empty()}
-        {#if $serverInfo?.setupState}
-            {#if $serverInfo?.setupState?.hasTargets}
-                <OnboardingHint>
-                    You have created a target, but have no access to it. To get
-                    access to targets, both your user and the target have to
-                    have the same <em>access role</em> assigned to them.
-                </OnboardingHint>
-            {:else}
-                <OnboardingHint>
-                    This is your <em>user's homepage</em>. <br>
-                    Targets that your user is allowed to access will appear
-                    here.
-                </OnboardingHint>
+        {#if !listError}
+            {#if $serverInfo?.setupState}
+                {#if $serverInfo?.setupState?.hasTargets}
+                    <OnboardingHint>
+                        You have created a target, but have no access to it. To
+                        get access to targets, both your user and the target
+                        have to have the same <em>access role</em> assigned to
+                        them.
+                    </OnboardingHint>
+                {:else}
+                    <OnboardingHint>
+                        This is your <em>user's homepage</em>. <br>
+                        Targets that your user is allowed to access will appear
+                        here.
+                    </OnboardingHint>
+                {/if}
             {/if}
+            <EmptyState
+                title="You don't have access to any targets yet"
+                hint={`Ask an administrator to give ${$serverInfo?.username ?? 'your account'} a role with the targets you need.`}
+            />
         {/if}
-        <EmptyState
-            title="You don't have access to any targets yet"
-            hint={`Ask an administrator to give ${$serverInfo?.username ?? 'your account'} a role with the targets you need.`}
-        />
     {/snippet}
     {#snippet groupHeader(group, state)}
         <CollapsibleGroupHeader {group} {state} />
