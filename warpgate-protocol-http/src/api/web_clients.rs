@@ -15,12 +15,13 @@ use warpgate_common::{TargetId, UserSessionId, WarpgateError};
 use warpgate_core::TargetAuthorization;
 use warpgate_db_entities::Target::TargetKind;
 use warpgate_web_clients_common::{
-    ClientManager, ManagedSession, SessionPhase, Sheddable, WebSession,
+    ClientManager, ManagedSession, PostApprovalCheck, SessionPhase, Sheddable, WebSession,
 };
 
 use crate::api::auth_scheme::AuthedSession;
 use crate::api::common::{
-    WebClientTargetAccess, authorize_web_client_target, web_client_session_owner,
+    WebClientTargetAccess, authorize_web_client_target, web_client_post_approval_check,
+    web_client_session_owner,
 };
 
 #[derive(Object)]
@@ -72,7 +73,7 @@ pub async fn create_web_client_session<F, Fut>(
     start: F,
 ) -> poem::Result<CreateWebClientSessionResponse>
 where
-    F: FnOnce(TargetAuthorization) -> Fut,
+    F: FnOnce(TargetAuthorization, PostApprovalCheck) -> Fut,
     Fut: Future<Output = Result<UserSessionId, WarpgateError>>,
 {
     let authorization = match authorize_web_client_target(ctx, session, target_id).await? {
@@ -84,7 +85,14 @@ where
         WebClientTargetAccess::NotFound => return Ok(CreateWebClientSessionResponse::NotFound),
     };
 
-    Ok(match start(authorization).await {
+    let post_approval_check = web_client_post_approval_check(
+        ctx,
+        session,
+        authorization.target().clone(),
+        authorization.protocol(),
+    );
+
+    Ok(match start(authorization, post_approval_check).await {
         Ok(session_id) => {
             CreateWebClientSessionResponse::Created(Json(WebClientSessionCreated { session_id }))
         }

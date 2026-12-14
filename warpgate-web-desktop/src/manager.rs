@@ -16,7 +16,8 @@ use warpgate_core::{
 };
 use warpgate_db_entities::Target::TargetKind;
 use warpgate_web_clients_common::{
-    ClientManager, register_provisional_web_client_session, run_web_client_lifecycle,
+    ClientManager, PostApprovalCheck, register_provisional_web_client_session,
+    run_web_client_lifecycle,
 };
 
 use crate::dirty::DirtyTracker;
@@ -46,6 +47,7 @@ impl WebDesktopClientManager {
         authorization: TargetAuthorization,
         remote_address: Option<SocketAddr>,
         size: Option<(u16, u16)>,
+        post_approval_check: PostApprovalCheck,
     ) -> Result<UserSessionId, WarpgateError> {
         let user_id = authorization.user_info().id;
         let username = authorization.user_info().username.clone();
@@ -83,6 +85,7 @@ impl WebDesktopClientManager {
                 authorization,
                 remote_address,
                 size,
+                post_approval_check,
                 self.0.clone(),
                 services.clone(),
             )
@@ -100,6 +103,7 @@ async fn run_session(
     authorization: TargetAuthorization,
     remote_address: Option<SocketAddr>,
     size: Option<(u16, u16)>,
+    post_approval_check: PostApprovalCheck,
     registry: ClientManager<WebDesktopSession>,
     services: Services,
 ) {
@@ -109,6 +113,7 @@ async fn run_session(
         &services,
         authorization,
         remote_address,
+        post_approval_check,
         |admitted| async {
             let (handles, recorder, encode_jpeg) = connect(&session, &services, admitted, size)
                 .await

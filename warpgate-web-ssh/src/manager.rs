@@ -14,7 +14,7 @@ use warpgate_protocol_ssh::{
     RCEvent, RCState, RemoteClient, RemoteClientHandles, SshClientError, resolve_approved_ssh_chain,
 };
 use warpgate_web_clients_common::{
-    ClientManager, LiveSessionPhase, register_provisional_web_client_session,
+    ClientManager, LiveSessionPhase, PostApprovalCheck, register_provisional_web_client_session,
     run_web_client_lifecycle,
 };
 
@@ -43,6 +43,7 @@ impl WebSshClientManager {
         services: &Services,
         authorization: TargetAuthorization,
         remote_address: Option<SocketAddr>,
+        post_approval_check: PostApprovalCheck,
     ) -> Result<UserSessionId, WarpgateError> {
         let authorization = authorization.narrow::<TargetSSHOptions>()?;
         let user_id = authorization.user_info().id;
@@ -93,6 +94,7 @@ impl WebSshClientManager {
                 session,
                 authorization,
                 remote_address,
+                post_approval_check,
                 event_rx,
                 self.0.clone(),
                 services.clone(),
@@ -110,6 +112,7 @@ async fn run_session(
     session: Arc<WebSshSession>,
     authorization: TargetAuthorization<TargetSSHOptions>,
     remote_address: Option<SocketAddr>,
+    post_approval_check: PostApprovalCheck,
     mut event_rx: Receiver<RCEvent>,
     registry: ClientManager<WebSshSession>,
     services: Services,
@@ -120,6 +123,7 @@ async fn run_session(
         &services,
         authorization,
         remote_address,
+        post_approval_check,
         |admitted| async {
             session.bind_target_session(admitted.id());
             let last_error = match resolve_approved_ssh_chain(&services, admitted).await {

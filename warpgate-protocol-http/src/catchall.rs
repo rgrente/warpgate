@@ -14,7 +14,8 @@ use warpgate_common_http::{
     AuthenticatedRequestContext, RequestAuthorization, SessionAuthorization, SessionKeepalive,
 };
 use warpgate_core::{
-    ConfigProvider, TargetAuthorization, TargetSessionStart, authorize_for_target,
+    ConfigProvider, TargetAuthorization, TargetAuthorizationDecision, TargetSessionStart,
+    authorize_for_target,
 };
 
 use crate::approval_gate::resolve_admin_approval;
@@ -53,8 +54,12 @@ pub async fn catchall_endpoint(
         return Ok(target_select_redirect());
     };
 
+    let Some(target_snapshot) = authorization.target().cloned() else {
+        return Ok(target_select_redirect());
+    };
+
     if remember {
-        session.set_target_name(authorization.target().name.clone());
+        session.set_target_name(target_snapshot.name.clone());
     }
 
     let RequestAuthorization::Session(_) = &ctx.auth else {
@@ -75,9 +80,17 @@ pub async fn catchall_endpoint(
 
     // Evaluate AuthZEN before registering a target session or triggering an
     // admin-approval wait so PDP-denied requests never create session records.
-    if !crate::authzen_admission::allows(session, &ctx, authorization.target()).await {
+    let proof = match crate::authzen_admission::evaluate_http(session, &ctx, &target_snapshot).await
+    {
+        crate::authzen_admission::WebClientAuthzenOutcome::Allowed(proof) => Some(proof),
+        crate::authzen_admission::WebClientAuthzenOutcome::Disabled => None,
+        crate::authzen_admission::WebClientAuthzenOutcome::Denied => {
+            return Err(poem::Error::from_status(poem::http::StatusCode::FORBIDDEN));
+        }
+    };
+    let Some(authorization) = authorization.into_authorized_with_proof(proof)? else {
         return Err(poem::Error::from_status(poem::http::StatusCode::FORBIDDEN));
-    }
+    };
 
     // start_target_session already sets/checks session user info
     let started = handle
@@ -163,13 +176,16 @@ fn target_belongs_on_host(
 }
 
 fn is_http_authorization(
-    authorization: TargetAuthorization,
-) -> Option<TargetAuthorization<TargetHTTPOptions>> {
-    authorization.narrow().ok()
+    authorization: TargetAuthorizationDecision,
+) -> Option<TargetAuthorizationDecision<TargetHTTPOptions>> {
+    match authorization.narrow() {
+        Ok(decision) if decision.target().is_some() => Some(decision),
+        _ => None,
+    }
 }
 
 struct RequestTarget {
-    authorization: TargetAuthorization<TargetHTTPOptions>,
+    authorization: TargetAuthorizationDecision<TargetHTTPOptions>,
     /// Whether later requests that name no target should get this one. False
     /// when something other than the user's choice fixes the target on every
     /// request (its bound domain, or a ticket): remembering it would make the
@@ -216,8 +232,8 @@ async fn get_target_for_request(
             return Ok(None);
         }
 
-        return Ok(
-            is_http_authorization(TargetAuthorization::for_ticket_session(
+        return Ok(is_http_authorization(
+            TargetAuthorizationDecision::Authorized(TargetAuthorization::for_ticket_session(
                 AuthStateUserInfo {
                     id: *user_id,
                     username: username.clone(),
@@ -225,12 +241,12 @@ async fn get_target_for_request(
                 target,
                 *ticket_id,
                 crate::common::PROTOCOL_NAME,
-            )?)
-            .map(|authorization| RequestTarget {
-                authorization,
-                remember: false,
-            }),
-        );
+            )?),
+        )
+        .map(|authorization| RequestTarget {
+            authorization,
+            remember: false,
+        }));
     }
 
     let RequestAuthorization::Session(SessionAuthorization::User { .. }) = &ctx.auth else {
@@ -300,9 +316,9 @@ async fn get_target_for_request(
         });
 
         if let Some(target) = target
-            && let Some(authorization) =
-                authorize_for_target(config_provider, &identity, target).await?
-            && let Some(authorization) = is_http_authorization(authorization)
+            && let Some(authorization) = is_http_authorization(
+                authorize_for_target(config_provider, &identity, target).await?,
+            )
         {
             return Ok(Some(RequestTarget {
                 authorization,

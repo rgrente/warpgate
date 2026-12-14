@@ -12,6 +12,7 @@ use std::fmt::{Debug, Display};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::ops::Deref;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -321,6 +322,12 @@ pub async fn register_provisional_web_client_session(
     Ok(server_handle)
 }
 
+/// Post-approval authorization check executed after [`admit`] succeeds and
+/// immediately before connecting to the target backend. Returning `false`
+/// denies the session without dialing the target.
+pub type PostApprovalCheck =
+    Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = bool> + Send>> + Send>;
+
 /// `connect` connects to target and relays until the backend is done
 pub async fn run_web_client_lifecycle<S, M, O, E, Fut>(
     session: &Arc<S>,
@@ -328,6 +335,7 @@ pub async fn run_web_client_lifecycle<S, M, O, E, Fut>(
     services: &Services,
     authorization: TargetAuthorization<O>,
     remote_address: Option<SocketAddr>,
+    post_approval_check: PostApprovalCheck,
     connect: impl FnOnce(AdmittedTarget<O>) -> Fut,
 ) where
     S: ManagedSession + Deref<Target = WebSession<M>>,
@@ -343,26 +351,80 @@ pub async fn run_web_client_lifecycle<S, M, O, E, Fut>(
         () = cancel.cancelled() => None,
         admission = admit(session, services, authorization, remote_address) => Some(admission),
     };
-    let (reason, message) = match admission {
-        Some(Ok(Admission::Admitted(admitted))) if !cancel.is_cancelled() => {
-            match connect(admitted).await {
-                Err(error) if !cancel.is_cancelled() => {
-                    (CloseReason::Error, Some(error.user_facing_reason()))
-                }
-                // The backend ended because we told it to.
-                _ => (CloseReason::Disconnected, None),
-            }
-        }
-        Some(Ok(Admission::Admitted(_))) | None => (CloseReason::Disconnected, None),
-        Some(Ok(Admission::Refused)) => (CloseReason::ApprovalRejected, None),
-        Some(Ok(Admission::Expired)) => (CloseReason::ApprovalTimedOut, None),
-        Some(Err(error)) => {
-            warn!(session=%session.id(), %error, "Failed to admit the web client session");
-            (CloseReason::Error, Some(error.user_facing_reason()))
-        }
-    };
+    let (reason, message) = resolve_admitted_lifecycle(
+        session.id(),
+        cancel,
+        admission,
+        post_approval_check,
+        connect,
+    )
+    .await;
     session.end(reason, message).await;
     registry.remove_session(session.id()).await;
+}
+
+async fn resolve_admitted_lifecycle<T, E, Fut>(
+    session_id: UserSessionId,
+    cancel: &CancellationToken,
+    admission: Option<Result<AdmissionOutcome<T>, WarpgateError>>,
+    post_approval_check: PostApprovalCheck,
+    connect: impl FnOnce(T) -> Fut,
+) -> (CloseReason, Option<String>)
+where
+    E: Display + UserFacingReason,
+    Fut: Future<Output = Result<(), E>>,
+{
+    match admission {
+        Some(Ok(AdmissionOutcome::Admitted(admitted))) if !cancel.is_cancelled() => {
+            let recheck = tokio::select! {
+                () = cancel.cancelled() => None,
+                allowed = post_approval_check() => Some(allowed),
+            };
+            match recheck {
+                Some(true) if !cancel.is_cancelled() => match connect(admitted).await {
+                    Err(error) if !cancel.is_cancelled() => {
+                        (CloseReason::Error, Some(error.user_facing_reason()))
+                    }
+                    // The backend ended because we told it to.
+                    _ => (CloseReason::Disconnected, None),
+                },
+                Some(false) => {
+                    warn!(
+                        session = %session_id,
+                        "Web client session denied by post-approval AuthZEN check"
+                    );
+                    (
+                        CloseReason::Error,
+                        Some("Access denied by authorization policy".to_owned()),
+                    )
+                }
+                Some(true) | None => (CloseReason::Disconnected, None),
+            }
+        }
+        Some(Ok(AdmissionOutcome::Admitted(_))) | None => (CloseReason::Disconnected, None),
+        Some(Ok(AdmissionOutcome::Refused)) => (CloseReason::ApprovalRejected, None),
+        Some(Ok(AdmissionOutcome::Expired)) => (CloseReason::ApprovalTimedOut, None),
+        Some(Err(error)) => {
+            warn!(session = %session_id, %error, "Failed to admit the web client session");
+            (CloseReason::Error, Some(error.user_facing_reason()))
+        }
+    }
+}
+
+enum AdmissionOutcome<T> {
+    Admitted(T),
+    Refused,
+    Expired,
+}
+
+impl<O> From<Admission<O>> for AdmissionOutcome<AdmittedTarget<O>> {
+    fn from(admission: Admission<O>) -> Self {
+        match admission {
+            Admission::Admitted(admitted) => Self::Admitted(admitted),
+            Admission::Refused => Self::Refused,
+            Admission::Expired => Self::Expired,
+        }
+    }
 }
 
 async fn admit<M, O>(
@@ -370,7 +432,7 @@ async fn admit<M, O>(
     services: &Services,
     authorization: TargetAuthorization<O>,
     remote_address: Option<SocketAddr>,
-) -> Result<Admission<O>, WarpgateError>
+) -> Result<AdmissionOutcome<AdmittedTarget<O>>, WarpgateError>
 where
     M: Sheddable + From<SessionPhase>,
     O: Send + Sync,
@@ -389,6 +451,7 @@ where
         },
     )
     .await
+    .map(AdmissionOutcome::from)
 }
 
 /// In-memory registry of live sessions, keyed by id. Each crate wraps this and adds its own
@@ -569,5 +632,119 @@ mod tests {
         outbox.replay_phase();
 
         assert_eq!(outbox.drain(), vec![TestMessage(SessionPhase::Connected)]);
+    }
+
+    #[derive(Debug)]
+    struct DummyError;
+
+    impl Display for DummyError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("dummy")
+        }
+    }
+
+    impl UserFacingReason for DummyError {
+        fn user_facing_reason(&self) -> String {
+            "dummy".to_owned()
+        }
+    }
+
+    #[tokio::test]
+    async fn post_approval_check_allows_connect_when_still_authorized() {
+        let cancel = CancellationToken::new();
+        let connected = Arc::new(AtomicBool::new(false));
+        let connected_clone = connected.clone();
+        let checked = Arc::new(AtomicBool::new(false));
+        let checked_clone = checked.clone();
+
+        let (reason, message) = resolve_admitted_lifecycle(
+            UserSessionId(uuid::Uuid::new_v4()),
+            &cancel,
+            Some(Ok(AdmissionOutcome::Admitted(()))),
+            Box::new(move || {
+                Box::pin(async move {
+                    checked_clone.store(true, Ordering::SeqCst);
+                    true
+                })
+            }),
+            move |()| async move {
+                connected_clone.store(true, Ordering::SeqCst);
+                Ok::<(), DummyError>(())
+            },
+        )
+        .await;
+
+        assert!(checked.load(Ordering::SeqCst));
+        assert!(connected.load(Ordering::SeqCst));
+        assert_eq!(reason, CloseReason::Disconnected);
+        assert_eq!(message, None);
+    }
+
+    #[tokio::test]
+    async fn post_approval_check_denies_connect_after_revocation() {
+        let cancel = CancellationToken::new();
+        let connected = Arc::new(AtomicBool::new(false));
+        let connected_clone = connected.clone();
+        let checked = Arc::new(AtomicBool::new(false));
+        let checked_clone = checked.clone();
+
+        let (reason, message) = resolve_admitted_lifecycle(
+            UserSessionId(uuid::Uuid::new_v4()),
+            &cancel,
+            Some(Ok(AdmissionOutcome::Admitted(()))),
+            Box::new(move || {
+                Box::pin(async move {
+                    checked_clone.store(true, Ordering::SeqCst);
+                    false
+                })
+            }),
+            move |()| async move {
+                connected_clone.store(true, Ordering::SeqCst);
+                Ok::<(), DummyError>(())
+            },
+        )
+        .await;
+
+        assert!(checked.load(Ordering::SeqCst));
+        assert!(
+            !connected.load(Ordering::SeqCst),
+            "backend connect must not run when post-approval AuthZEN denies"
+        );
+        assert_eq!(reason, CloseReason::Error);
+        assert_eq!(
+            message.as_deref(),
+            Some("Access denied by authorization policy")
+        );
+    }
+
+    #[tokio::test]
+    async fn refused_admission_skips_post_approval_check_and_connect() {
+        let cancel = CancellationToken::new();
+        let checked = Arc::new(AtomicBool::new(false));
+        let checked_clone = checked.clone();
+        let connected = Arc::new(AtomicBool::new(false));
+        let connected_clone = connected.clone();
+
+        let (reason, message) = resolve_admitted_lifecycle(
+            UserSessionId(uuid::Uuid::new_v4()),
+            &cancel,
+            Some(Ok(AdmissionOutcome::Refused)),
+            Box::new(move || {
+                Box::pin(async move {
+                    checked_clone.store(true, Ordering::SeqCst);
+                    true
+                })
+            }),
+            move |()| async move {
+                connected_clone.store(true, Ordering::SeqCst);
+                Ok::<(), DummyError>(())
+            },
+        )
+        .await;
+
+        assert!(!checked.load(Ordering::SeqCst));
+        assert!(!connected.load(Ordering::SeqCst));
+        assert_eq!(reason, CloseReason::ApprovalRejected);
+        assert_eq!(message, None);
     }
 }

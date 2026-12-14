@@ -25,8 +25,8 @@ use warpgate_common::auth::{
 use warpgate_common::eventhub::{EventHub, EventSender};
 use warpgate_common::helpers::username::username_eq_ci;
 use warpgate_common::{
-    Secret, TargetOptions, TargetSSHOptions, TargetSessionId, UserFacingReason, UserSessionId,
-    WarpgateError,
+    Secret, Target, TargetId, TargetOptions, TargetSSHOptions, TargetSessionId, UserFacingReason,
+    UserSessionId, WarpgateError,
 };
 use warpgate_common_http::ext::construct_external_url;
 use warpgate_core::approvals::{GateOutcome, GatedConnection};
@@ -38,8 +38,8 @@ use warpgate_core::recordings::{
 };
 use warpgate_core::{
     AdmittedTarget, ApprovedTarget, AuthorizedIdentity, ConfigProvider, Services,
-    TargetAuthorization, TargetSessionStart, WarpgateServerHandle, authorize_and_spend_ticket,
-    authorize_for_target, authorize_for_target_by_name,
+    TargetAuthorization, TargetAuthorizationDecision, TargetSessionStart, WarpgateServerHandle,
+    authorize_and_spend_ticket, authorize_for_target, authorize_for_target_by_name,
 };
 use warpgate_db_entities::Parameters;
 use warpgate_db_entities::Parameters::SshHostKeyVerificationMode;
@@ -920,15 +920,18 @@ impl ServerSession {
             Ok(Some(target)) => target,
             Ok(None) | Err(_) => return false,
         };
-        let current = match authorize_for_target(config_provider, identity, current).await {
-            Ok(Some(authorization)) => authorization,
-            Ok(None) | Err(_) => return false,
+        let current_target = match authorize_for_target(config_provider, identity, current).await {
+            Ok(TargetAuthorizationDecision::Authorized(authorization)) => {
+                authorization.target().clone()
+            }
+            Ok(TargetAuthorizationDecision::PendingExternal(pending)) => pending.target().clone(),
+            Ok(TargetAuthorizationDecision::Denied) | Err(_) => return false,
         };
 
         // Full equality is intentionally conservative: options, name,
         // approval/rate-limit policy and all other capability-bearing target
         // attributes must still describe exactly what the administrator saw.
-        current.target() == admitted.target()
+        &current_target == admitted.target()
     }
 
     async fn make_visual_connection_chain(
@@ -981,13 +984,15 @@ impl ServerSession {
                 // requirement, connection options or the target's very
                 // existence may have changed since, so authorize the current row.
                 let config_provider = self.services.config_provider.as_ref();
-                let authorization = match config_provider.get_target_by_id(target_id).await? {
+                let decision = match config_provider.get_target_by_id(target_id).await? {
                     Some(target) => authorize_for_target(config_provider, &identity, target)
                         .await?
-                        .and_then(|a| a.narrow::<TargetSSHOptions>().ok()),
-                    None => None,
+                        .narrow::<TargetSSHOptions>()
+                        .ok()
+                        .unwrap_or(TargetAuthorizationDecision::Denied),
+                    None => TargetAuthorizationDecision::Denied,
                 };
-                let Some(authorization) = authorization else {
+                let Some(target_name) = decision.target().map(|t| t.name.clone()) else {
                     warn!(
                         "Target {} not authorized for user {}",
                         target_id, identity.username
@@ -1003,23 +1008,37 @@ impl ServerSession {
                     .ok_or(WarpgateError::InconsistentState(
                         "No authenticated user".into(),
                     ))?;
-                if matches!(
+                let proof = if matches!(
                     self.authzen_proof_kind,
                     Some(crate::authzen_admission::SessionProofKind::UntargetedMenu)
-                ) && !crate::authzen_admission::allows_menu_selection(
-                    &self.services.db,
-                    self.id,
-                    target_id.0,
-                    &authorization.target().name,
-                    user_info,
-                )
-                .await
-                {
+                ) {
+                    match crate::authzen_admission::evaluate_menu_selection(
+                        &self.services.db,
+                        self.id,
+                        target_id.0,
+                        &target_name,
+                        user_info,
+                    )
+                    .await
+                    {
+                        crate::authzen_admission::SshAuthzenOutcome::Allowed(proof) => Some(proof),
+                        crate::authzen_admission::SshAuthzenOutcome::Disabled => None,
+                        crate::authzen_admission::SshAuthzenOutcome::Denied => {
+                            self.emit_service_message("Access denied")?;
+                            self.request_disconnect();
+                            self.disconnect_server().await;
+                            return Ok(());
+                        }
+                    }
+                } else {
+                    None
+                };
+                let Some(authorization) = decision.into_authorized_with_proof(proof)? else {
                     self.emit_service_message("Access denied")?;
                     self.request_disconnect();
                     self.disconnect_server().await;
                     return Ok(());
-                }
+                };
                 let started = self
                     .server_handle
                     .lock()
@@ -1241,22 +1260,22 @@ impl ServerSession {
             .ok_or(WarpgateError::InconsistentState("No username".into()))?;
         let username = user_info.username.as_str();
 
-        let mut authorized_ids = if warpgate_common::authzen::is_external_only_mode() {
-            self.services
-                .config_provider
-                .list_targets()
-                .await?
-                .into_iter()
-                .map(|t| t.id)
-                .collect()
+        let all_targets = self.services.config_provider.list_targets().await?;
+        let locally_authorized_ids = if warpgate_common::authzen::is_external_only_mode() {
+            None
         } else {
-            self.services
-                .config_provider
-                .authorized_target_ids(user_info.id)
-                .await?
+            Some(
+                self.services
+                    .config_provider
+                    .authorized_target_ids(user_info.id)
+                    .await?,
+            )
         };
 
-        let candidate_ids: Vec<_> = authorized_ids.iter().copied().collect();
+        let mut authorized_targets =
+            ssh_menu_candidates(all_targets, locally_authorized_ids.as_ref(), username);
+
+        let candidate_ids: Vec<_> = authorized_targets.iter().map(|(t, _)| t.id).collect();
         if let Some(search_ids) = crate::authzen_admission::authorized_menu_target_ids(
             &self.services.db,
             self.id,
@@ -1266,26 +1285,8 @@ impl ServerSession {
         .await
         .map_err(|error| anyhow::anyhow!(error))?
         {
-            authorized_ids.retain(|id| search_ids.contains(id));
+            authorized_targets.retain(|(target, _)| search_ids.contains(&target.id));
         }
-
-        let mut authorized_targets = self
-            .services
-            .config_provider
-            .list_targets()
-            .await?
-            .into_iter()
-            .filter(|target| authorized_ids.contains(&target.id))
-            .filter_map(|target| match target.options.clone() {
-                TargetOptions::Ssh(mut options) => {
-                    if options.username.is_empty() {
-                        options.username = username.to_string();
-                    }
-                    Some((target, options))
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
 
         authorized_targets.sort_by(|(left, _), (right, _)| left.name.cmp(&right.name));
 
@@ -2725,18 +2726,46 @@ impl ServerSession {
                         let authorization = if target_name.is_empty() {
                             None
                         } else {
-                            let Some(authorization) = authorize_for_target_by_name(
+                            let decision = authorize_for_target_by_name(
                                 self.services.config_provider.as_ref(),
                                 &identity,
                                 target_name,
                             )
-                            .await?
-                            else {
-                                warn!(
-                                    "Target {} not authorized for user {}",
-                                    target_name, username
-                                );
-                                return Ok(AuthResult::Rejected);
+                            .await?;
+                            let authorization = match decision {
+                                TargetAuthorizationDecision::Authorized(auth) => auth,
+                                TargetAuthorizationDecision::PendingExternal(pending) => {
+                                    let target_id = pending.target().id.0;
+                                    let resolved_name = pending.target().name.clone();
+                                    match crate::authzen_admission::evaluate_named_target(
+                                        &self.services.db,
+                                        self.id,
+                                        target_id,
+                                        &resolved_name,
+                                        &user_info,
+                                    )
+                                    .await
+                                    {
+                                        crate::authzen_admission::SshAuthzenOutcome::Allowed(
+                                            proof,
+                                        ) => pending.authorize_with_proof(proof)?,
+                                        crate::authzen_admission::SshAuthzenOutcome::Denied
+                                        | crate::authzen_admission::SshAuthzenOutcome::Disabled => {
+                                            warn!(
+                                                "Target {} denied by AuthZEN for user {}",
+                                                target_name, username
+                                            );
+                                            return Ok(AuthResult::Rejected);
+                                        }
+                                    }
+                                }
+                                TargetAuthorizationDecision::Denied => {
+                                    warn!(
+                                        "Target {} not authorized for user {}",
+                                        target_name, username
+                                    );
+                                    return Ok(AuthResult::Rejected);
+                                }
                             };
                             Some(authorization)
                         };
@@ -2981,5 +3010,105 @@ impl Drop for ServerSession {
         let _ = self.rc_abort_tx.send(());
         info!("Closed session");
         debug!("Dropped");
+    }
+}
+
+/// Filter targets down to eligible SSH menu candidates before building the
+/// candidate ID list sent to AuthZEN batch evaluation, so non-SSH targets are
+/// never evaluated as `Protocol::Ssh` and do not count toward batch limits.
+fn ssh_menu_candidates(
+    targets: Vec<Target>,
+    locally_authorized_ids: Option<&HashSet<TargetId>>,
+    username: &str,
+) -> Vec<(Target, TargetSSHOptions)> {
+    targets
+        .into_iter()
+        .filter(|target| {
+            matches!(target.options, TargetOptions::Ssh(_))
+                && locally_authorized_ids.is_none_or(|ids| ids.contains(&target.id))
+        })
+        .filter_map(|target| match target.options.clone() {
+            TargetOptions::Ssh(mut options) => {
+                if options.username.is_empty() {
+                    options.username = username.to_string();
+                }
+                Some((target, options))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_target(name: &str, options: TargetOptions) -> Target {
+        Target {
+            id: TargetId(Uuid::new_v4()),
+            name: name.to_owned(),
+            description: String::new(),
+            allow_roles: vec![],
+            options,
+            rate_limit_bytes_per_second: None,
+            group_id: None,
+            ticket_max_duration_seconds: None,
+            ticket_requests_disabled: false,
+            ticket_require_approval: false,
+            require_approval: false,
+            ticket_max_uses: None,
+            provider: None,
+        }
+    }
+
+    #[test]
+    fn ssh_menu_candidates_excludes_non_ssh_targets_before_pdp_batching() {
+        let ssh_allowed = make_target(
+            "ssh-allowed",
+            serde_json::from_value(
+                serde_json::json!({"ssh": {"host": "a.example", "username": ""}}),
+            )
+            .unwrap(),
+        );
+        let ssh_denied = make_target(
+            "ssh-denied",
+            serde_json::from_value(
+                serde_json::json!({"ssh": {"host": "b.example", "username": "root"}}),
+            )
+            .unwrap(),
+        );
+        let http_target = make_target(
+            "web-app",
+            serde_json::from_value(serde_json::json!({"http": {"url": "https://app.example"}}))
+                .unwrap(),
+        );
+        let pg_target = make_target(
+            "pg-db",
+            serde_json::from_value(
+                serde_json::json!({"postgres": {"host": "pg.example", "username": "pg"}}),
+            )
+            .unwrap(),
+        );
+
+        let all = vec![
+            ssh_allowed.clone(),
+            ssh_denied.clone(),
+            http_target.clone(),
+            pg_target.clone(),
+        ];
+
+        // Hybrid/local mode: both local RBAC and SSH protocol filter apply.
+        let local_ids = HashSet::from([ssh_allowed.id, http_target.id, pg_target.id]);
+        let candidates = ssh_menu_candidates(all.clone(), Some(&local_ids), "alice");
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].0.id, ssh_allowed.id);
+        assert_eq!(candidates[0].1.username, "alice");
+
+        // External-only mode: non-SSH targets are still excluded before batching.
+        let external_candidates = ssh_menu_candidates(all, None, "alice");
+        let ids: HashSet<_> = external_candidates.iter().map(|(t, _)| t.id).collect();
+        assert_eq!(ids, HashSet::from([ssh_allowed.id, ssh_denied.id]));
+        assert!(!ids.contains(&http_target.id));
+        assert!(!ids.contains(&pg_target.id));
     }
 }

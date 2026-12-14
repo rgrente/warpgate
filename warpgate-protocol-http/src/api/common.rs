@@ -1,19 +1,24 @@
 use poem::session::Session;
 use poem::web::websocket::WebSocket;
 use poem::{Endpoint, EndpointExt, FromRequest, IntoResponse, Response};
-use sea_orm::{DatabaseConnection, EntityTrait};
+use sea_orm::{
+    ColumnTrait, Condition, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
+};
+use time::OffsetDateTime;
 use tracing::info;
 use uuid::Uuid;
 use warpgate_admin::api::cluster_proxy::{Owner, forward_websocket};
 use warpgate_common::{
-    Protocol, TargetId, TargetOptions, UserId, UserSessionId, WarpgateConfig, WarpgateError,
+    Protocol, Target, TargetId, TargetOptions, UserId, UserSessionId, WarpgateConfig, WarpgateError,
 };
 use warpgate_common_http::auth::{
     AuthenticatedRequestContext, FullUserAuthorization, web_reauth_required,
 };
+use warpgate_common_http::{RequestAuthorization, SessionAuthorization};
 use warpgate_core::logging::{AuditEvent, CredentialChange, CredentialChangedVia};
 use warpgate_core::{ConfigProvider, TargetAuthorization, authorize_for_target};
 use warpgate_db_entities as entities;
+use warpgate_web_clients_common::PostApprovalCheck;
 
 use crate::common::SessionExt;
 use crate::session::SessionStore;
@@ -113,21 +118,17 @@ pub async fn authorize_web_client_target(
     };
 
     let identity = full.identity(protocol);
-    let Some(authorization) = authorize_for_target(config_provider, &identity, target).await?
-    else {
+    let decision = authorize_for_target(config_provider, &identity, target).await?;
+    let Some(target_ref) = decision.target().cloned() else {
         return Ok(WebClientTargetAccess::Forbidden);
     };
 
-    match crate::authzen_admission::allows_web_client(
-        session,
-        ctx,
-        authorization.target(),
-        protocol,
-    )
-    .await
-    {
-        crate::authzen_admission::WebClientAuthzenOutcome::Allowed => {
-            Ok(WebClientTargetAccess::Authorized(authorization))
+    match crate::authzen_admission::allows_web_client(session, ctx, &target_ref, protocol).await {
+        crate::authzen_admission::WebClientAuthzenOutcome::Allowed(proof) => {
+            match decision.into_authorized_with_proof(Some(proof))? {
+                Some(authorization) => Ok(WebClientTargetAccess::Authorized(authorization)),
+                None => Ok(WebClientTargetAccess::Forbidden),
+            }
         }
         crate::authzen_admission::WebClientAuthzenOutcome::Denied => {
             Ok(WebClientTargetAccess::Forbidden)
@@ -141,11 +142,87 @@ pub async fn authorize_web_client_target(
                     && !warpgate_web_ssh::ssh_authzen_allows_browser_clients())
             {
                 Ok(WebClientTargetAccess::Forbidden)
-            } else {
+            } else if let Some(authorization) = decision.into_local_authorized() {
                 Ok(WebClientTargetAccess::Authorized(authorization))
+            } else {
+                Ok(WebClientTargetAccess::Forbidden)
             }
         }
     }
+}
+
+/// Builds the post-approval authorization check run by browser SSH and browser
+/// desktop clients after delayed admin approval and immediately before dialing
+/// the backend target. Verifies the parent user session is still active (not
+/// ended, revoked, or logged out) and re-evaluates AuthZEN policy and OIDC
+/// claims freshness.
+pub fn web_client_post_approval_check(
+    ctx: &AuthenticatedRequestContext,
+    session: &Session,
+    target: Target,
+    protocol: Protocol,
+) -> PostApprovalCheck {
+    let ctx = ctx.clone();
+    let session = session.clone();
+    Box::new(move || {
+        Box::pin(async move {
+            if !is_user_session_active(&ctx.services().db, &ctx.auth, &session).await {
+                return false;
+            }
+            match crate::authzen_admission::allows_web_client(&session, &ctx, &target, protocol)
+                .await
+            {
+                crate::authzen_admission::WebClientAuthzenOutcome::Allowed(_) => true,
+                crate::authzen_admission::WebClientAuthzenOutcome::Denied => false,
+                crate::authzen_admission::WebClientAuthzenOutcome::Disabled => {
+                    !(warpgate_common::authzen::deny_uncovered_protocols()
+                        || (ssh_authzen_guards_browser_protocol(protocol)
+                            && !warpgate_web_ssh::ssh_authzen_allows_browser_clients()))
+                }
+            }
+        })
+    })
+}
+
+async fn is_user_session_active(
+    db: &DatabaseConnection,
+    auth: &RequestAuthorization,
+    session: &Session,
+) -> bool {
+    let user_id = match auth {
+        RequestAuthorization::Session(SessionAuthorization::User { user_id, .. }) => *user_id,
+        RequestAuthorization::UserToken { .. } => return true,
+        _ => return false,
+    };
+
+    let Some(session_id) = session.get_session_id() else {
+        return false;
+    };
+
+    let Ok(Some(user_session)) = entities::UserSession::Entity::find_by_id(session_id)
+        .one(db)
+        .await
+    else {
+        return false;
+    };
+    if user_session.ended.is_some() || user_session.user_id != Some(user_id) {
+        return false;
+    }
+
+    // Also verify an unexpired backing HttpSession row still references this
+    // user session: local logout clears `HttpSession.user_session_id`
+    // immediately even before the orphan sweep marks `UserSession.ended`.
+    let now = OffsetDateTime::now_utc();
+    entities::HttpSession::Entity::find()
+        .filter(entities::HttpSession::Column::UserSessionId.eq(session_id))
+        .filter(
+            Condition::any()
+                .add(entities::HttpSession::Column::Expires.is_null())
+                .add(entities::HttpSession::Column::Expires.gt(now)),
+        )
+        .count(db)
+        .await
+        .is_ok_and(|count| count > 0)
 }
 
 const fn ssh_authzen_guards_browser_protocol(protocol: Protocol) -> bool {
@@ -203,6 +280,130 @@ mod tests {
         assert!(ssh_authzen_guards_browser_protocol(Protocol::Ssh));
         assert!(!ssh_authzen_guards_browser_protocol(Protocol::Rdp));
         assert!(!ssh_authzen_guards_browser_protocol(Protocol::Vnc));
+    }
+
+    #[tokio::test]
+    async fn post_approval_session_liveness_rejects_logged_out_revoked_and_expired_sessions() {
+        use sea_orm::ActiveValue::Set;
+        use sea_orm::{ActiveModelTrait, Database};
+        use time::Duration;
+
+        entities::Parameters::set_config_migration_values(
+            entities::Parameters::ConfigMigrationValues::default(),
+        );
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        warpgate_db_migrations::migrate_database(&db).await.unwrap();
+
+        let user_id = UserId(Uuid::new_v4());
+        let other_user_id = UserId(Uuid::new_v4());
+        let session_id = UserSessionId(Uuid::new_v4());
+        let auth = RequestAuthorization::Session(SessionAuthorization::User {
+            user_id,
+            username: "alice".into(),
+        });
+        let wrong_user_auth = RequestAuthorization::Session(SessionAuthorization::User {
+            user_id: other_user_id,
+            username: "bob".into(),
+        });
+        let session = Session::default();
+
+        // Missing session_id fails closed.
+        assert!(!is_user_session_active(&db, &auth, &session).await);
+
+        session.set(crate::session::SESSION_ID_SESSION_KEY, session_id);
+        // Non-existent DB row fails closed.
+        assert!(!is_user_session_active(&db, &auth, &session).await);
+
+        let now = OffsetDateTime::now_utc();
+        entities::UserSession::ActiveModel {
+            id: Set(session_id),
+            user_id: Set(Some(user_id)),
+            username: Set(Some("alice".into())),
+            remote_address: Set("127.0.0.1".into()),
+            started: Set(now),
+            ended: Set(None),
+            protocol: Set(Protocol::Http.to_string()),
+            node_id: Set(None),
+            auth_state_node_id: Set(None),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        // No HttpSession backing row yet -> inactive.
+        assert!(!is_user_session_active(&db, &auth, &session).await);
+
+        entities::HttpSession::ActiveModel {
+            id: Set("cookie-1".into()),
+            expires: Set(Some(now + Duration::minutes(10))),
+            data: Set("{}".into()),
+            updated: Set(now),
+            user_session_id: Set(Some(session_id)),
+            sso_provider: Set(None),
+            sso_subject: Set(None),
+            sso_sid: Set(None),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        // Active UserSession + unexpired HttpSession -> active.
+        assert!(is_user_session_active(&db, &auth, &session).await);
+        // Mismatched user_id -> inactive.
+        assert!(!is_user_session_active(&db, &wrong_user_auth, &session).await);
+
+        // Expired HttpSession -> inactive even before GC.
+        entities::HttpSession::Entity::update_many()
+            .col_expr(
+                entities::HttpSession::Column::Expires,
+                sea_orm::sea_query::Expr::value(Some(now - Duration::seconds(1))),
+            )
+            .filter(entities::HttpSession::Column::Id.eq("cookie-1"))
+            .exec(&db)
+            .await
+            .unwrap();
+        assert!(!is_user_session_active(&db, &auth, &session).await);
+
+        // Restore expiry, then simulate local logout clearing HttpSession.user_session_id
+        // while UserSession.ended is still None.
+        entities::HttpSession::Entity::update_many()
+            .col_expr(
+                entities::HttpSession::Column::Expires,
+                sea_orm::sea_query::Expr::value(Some(now + Duration::minutes(10))),
+            )
+            .filter(entities::HttpSession::Column::Id.eq("cookie-1"))
+            .exec(&db)
+            .await
+            .unwrap();
+        assert!(is_user_session_active(&db, &auth, &session).await);
+
+        entities::HttpSession::Entity::update_many()
+            .col_expr(
+                entities::HttpSession::Column::UserSessionId,
+                sea_orm::sea_query::Expr::value(Option::<UserSessionId>::None),
+            )
+            .filter(entities::HttpSession::Column::Id.eq("cookie-1"))
+            .exec(&db)
+            .await
+            .unwrap();
+        assert!(!is_user_session_active(&db, &auth, &session).await);
+
+        // Re-link HttpSession, then simulate admin revocation / back-channel logout.
+        entities::HttpSession::Entity::update_many()
+            .col_expr(
+                entities::HttpSession::Column::UserSessionId,
+                sea_orm::sea_query::Expr::value(Some(session_id)),
+            )
+            .filter(entities::HttpSession::Column::Id.eq("cookie-1"))
+            .exec(&db)
+            .await
+            .unwrap();
+        assert!(is_user_session_active(&db, &auth, &session).await);
+
+        warpgate_core::user_sessions::revoke(&db, session_id)
+            .await
+            .unwrap();
+        assert!(!is_user_session_active(&db, &auth, &session).await);
     }
 }
 

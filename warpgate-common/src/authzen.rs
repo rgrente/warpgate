@@ -9,7 +9,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderName, HeaderValue};
+use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use url::Url;
 use uuid::Uuid;
@@ -436,6 +436,9 @@ impl AuthzenClient {
     ) -> Result<Self, AuthzenClientError> {
         let name = HeaderName::from_bytes(header_name.as_ref().as_bytes())
             .map_err(|_| AuthzenClientError::InvalidModelIdHeader)?;
+        if matches!(name, AUTHORIZATION | CONTENT_TYPE | HOST | CONTENT_LENGTH) {
+            return Err(AuthzenClientError::InvalidModelIdHeader);
+        }
         let mut value = HeaderValue::from_str(model_id.as_ref())
             .map_err(|_| AuthzenClientError::InvalidModelIdHeader)?;
         if value.is_empty() {
@@ -750,15 +753,36 @@ pub enum AuthzenEnvConfigError {
     MissingSearchEndpoint,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AuthzenEnvConfig {
     pub endpoint: Url,
     pub search_endpoint: Option<Url>,
     pub evaluations_endpoint: Option<Url>,
     pub auth_scheme: crate::config::AuthzenAuthScheme,
-    pub bearer: String,
+    pub bearer: crate::Secret<String>,
     pub model: Option<(String, String)>,
     pub vocabulary: AuthzenTargetVocabulary,
+}
+
+impl fmt::Debug for AuthzenEnvConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AuthzenEnvConfig")
+            .field("endpoint", &self.endpoint)
+            .field("search_endpoint", &self.search_endpoint)
+            .field("evaluations_endpoint", &self.evaluations_endpoint)
+            .field("auth_scheme", &self.auth_scheme)
+            .field("bearer", &"[REDACTED]")
+            .field(
+                "model",
+                &self
+                    .model
+                    .as_ref()
+                    .map(|(header, _)| (header, "[REDACTED]")),
+            )
+            .field("vocabulary", &self.vocabulary)
+            .finish()
+    }
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]
@@ -933,7 +957,7 @@ impl AuthzenEnvConfig {
             search_endpoint,
             evaluations_endpoint: None,
             auth_scheme: crate::config::AuthzenAuthScheme::Bearer,
-            bearer,
+            bearer: crate::Secret::new(bearer),
             model,
             vocabulary,
         }))
@@ -943,7 +967,7 @@ impl AuthzenEnvConfig {
         let key = ClientPoolKey {
             endpoint: self.endpoint.as_str().to_owned(),
             auth_scheme: self.auth_scheme,
-            bearer: self.bearer.clone(),
+            bearer: self.bearer.expose_secret().clone(),
             model: self.model.clone(),
         };
         let pool = CLIENT_POOL.get_or_init(|| Mutex::new(HashMap::new()));
@@ -955,7 +979,7 @@ impl AuthzenEnvConfig {
 
         let client = AuthzenClient::new_with_scheme(
             self.endpoint.clone(),
-            &self.bearer,
+            self.bearer.expose_secret(),
             self.auth_scheme,
             AuthzenTimeouts {
                 request: Duration::from_secs(5),
@@ -1058,7 +1082,7 @@ impl AuthzenEnvConfig {
             search_endpoint,
             evaluations_endpoint,
             auth_scheme: cfg.auth_scheme,
-            bearer,
+            bearer: crate::Secret::new(bearer),
             model,
             vocabulary,
         }))
@@ -1116,7 +1140,12 @@ impl BearerToken {
         token: &str,
         scheme: crate::config::AuthzenAuthScheme,
     ) -> Result<Self, AuthzenClientError> {
-        if token.is_empty() {
+        if token.trim().is_empty() {
+            return Err(AuthzenClientError::InvalidBearerToken);
+        }
+        if scheme == crate::config::AuthzenAuthScheme::Bearer
+            && token.chars().any(char::is_whitespace)
+        {
             return Err(AuthzenClientError::InvalidBearerToken);
         }
         let prefix = match scheme {
@@ -2203,11 +2232,31 @@ mod tests {
             Err(AuthzenClientError::InvalidModelIdHeader)
         ));
         assert!(matches!(
-            AuthzenClient::new(endpoint, TOKEN, timeouts())
+            AuthzenClient::new(endpoint.clone(), TOKEN, timeouts())
                 .unwrap()
                 .with_model_id_header("x-policy-model", ""),
             Err(AuthzenClientError::InvalidModelIdHeader)
         ));
+        for reserved in [
+            "authorization",
+            "Authorization",
+            "content-type",
+            "Content-Type",
+            "host",
+            "HOST",
+            "content-length",
+            "Content-Length",
+        ] {
+            assert!(
+                matches!(
+                    AuthzenClient::new(endpoint.clone(), TOKEN, timeouts())
+                        .unwrap()
+                        .with_model_id_header(reserved, MODEL_ID),
+                    Err(AuthzenClientError::InvalidModelIdHeader)
+                ),
+                "expected reserved header {reserved:?} to be rejected"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2262,6 +2311,29 @@ mod tests {
             AuthzenClient::new(endpoint.clone(), "", timeouts()),
             Err(AuthzenClientError::InvalidBearerToken)
         ));
+        for invalid_bearer in ["   ", "\t", "tok en", " token", "token ", "tok\ten"] {
+            assert!(
+                matches!(
+                    AuthzenClient::new(endpoint.clone(), invalid_bearer, timeouts()),
+                    Err(AuthzenClientError::InvalidBearerToken)
+                ),
+                "expected bearer token {invalid_bearer:?} to be rejected"
+            );
+        }
+        for whitespace_only in ["", "   ", "\t"] {
+            assert!(
+                matches!(
+                    AuthzenClient::new_with_scheme(
+                        endpoint.clone(),
+                        whitespace_only,
+                        crate::config::AuthzenAuthScheme::Basic,
+                        timeouts(),
+                    ),
+                    Err(AuthzenClientError::InvalidBearerToken)
+                ),
+                "expected Basic token {whitespace_only:?} to be rejected"
+            );
+        }
 
         let debug = format!(
             "{:?}",
@@ -2269,6 +2341,29 @@ mod tests {
         );
         assert!(debug.contains("[REDACTED]"));
         assert!(!debug.contains(TOKEN));
+    }
+
+    #[test]
+    fn authzen_env_config_debug_redacts_bearer_and_model_id() {
+        const SECRET_BEARER: &str = "super-secret-pdp-token";
+        const SECRET_MODEL: &str = "01HZZZ-SENSITIVE-MODEL-VALUE";
+        let cfg = AuthzenEnvConfig {
+            endpoint: Url::parse("https://pdp.example/access/v1/evaluation").unwrap(),
+            search_endpoint: None,
+            evaluations_endpoint: None,
+            auth_scheme: crate::config::AuthzenAuthScheme::Bearer,
+            bearer: crate::Secret::new(SECRET_BEARER.to_owned()),
+            model: Some((
+                "openfga-authorization-model-id".to_owned(),
+                SECRET_MODEL.to_owned(),
+            )),
+            vocabulary: AuthzenTargetVocabulary::new("connect", "target").unwrap(),
+        };
+        let debug = format!("{cfg:?}");
+        assert!(!debug.contains(SECRET_BEARER));
+        assert!(!debug.contains(SECRET_MODEL));
+        assert!(debug.contains("openfga-authorization-model-id"));
+        assert!(debug.contains("[REDACTED]"));
     }
 
     #[test]
@@ -2325,6 +2420,30 @@ mod tests {
             }
         }))
         .unwrap();
+        // Secure-by-default: omitting `deny_uncovered_protocols` defaults to `true`.
+        assert!(
+            valid_yaml
+                .authzen
+                .as_ref()
+                .unwrap()
+                .deny_uncovered_protocols
+        );
+        let explicit_allow_uncovered: AuthorizationConfig = serde_json::from_value(json!({
+            "mode": "hybrid",
+            "authzen": {
+                "evaluation_endpoint": "https://pdp.example/access/v1/evaluation",
+                "bearer_token_env": "MY_PDP_TOKEN",
+                "deny_uncovered_protocols": false
+            }
+        }))
+        .unwrap();
+        assert!(
+            !explicit_allow_uncovered
+                .authzen
+                .as_ref()
+                .unwrap()
+                .deny_uncovered_protocols
+        );
         let parsed = AuthzenEnvConfig::from_authorization_config(&valid_yaml, |name| {
             (name == "MY_PDP_TOKEN").then(|| OsString::from("secret-token"))
         })
@@ -2332,7 +2451,7 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.vocabulary.action().as_str(), "connect");
         assert_eq!(parsed.vocabulary.resource_type().as_str(), "target");
-        assert_eq!(parsed.bearer, "secret-token");
+        assert_eq!(parsed.bearer.expose_secret(), "secret-token");
 
         let mut bad_http: AuthzenYamlConfig = valid_yaml.authzen.clone().unwrap();
         bad_http.evaluation_endpoint = "http://pdp.example/access/v1/evaluation".to_owned();

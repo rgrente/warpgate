@@ -21,8 +21,9 @@ use warpgate_common_http::logging::get_client_ip_addr;
 use warpgate_core::logging::AuditEvent;
 use warpgate_core::login_protection::FailedAttemptInfo;
 use warpgate_core::{
-    AuthorizedIdentity, ConfigProvider, Services, TargetAuthorization, ValidatedTicket,
-    authorize_for_target, validate_ticket, vet_credential_bearer, wait_for_auth_completion,
+    AuthorizedIdentity, ConfigProvider, Services, TargetAuthorization, TargetAuthorizationDecision,
+    ValidatedTicket, authorize_for_target, validate_ticket, vet_credential_bearer,
+    wait_for_auth_completion,
 };
 use warpgate_db_entities::{CertificateCredential, CertificateRevocation, Parameters};
 
@@ -227,25 +228,32 @@ pub async fn authorize_kubernetes_target(
     // factor on top of the transport identity; otherwise use the identity directly.
     let identity =
         authorize_kubernetes_identity(services, user, client_ip, &target.name, session_id).await?;
-    let authorization =
+    let decision =
         authorize_k8s_target(services.config_provider.as_ref(), target, &identity).await?;
+    let Some(target_ref) = decision.target() else {
+        return Err(poem::Error::from_status(poem::http::StatusCode::FORBIDDEN));
+    };
 
-    match warpgate_core::approvals::evaluate_protocol_authzen(
+    let proof = match warpgate_core::approvals::evaluate_protocol_authzen(
         &services.db,
         session_id,
-        &authorization.target().name,
-        authorization.target().id,
+        &target_ref.name,
+        target_ref.id,
         warpgate_common::Protocol::Kubernetes,
         user.id,
     )
     .await
     {
-        warpgate_core::approvals::ProtocolAuthzenOutcome::Disabled
-        | warpgate_core::approvals::ProtocolAuthzenOutcome::Allowed => Ok(authorization),
+        warpgate_core::approvals::ProtocolAuthzenOutcome::Disabled => None,
+        warpgate_core::approvals::ProtocolAuthzenOutcome::Allowed(proof) => Some(proof),
         warpgate_core::approvals::ProtocolAuthzenOutcome::Denied => {
-            Err(poem::Error::from_status(poem::http::StatusCode::FORBIDDEN))
+            return Err(poem::Error::from_status(poem::http::StatusCode::FORBIDDEN));
         }
-    }
+    };
+
+    decision
+        .into_authorized_with_proof(proof)?
+        .ok_or_else(|| poem::Error::from_status(poem::http::StatusCode::FORBIDDEN))
 }
 
 /// For joining a session another node admitted. Re-checks roles but skips the
@@ -262,7 +270,10 @@ pub async fn authorize_kubernetes_join(
     }
 
     let identity = AuthorizedIdentity::for_authenticated_session(user.into(), crate::PROTOCOL_NAME);
-    authorize_k8s_target(services.config_provider.as_ref(), target, &identity).await
+    authorize_k8s_target(services.config_provider.as_ref(), target, &identity)
+        .await?
+        .into_local_authorized()
+        .ok_or_else(|| poem::Error::from_status(poem::http::StatusCode::FORBIDDEN))
 }
 
 fn target_not_found(target_name: &str) -> poem::Error {
@@ -501,16 +512,16 @@ async fn authorize_k8s_target<C: ConfigProvider + Send>(
     config_provider: &C,
     target: Target,
     identity: &AuthorizedIdentity,
-) -> poem::Result<TargetAuthorization<TargetKubernetesOptions>> {
+) -> poem::Result<TargetAuthorizationDecision<TargetKubernetesOptions>> {
     let target_name = target.name.clone();
-    authorize_for_target(config_provider, identity, target)
-        .await?
-        .ok_or_else(|| {
-            poem::Error::from_string(
-                format!("Access denied to target: {target_name}"),
-                poem::http::StatusCode::FORBIDDEN,
-            )
-        })?
+    let decision = authorize_for_target(config_provider, identity, target).await?;
+    if decision.target().is_none() {
+        return Err(poem::Error::from_string(
+            format!("Access denied to target: {target_name}"),
+            poem::http::StatusCode::FORBIDDEN,
+        ));
+    }
+    decision
         .narrow()
         .map_err(|_| target_not_found(&target_name))
 }

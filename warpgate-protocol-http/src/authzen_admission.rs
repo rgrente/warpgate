@@ -11,6 +11,7 @@ use warpgate_common::authzen::{
 use warpgate_common::helpers::logging::format_related_ids;
 use warpgate_common::{Protocol, Target, TargetId, UserId, UserSessionId};
 use warpgate_common_http::AuthenticatedRequestContext;
+use warpgate_core::ExternalAuthorizationProof;
 use warpgate_sso::VerifiedOidcClaims;
 
 use crate::common::SessionExt;
@@ -61,18 +62,40 @@ fn load_config() -> Result<Option<AuthzenEnvConfig>, ConfigError> {
     AuthzenEnvConfig::from_runtime_or_env(&ENV_KEYS, true).map_err(ConfigError::from)
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+/// Returns `true` when HTTP AuthZEN (`warpgate.yaml` or
+/// `WARPGATE_HTTP_AUTHZEN_*`) is enabled, required, or misconfigured
+/// (fail-closed).
+pub(crate) fn is_active() -> bool {
+    is_active_for_config(&load_config())
+}
+
+fn is_active_for_config(config: &Result<Option<AuthzenEnvConfig>, ConfigError>) -> bool {
+    !matches!(config, Ok(None))
+}
+
+#[derive(Debug)]
 pub enum WebClientAuthzenOutcome {
     Disabled,
-    Allowed,
+    Allowed(ExternalAuthorizationProof),
     Denied,
+}
+
+/// Evaluates HTTP proxy target admission against the HTTP AuthZEN PDP when configured.
+pub async fn evaluate_http(
+    session: &Session,
+    ctx: &AuthenticatedRequestContext,
+    target: &Target,
+) -> WebClientAuthzenOutcome {
+    allows_for_protocol(session, ctx, target, Protocol::Http).await
 }
 
 /// Unconfigured HTTP retains its historical behavior. Every configured error,
 /// missing verified identity, denial, timeout, and transport error fails closed.
 pub async fn allows(session: &Session, ctx: &AuthenticatedRequestContext, target: &Target) -> bool {
-    allows_for_protocol(session, ctx, target, Protocol::Http).await
-        != WebClientAuthzenOutcome::Denied
+    !matches!(
+        evaluate_http(session, ctx, target).await,
+        WebClientAuthzenOutcome::Denied
+    )
 }
 
 /// Evaluates an in-browser client target (`ssh`, `rdp`, `vnc`) against the
@@ -117,13 +140,15 @@ async fn allows_for_protocol(
     )
     .await;
     match result {
-        Ok(allowed) => {
-            audit_decision(ctx, session, target, allowed);
-            if allowed {
-                WebClientAuthzenOutcome::Allowed
-            } else {
-                WebClientAuthzenOutcome::Denied
-            }
+        Ok(Some(user_id)) => {
+            audit_decision(ctx, session, target, true);
+            WebClientAuthzenOutcome::Allowed(ExternalAuthorizationProof::from_verified_decision(
+                user_id, target.id, protocol,
+            ))
+        }
+        Ok(None) => {
+            audit_decision(ctx, session, target, false);
+            WebClientAuthzenOutcome::Denied
         }
         Err(reason) => {
             audit_operational(ctx, session, target, reason);
@@ -139,9 +164,20 @@ async fn evaluate<S: AuthorizationDecisionService>(
     protocol: Protocol,
     service: &S,
     vocabulary: AuthzenTargetVocabulary,
-) -> Result<bool, &'static str> {
-    let Some((user_id, session_id, subject)) = fresh_subject(session, ctx) else {
-        return Ok(false);
+) -> Result<Option<UserId>, &'static str> {
+    evaluate_with_auth(session, &ctx.auth, target, protocol, service, vocabulary).await
+}
+
+async fn evaluate_with_auth<S: AuthorizationDecisionService>(
+    session: &Session,
+    auth: &warpgate_common_http::RequestAuthorization,
+    target: &Target,
+    protocol: Protocol,
+    service: &S,
+    vocabulary: AuthzenTargetVocabulary,
+) -> Result<Option<UserId>, &'static str> {
+    let Some((user_id, session_id, subject)) = fresh_subject_from_auth(session, auth) else {
+        return Ok(None);
     };
     let allowed = service
         .evaluate(&AuthzenDecisionRequest::target_with_vocabulary(
@@ -153,12 +189,18 @@ async fn evaluate<S: AuthorizationDecisionService>(
         .await
         .map_err(|_| "policy evaluation failed")?;
     if !allowed {
-        return Ok(false);
+        return Ok(None);
     }
 
     // Re-check the binding and token expiry at the actual allow point. This
     // also rejects a session projection changed during the PDP round trip.
-    Ok(fresh_subject(session, ctx).is_some_and(|fresh| fresh == (user_id, session_id, subject)))
+    if fresh_subject_from_auth(session, auth)
+        .is_some_and(|fresh| fresh == (user_id, session_id, subject))
+    {
+        Ok(Some(user_id))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Return the externally authorized target IDs for the exact browser identity
@@ -235,7 +277,14 @@ fn fresh_subject(
     session: &Session,
     ctx: &AuthenticatedRequestContext,
 ) -> Option<(UserId, UserSessionId, AuthzenSubject)> {
-    let user = ctx.auth.as_full_user()?;
+    fresh_subject_from_auth(session, &ctx.auth)
+}
+
+fn fresh_subject_from_auth(
+    session: &Session,
+    auth: &warpgate_common_http::RequestAuthorization,
+) -> Option<(UserId, UserSessionId, AuthzenSubject)> {
+    let user = auth.as_full_user()?;
     let session_id = session.get_session_id()?;
     let state = session.get_sso_login_state()?;
     let claims = state.claims_for(user.user_id(), session_id)?;
@@ -484,5 +533,133 @@ mod tests {
             }),
             Err(AuthzenEnvConfigError::InvalidEnvironment)
         ));
+    }
+
+    #[test]
+    fn is_active_fails_closed_when_enabled_or_misconfigured() {
+        assert!(!is_active_for_config(&Ok(None)));
+
+        let configured = HashMap::from([
+            (ENDPOINT_ENV, "https://pdp.example/evaluation".to_owned()),
+            (BEARER_ENV, "secret".to_owned()),
+        ]);
+        let parsed = AuthzenEnvConfig::parse(&ENV_KEYS, true, |name| configured.get(name).cloned())
+            .map_err(ConfigError::from);
+        assert!(is_active_for_config(&parsed));
+
+        let malformed = HashMap::from([(REQUIRED_ENV, "true".to_owned())]);
+        let parsed_err =
+            AuthzenEnvConfig::parse(&ENV_KEYS, true, |name| malformed.get(name).cloned())
+                .map_err(ConfigError::from);
+        assert!(is_active_for_config(&parsed_err));
+    }
+
+    #[tokio::test]
+    async fn web_client_post_approval_reevaluation_detects_revocation_and_claims_expiry() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use warpgate_common::authzen::AuthzenClientError;
+        use warpgate_common_http::{RequestAuthorization, SessionAuthorization};
+
+        struct TogglePdp {
+            allow: AtomicBool,
+        }
+
+        #[async_trait::async_trait]
+        impl AuthorizationDecisionService for TogglePdp {
+            type Error = AuthzenClientError;
+
+            async fn evaluate(
+                &self,
+                _request: &AuthzenDecisionRequest,
+            ) -> Result<bool, AuthzenClientError> {
+                Ok(self.allow.load(Ordering::SeqCst))
+            }
+        }
+
+        let user_id = UserId(uuid::Uuid::new_v4());
+        let session_id = UserSessionId(uuid::Uuid::new_v4());
+        let auth = RequestAuthorization::Session(SessionAuthorization::User {
+            user_id,
+            username: "alice".into(),
+        });
+        let session = Session::default();
+        session.set(crate::session::SESSION_ID_SESSION_KEY, session_id);
+
+        let set_claims_expiry = |expires_at: i64| {
+            let state_json = serde_json::json!({
+                "token": "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJodHRwczovL2lkcC5leGFtcGxlLmNvbSIsInN1YiI6ImFsaWNlIiwiYXVkIjoid2FycGdhdGUiLCJleHAiOjE4OTM0NTYwMDAsImlhdCI6MTg5MzQ1MjQwMH0.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "provider": "oidc",
+                "supports_single_logout": false,
+                "subject": "subject-42",
+                "sid": null,
+                "verified_oidc_claims": {
+                    "issuer": "https://issuer.example",
+                    "subject": "subject-42",
+                    "groups": ["ops"],
+                    "expires_at": expires_at,
+                },
+                "claims_user_id": user_id,
+                "claims_auth_session_id": session_id,
+            });
+            session.set("auth_sso_login_state", state_json.to_string());
+        };
+
+        let target = Target {
+            id: TargetId(uuid::Uuid::new_v4()),
+            name: "ssh-prod".into(),
+            description: String::new(),
+            allow_roles: vec![],
+            options: serde_json::from_value(serde_json::json!({"ssh": {"host": "ssh.example"}}))
+                .unwrap(),
+            rate_limit_bytes_per_second: None,
+            group_id: None,
+            ticket_max_duration_seconds: None,
+            ticket_requests_disabled: false,
+            ticket_require_approval: false,
+            require_approval: true,
+            ticket_max_uses: None,
+            provider: None,
+        };
+        let vocab = AuthzenTargetVocabulary::new("connect", "target").unwrap();
+        let pdp = TogglePdp {
+            allow: AtomicBool::new(true),
+        };
+
+        // Initial check at session creation: allowed.
+        set_claims_expiry(OffsetDateTime::now_utc().unix_timestamp() + 300);
+        assert_eq!(
+            evaluate_with_auth(&session, &auth, &target, Protocol::Ssh, &pdp, vocab.clone())
+                .await
+                .unwrap(),
+            Some(user_id)
+        );
+
+        // Post-approval re-evaluation while still allowed: allowed.
+        assert_eq!(
+            evaluate_with_auth(&session, &auth, &target, Protocol::Ssh, &pdp, vocab.clone())
+                .await
+                .unwrap(),
+            Some(user_id)
+        );
+
+        // Policy revoked during delayed admin approval: post-approval check denies.
+        pdp.allow.store(false, Ordering::SeqCst);
+        assert_eq!(
+            evaluate_with_auth(&session, &auth, &target, Protocol::Ssh, &pdp, vocab.clone())
+                .await
+                .unwrap(),
+            None
+        );
+
+        // Policy restored, but OIDC claims expired during delayed admin approval: denies.
+        pdp.allow.store(true, Ordering::SeqCst);
+        set_claims_expiry(OffsetDateTime::now_utc().unix_timestamp() - 1);
+        assert_eq!(
+            evaluate_with_auth(&session, &auth, &target, Protocol::Ssh, &pdp, vocab)
+                .await
+                .unwrap(),
+            None
+        );
     }
 }

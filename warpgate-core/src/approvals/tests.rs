@@ -508,6 +508,100 @@ async fn authzen_snapshot_requires_the_exact_consumed_ssh_web_approval() {
     );
 }
 
+#[tokio::test]
+async fn exact_session_id_match_enforces_native_approval_ttl_and_consumed_at() {
+    use SessionApprovalRequest::Column;
+
+    let db = migrated_db().await;
+    let mut subject = plain_subject("prod");
+    subject.kind = ApprovalKind::User;
+    subject.protocol = Protocol::Rdp;
+    advertise_row(&db, subject.session_id, &subject).await;
+
+    let claims: warpgate_sso::VerifiedOidcClaims = serde_json::from_value(serde_json::json!({
+        "issuer": "https://idp.example",
+        "subject": "alice-idp",
+        "groups": ["ops"],
+        "expires_at": OffsetDateTime::now_utc().unix_timestamp() + 3600,
+    }))
+    .unwrap();
+
+    assert!(
+        super::wait::record_decision_with_oidc_claims(
+            &db,
+            subject.session_id,
+            ApprovalKind::User,
+            "prod",
+            ApprovalDecision::Approved(ApprovalScope::Once),
+            admin_actor(),
+            &claims,
+            subject.user_info.id,
+        )
+        .await
+        .unwrap()
+    );
+
+    // Unconsumed approval must not match even with approval_ttl set.
+    assert!(
+        fresh_protocol_authzen_subject_with_ttl(
+            &db,
+            subject.session_id,
+            "prod",
+            Protocol::Rdp,
+            subject.user_info.id,
+            Some(Duration::from_secs(600)),
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+
+    // Consumed within TTL must match.
+    mark_consumed(
+        &db,
+        SessionApprovalRequest::Key::new(subject.session_id, ApprovalKind::User, "prod"),
+    )
+    .await
+    .unwrap();
+    assert!(
+        fresh_protocol_authzen_subject_with_ttl(
+            &db,
+            subject.session_id,
+            "prod",
+            Protocol::Rdp,
+            subject.user_info.id,
+            Some(Duration::from_secs(600)),
+        )
+        .await
+        .unwrap()
+        .is_some()
+    );
+
+    // Backdate consumed_at past native_approval_ttl_seconds while OIDC claims
+    // remain unexpired: exact session_id match must now fail closed.
+    let expired_consumed_at = OffsetDateTime::now_utc() - time::Duration::seconds(601);
+    SessionApprovalRequest::Entity::update_many()
+        .col_expr(Column::ConsumedAt, Expr::value(expired_consumed_at))
+        .filter(Column::SessionId.eq(subject.session_id))
+        .exec(&db)
+        .await
+        .unwrap();
+
+    assert!(
+        fresh_protocol_authzen_subject_with_ttl(
+            &db,
+            subject.session_id,
+            "prod",
+            Protocol::Rdp,
+            subject.user_info.id,
+            Some(Duration::from_secs(600)),
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+}
+
 async fn consumed_untargeted_ssh_approval(
     db: &DatabaseConnection,
     target: &str,

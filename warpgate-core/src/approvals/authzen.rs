@@ -10,6 +10,7 @@ use warpgate_common::helpers::logging::format_related_ids;
 use warpgate_common::{Protocol, TargetId, UserId, UserSessionId};
 
 use super::fresh_protocol_authzen_subject_with_ttl;
+use crate::ExternalAuthorizationProof;
 
 const ENDPOINT_ENV: &str = "WARPGATE_AUTHZEN_ENDPOINT";
 const BEARER_ENV: &str = "WARPGATE_AUTHZEN_BEARER_TOKEN";
@@ -37,10 +38,10 @@ const ENV_KEYS: AuthzenEnvKeys = AuthzenEnvKeys {
     resource_type: RESOURCE_TYPE_ENV,
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub enum ProtocolAuthzenOutcome {
     Disabled,
-    Allowed,
+    Allowed(ExternalAuthorizationProof),
     Denied,
 }
 
@@ -176,7 +177,11 @@ pub async fn evaluate_protocol_authzen(
                 allowed,
             );
             if allowed {
-                ProtocolAuthzenOutcome::Allowed
+                ProtocolAuthzenOutcome::Allowed(
+                    ExternalAuthorizationProof::from_verified_decision(
+                        user_id, target_id, protocol,
+                    ),
+                )
             } else {
                 ProtocolAuthzenOutcome::Denied
             }

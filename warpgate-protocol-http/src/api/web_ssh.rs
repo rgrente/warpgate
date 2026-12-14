@@ -39,9 +39,19 @@ impl Api {
         manager: Data<&Arc<WebSshClientManager>>,
     ) -> poem::Result<CreateWebClientSessionResponse> {
         let remote_address = get_client_socket_addr(req, ctx.services()).await;
-        create_web_client_session(&ctx, session, body.target_id, |authorization| {
-            manager.create_session(ctx.services(), authorization, remote_address)
-        })
+        create_web_client_session(
+            &ctx,
+            session,
+            body.target_id,
+            |authorization, post_approval_check| {
+                manager.create_session(
+                    ctx.services(),
+                    authorization,
+                    remote_address,
+                    post_approval_check,
+                )
+            },
+        )
         .await
     }
 
