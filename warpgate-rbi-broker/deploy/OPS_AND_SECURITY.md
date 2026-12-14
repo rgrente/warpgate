@@ -39,6 +39,11 @@ WantedBy=multi-user.target
 ## 2. Hardening Controls
 
 - **Zero guest NIC (`kata-configuration.toml`)**: `internetworking_model = "none"`, `disable_vhost_net = true`, `shared_fs = "none"`, `use_vsock = true`, `sandbox_cgroup_only = true`, `default_vcpus = 2`, `rootless = true` (or dedicated VMM confinement).
+- **Cloud Hypervisor density & hardening (`kata-clh-configuration.toml`)**:
+  - `shared_fs = "none"` and `virtio_fs_daemon = ""` (with `disable_block_device_use = false`, `vm_rootfs_driver = "virtio-blk-pci"`, and containerd `devmapper` snapshotter): eliminates the per-VM `virtiofsd` host process, reducing per-session host RSS/PID overhead and removing a host filesystem-sharing attack surface.
+  - `rootless = true`, `internetworking_model = "none"`, `use_vsock = true`, `sandbox_cgroup_only = true`, `enable_debug = false`: runs Cloud Hypervisor unprivileged with `/dev/kvm`, `/dev/vhost-vsock`, and systemd `Delegate=yes` (zero guest NICs, no `CAP_NET_ADMIN` or TAP devices).
+  - `enable_template` is **QEMU-only** (`[hypervisor.qemu.factory]`) and is intentionally omitted from `kata-clh-configuration.toml`; Cloud Hypervisor does not support Kata's QEMU VM factory templating and instead relies on fast native microVM boot, `devmapper` block snapshots, and broker warm pooling.
+  - **`[INFO-2]` Rootless vsock datapath**: When `rootless = true` is enabled, `use_vsock = true` (kernel `vhost-vsock` via `/dev/vhost-vsock`) is the supported host-guest datapath. Kata `hybrid-vsock` (`use_vsock = false` / `ch-vm.sock`) restricts `SO_PEERCRED` on the broker's egress bridge to UID 0 and `broker_uid`, so an unprivileged rootless VMM UID cannot use the hybrid-vsock UDS path.
 - **Two-tier seccomp (container + Chromium child active)**:
   - `seccomp-container.json`: Enforced at container launch (`ctr run --seccomp --seccomp-profile`). Allows `AF_VSOCK` (40) for the PID 1 guest supervisor (`warpgate-rbi-guest`) while denying `io_uring_setup`/`enter`/`register`, `ptrace`, `process_vm_readv`, and `process_vm_writev`.
   - `seccomp-chromium.json` / `build_chromium_seccomp_bpf`: `warpgate-rbi-guest` installs `PR_SET_NO_NEW_PRIVS` + `SECCOMP_MODE_FILTER` in `pre_exec` on the Chromium child process after dropping to UID/GID `1000`, denying `socket(AF_VSOCK == 40)`, `io_uring_*`, `ptrace`, `process_vm_readv`, and `process_vm_writev` (`Containerfile` also bundles `seccomp-chromium.json`).
@@ -52,9 +57,9 @@ WantedBy=multi-user.target
 - Pin the guest image strictly by immutable `@sha256:<digest>` (`warpgate-rbi-broker` warns on unpinned/placeholder refs and fails closed if `--seccomp-profile` is missing unless `--allow-missing-seccomp` is passed).
 - Record and track SBOM/checksums and security patch cadence for:
   1. Host Linux kernel & `containerd`
-  2. Kata Containers runtime (`containerd-shim-kata-v2`), guest kernel, initrd/rootfs, and QEMU (`qemu-system-x86_64`)
+  2. Kata Containers runtime (`containerd-shim-kata-v2`), guest kernel, initrd/rootfs, and hypervisor (`qemu-system-x86_64` or `cloud-hypervisor`)
   3. Guest Chromium build inside `warpgate-rbi-guest` image
-- If Kata `[hypervisor.qemu.factory] enable_template` is enabled after benchmarking, the template snapshot MUST be taken strictly before any per-session vsock handshake (zero session config, CA, or profile state) and MUST re-seed `virtio-rng` entropy post-clone.
+- If QEMU-only Kata `[hypervisor.qemu.factory] enable_template` is enabled after benchmarking (not applicable to Cloud Hypervisor / `kata-clh-configuration.toml`), the template snapshot MUST be taken strictly before any per-session vsock handshake (zero session config, CA, or profile state) and MUST re-seed `virtio-rng` entropy post-clone.
 
 ## 4. Residual Risks & Non-DLP Boundaries
 
