@@ -7,8 +7,9 @@ use sea_orm::{
 use uuid::Uuid;
 pub use warpgate_common::TargetDataRequest;
 use warpgate_common::{
-    RoleId, RowId, SSHTargetAuth, SshClientKeyId, StoredSecrets, Target as TargetConfig,
-    TargetGroupId, TargetId, TargetOptions, TargetRemoteBrowserOptions, WarpgateError,
+    FORBIDDEN_WILDCARD_SUFFIXES, RoleId, RowId, SSHTargetAuth, SshClientKeyId, StoredSecrets,
+    Target as TargetConfig, TargetGroupId, TargetId, TargetOptions, TargetRemoteBrowserOptions,
+    WarpgateError,
 };
 use warpgate_db_entities::{
     KnownHost, Role, SshClientKey, Target, TargetGroup, TargetRoleAssignment, TargetSession,
@@ -39,37 +40,6 @@ fn serialize_options_for_storage(
     options.encrypt_all()?;
     Ok(serde_json::to_value(options)?)
 }
-
-/// Multi-tenant hosting platforms and well-known multi-label public suffixes that
-/// must never be permitted as wildcard `allowed_origins` roots. Kept in sync with
-/// `warpgate-rbi/src/origin.rs`.
-const FORBIDDEN_WILDCARD_SUFFIXES: &[&str] = &[
-    "co.uk",
-    "com.au",
-    "org.uk",
-    "gov.uk",
-    "ac.uk",
-    "github.io",
-    "gitlab.io",
-    "herokuapp.com",
-    "cloudfront.net",
-    "s3.amazonaws.com",
-    "amazonaws.com",
-    "azurewebsites.net",
-    "pages.dev",
-    "workers.dev",
-    "vercel.app",
-    "netlify.app",
-    "appspot.com",
-    "blogspot.com",
-    "firebaseapp.com",
-    "web.app",
-    "fly.dev",
-    "onrender.com",
-    "r2.dev",
-    "ngrok.io",
-    "ngrok-free.app",
-];
 
 fn validate_wildcard_allowed_origin_host(origin: &str, domain: &str) -> Result<(), ResourceError> {
     let host = domain.to_ascii_lowercase();

@@ -26,14 +26,16 @@ pub mod vsock;
 pub use audit::{OrphanReapReason, OrphanReapSource, emit_orphan_reaped, emit_peer_denied};
 pub use broker::{
     BrokerClient, BrokerConfig, BrokerServerHandle, BrokerService, DEFAULT_MAX_LEASE_TTL,
-    DEFAULT_MAX_SESSIONS, DEFAULT_RECONCILE_INTERVAL, DEFAULT_SOCKET_MODE, ReapedOrphan,
+    DEFAULT_MAX_SESSIONS, DEFAULT_MAX_VSOCK_EGRESS_CONNS_PER_CID, DEFAULT_RECONCILE_INTERVAL,
+    DEFAULT_SOCKET_MODE, KernelEgressRejectReason, KernelEgressRouter, ReapedOrphan,
 };
 pub use cgroup::{CgroupKillMethod, CgroupLimits, CgroupManager, SESSION_CGROUP_PREFIX};
 pub use error::BrokerError;
 pub use guest::{
     AsyncByteStream, CHROMIUM_CDP_READ_FD, CHROMIUM_CDP_WRITE_FD, CdpBridgeOutcome,
     ChromiumLaunchConfig, ChromiumLaunchSpec, DEFAULT_CA_CERT_PATH, DEFAULT_CDP_BRIDGE_DRAIN_TIMEOUT,
-    DEFAULT_CHROMIUM_GID,    DEFAULT_CHROMIUM_UID, DEFAULT_GUEST_PROXY_ADDR, DEFAULT_POLICY_DIR, EgressDialer,
+    DEFAULT_CHROMIUM_GID, DEFAULT_CHROMIUM_UID, DEFAULT_GUEST_PROXY_ADDR,
+    DEFAULT_LOOPBACK_PROXY_MAX_CONNS, DEFAULT_POLICY_DIR, EgressDialer,
     GuestClipboardMode, GuestFsPaths, GuestHandshakeAck, GuestSessionConfig, GuestTransferPolicy,
     LoopbackProxyForwarder, LoopbackProxyHandle, MANAGED_POLICY_FILENAME, SpawnedCdpChild,
     TMPFS_DIR_MODE, TMPFS_FILE_MODE, TcpEgressDialer, UdsEgressDialer, VsockEgressDialer,

@@ -17,11 +17,13 @@ use uuid::Uuid;
 use warpgate_rbi_broker::{
     BrokerClient, BrokerConfig, BrokerError, BrokerRequest, BrokerResponse, BrokerService,
     CdpBridgeOutcome, CgroupKillMethod, CgroupManager, ChromiumLaunchConfig, ChromiumLaunchSpec,
-    CtrKataConfig, CtrKataRuntime, DEFAULT_GUEST_PROXY_ADDR, DEFAULT_SOCKET_MODE, ErrorCode,
-    GuestClipboardMode, GuestFsPaths, GuestHandshakeAck, GuestSessionConfig, GuestTransferPolicy,
-    LoopbackProxyForwarder, MAX_FRAME_BYTES, MockContainerRuntime, OrphanReapReason,
-    OrphanReapSource, PeerAuthPolicy, RuntimeSpawnSpec, SessionProfile, SessionState,
-    TMPFS_DIR_MODE, TMPFS_FILE_MODE, UdsEgressDialer, accept_single_shot_handshake_uds,
+    ContainerRuntime, CtrKataConfig, CtrKataRuntime, DEFAULT_GUEST_PROXY_ADDR,
+    DEFAULT_LOOPBACK_PROXY_MAX_CONNS, DEFAULT_MAX_VSOCK_EGRESS_CONNS_PER_CID, DEFAULT_SOCKET_MODE,
+    ErrorCode, GuestClipboardMode, GuestFsPaths, GuestHandshakeAck, GuestSessionConfig,
+    GuestTransferPolicy, KernelEgressRejectReason, KernelEgressRouter, LoopbackProxyForwarder,
+    MAX_FRAME_BYTES, MockContainerRuntime, OrphanReapReason, OrphanReapSource, PeerAuthPolicy,
+    RuntimeSpawnSpec, RuntimeTaskInfo, SessionProfile, SessionState, TMPFS_DIR_MODE,
+    TMPFS_FILE_MODE, UdsEgressDialer, accept_single_shot_handshake_uds,
     accept_single_shot_handshake_uds_with_stream, apply_guest_session_files,
     bridge_stream_to_cdp_pipe, build_chromium_launch_spec, build_chromium_managed_policy,
     container_id_for_session, find_qemu_guest_cid_in_proc, read_frame, spawn_command_with_cdp_pipe,
@@ -948,12 +950,24 @@ async fn guest_single_shot_handshake_writes_policy_and_ca_with_0755_0644_and_clo
     assert_eq!(policy_val["PrintingEnabled"], true);
     assert_eq!(policy_val["DefaultClipboardSetting"], 2);
     assert_eq!(policy_val["DeveloperToolsAvailability"], 1);
-    let url_blocklist = policy_val["URLBlocklist"]
-        .as_array()
-        .expect("URLBlocklist must be an array");
-    assert!(
-        url_blocklist.iter().any(|entry| entry == "devtools://*"),
-        "URLBlocklist must block devtools://*, got {url_blocklist:?}"
+    assert_eq!(
+        policy_val["FileSystemReadBlockedForUrls"],
+        serde_json::json!(["*"])
+    );
+    assert_eq!(
+        policy_val["FileSystemWriteBlockedForUrls"],
+        serde_json::json!(["*"])
+    );
+    assert_eq!(
+        policy_val["URLBlocklist"],
+        serde_json::json!([
+            "file://*",
+            "chrome://*",
+            "chrome-extension://*",
+            "devtools://*",
+            "mailto:*",
+            "tel:*"
+        ])
     );
 
     // Without custom_ca_pem, CACertificates is omitted from policy.
@@ -1707,4 +1721,439 @@ async fn warm_pool_claims_prebooted_slot_skips_reap_and_drains_on_shutdown() {
 
     handle.shutdown().await;
     assert!(runtime.active_session_ids().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// 9. Per-CID AF_VSOCK egress isolation & LoopbackProxyForwarder bounded concurrency ([H-02])
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn kernel_egress_router_isolates_per_cid_concurrency_quotas() {
+    assert_eq!(DEFAULT_MAX_VSOCK_EGRESS_CONNS_PER_CID, 128);
+
+    let tmp = TempDir::new().unwrap();
+    let egress_a_path = tmp.path().join("egress-a.sock");
+    let egress_b_path = tmp.path().join("egress-b.sock");
+    let listener_a = UnixListener::bind(&egress_a_path).unwrap();
+    let listener_b = UnixListener::bind(&egress_b_path).unwrap();
+
+    // Echo servers for sessions A and B that keep streams open until the client closes them.
+    let srv_a = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener_a.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 64];
+                while let Ok(n) = s.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let _ = s.write_all(&buf[..n]).await;
+                }
+            });
+        }
+    });
+    let srv_b = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener_b.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 64];
+                while let Ok(n) = s.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let _ = s.write_all(&buf[..n]).await;
+                }
+            });
+        }
+    });
+
+    let router = KernelEgressRouter::new(2);
+    let cid_a = 10u32;
+    let cid_b = 20u32;
+    let cid_unknown = 99u32;
+
+    router.register(cid_a, egress_a_path.clone());
+    router.register(cid_b, egress_b_path.clone());
+
+    // Unknown CID is rejected immediately.
+    let (_u_client, u_guest) = tokio::io::duplex(64);
+    assert_eq!(
+        router.dispatch_stream(cid_unknown, u_guest).unwrap_err(),
+        KernelEgressRejectReason::UnknownCid
+    );
+
+    // Saturate CID A's 2-permit quota with 2 open long-lived streams.
+    let (mut a1_client, a1_guest) = tokio::io::duplex(64);
+    let (mut a2_client, a2_guest) = tokio::io::duplex(64);
+    let a1_task = router.dispatch_stream(cid_a, a1_guest).unwrap();
+    let a2_task = router.dispatch_stream(cid_a, a2_guest).unwrap();
+
+    // Verify CID A's 2 streams are active and echoing.
+    a1_client.write_all(b"a1").await.unwrap();
+    let mut buf = [0u8; 2];
+    a1_client.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"a1");
+
+    a2_client.write_all(b"a2").await.unwrap();
+    a2_client.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"a2");
+
+    // 3rd concurrent stream on CID A MUST be rejected with QuotaExceeded.
+    let (_a3_client, a3_guest) = tokio::io::duplex(64);
+    assert_eq!(
+        router.dispatch_stream(cid_a, a3_guest).unwrap_err(),
+        KernelEgressRejectReason::QuotaExceeded
+    );
+
+    // Meanwhile, CID B MUST NOT be starved by CID A saturating its quota!
+    let (mut b1_client, b1_guest) = tokio::io::duplex(64);
+    let (mut b2_client, b2_guest) = tokio::io::duplex(64);
+    let b1_task = router.dispatch_stream(cid_b, b1_guest).unwrap();
+    let b2_task = router.dispatch_stream(cid_b, b2_guest).unwrap();
+
+    b1_client.write_all(b"b1").await.unwrap();
+    b1_client.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"b1");
+
+    b2_client.write_all(b"b2").await.unwrap();
+    b2_client.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"b2");
+
+    // CID B's own 3rd stream is independently capped at 2.
+    let (_b3_client, b3_guest) = tokio::io::duplex(64);
+    assert_eq!(
+        router.dispatch_stream(cid_b, b3_guest).unwrap_err(),
+        KernelEgressRejectReason::QuotaExceeded
+    );
+
+    // Closing one of CID A's streams releases its permit so a new CID A stream succeeds.
+    drop(a1_client);
+    a1_task.await.unwrap();
+
+    let (mut a4_client, a4_guest) = tokio::io::duplex(64);
+    let a4_task = router.dispatch_stream(cid_a, a4_guest).unwrap();
+    a4_client.write_all(b"a4").await.unwrap();
+    a4_client.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"a4");
+
+    // Unregistering CID A rejects future streams with UnknownCid.
+    router.unregister(cid_a);
+    let (_a5_client, a5_guest) = tokio::io::duplex(64);
+    assert_eq!(
+        router.dispatch_stream(cid_a, a5_guest).unwrap_err(),
+        KernelEgressRejectReason::UnknownCid
+    );
+
+    drop(a2_client);
+    drop(a4_client);
+    drop(b1_client);
+    drop(b2_client);
+    let _ = tokio::join!(a2_task, a4_task, b1_task, b2_task);
+    srv_a.abort();
+    srv_b.abort();
+}
+
+#[tokio::test]
+async fn loopback_proxy_forwarder_bounds_concurrent_connections() {
+    assert_eq!(DEFAULT_LOOPBACK_PROXY_MAX_CONNS, 128);
+
+    let tmp = TempDir::new().unwrap();
+    let egress_sock = tmp.path().join("egress-bounded.sock");
+    let listener = UnixListener::bind(&egress_sock).unwrap();
+
+    let echo_srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 64];
+                while let Ok(n) = s.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let _ = s.write_all(&buf[..n]).await;
+                }
+            });
+        }
+    });
+
+    let dialer = Arc::new(UdsEgressDialer::new(&egress_sock));
+    let forwarder = LoopbackProxyForwarder::new(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        dialer,
+    )
+    .unwrap()
+    .with_max_concurrent_connections(2);
+    let handle = forwarder.start().await.unwrap();
+
+    // Hold 2 active connections to saturate the concurrency limit.
+    let mut c1 = TcpStream::connect(handle.local_addr()).await.unwrap();
+    c1.write_all(b"ok").await.unwrap();
+    let mut buf = [0u8; 2];
+    c1.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"ok");
+
+    let mut c2 = TcpStream::connect(handle.local_addr()).await.unwrap();
+    c2.write_all(b"ok").await.unwrap();
+    c2.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"ok");
+
+    // 3rd concurrent connection is dropped immediately by the forwarder (EOF / reset).
+    let mut c3 = TcpStream::connect(handle.local_addr()).await.unwrap();
+    let mut extra = [0u8; 8];
+    let read_res = tokio::time::timeout(Duration::from_secs(2), c3.read(&mut extra))
+        .await
+        .expect("3rd connection should be closed promptly when limit is reached");
+    match read_res {
+        Ok(0) | Err(_) => {}
+        Ok(n) => panic!("expected 3rd connection to be dropped, but read {n} bytes"),
+    }
+
+    // Releasing c1 restores capacity for a new connection.
+    drop(c1);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut c4 = TcpStream::connect(handle.local_addr()).await.unwrap();
+    c4.write_all(b"go").await.unwrap();
+    c4.read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"go");
+
+    drop(c2);
+    drop(c4);
+    handle.shutdown().await;
+    echo_srv.abort();
+}
+
+// ---------------------------------------------------------------------------
+// 10. Cancellation/revocation during SessionState::Starting ([M-02])
+// ---------------------------------------------------------------------------
+
+struct BlockingSpawnRuntime {
+    inner: MockContainerRuntime,
+    spawn_entered: Arc<tokio::sync::Notify>,
+    spawn_release: Arc<tokio::sync::Notify>,
+    block_next: std::sync::atomic::AtomicBool,
+}
+
+impl BlockingSpawnRuntime {
+    fn new() -> Self {
+        Self {
+            inner: MockContainerRuntime::new(),
+            spawn_entered: Arc::new(tokio::sync::Notify::new()),
+            spawn_release: Arc::new(tokio::sync::Notify::new()),
+            block_next: std::sync::atomic::AtomicBool::new(true),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ContainerRuntime for BlockingSpawnRuntime {
+    async fn spawn(&self, spec: &RuntimeSpawnSpec) -> Result<RuntimeTaskInfo, BrokerError> {
+        let should_block = self
+            .block_next
+            .swap(false, std::sync::atomic::Ordering::SeqCst);
+        if should_block {
+            self.spawn_entered.notify_one();
+            self.spawn_release.notified().await;
+        }
+        self.inner.spawn(spec).await
+    }
+
+    async fn destroy(&self, session_id: Uuid) -> Result<(), BrokerError> {
+        self.inner.destroy(session_id).await
+    }
+
+    async fn list_tasks(&self) -> Result<Vec<Uuid>, BrokerError> {
+        self.inner.list_tasks().await
+    }
+}
+
+#[tokio::test]
+async fn destroy_session_during_starting_cleans_up_vm_and_frees_max_sessions_slot() {
+    let tmp = TempDir::new().unwrap();
+    let (uid, _) = current_uid_gid();
+    let cgroup = CgroupManager::new(tmp.path().join("cgroups"));
+    let runtime = Arc::new(BlockingSpawnRuntime::new());
+    let mut config = make_broker_config(
+        &tmp,
+        PeerAuthPolicy::allow_uids(vec![uid]),
+        Duration::from_secs(600),
+        Duration::from_secs(60),
+    );
+    // Strict 1-session limit so any leaked lease immediately blocks the replacement session.
+    config.max_sessions = 1;
+
+    let service = Arc::new(BrokerService::new(config, cgroup.clone(), runtime.clone()));
+    let handle = Arc::clone(&service).start_background().await.unwrap();
+    let client = BrokerClient::new(handle.socket_path());
+
+    let cancelled_session = Uuid::new_v4();
+    let svc_for_spawn = Arc::clone(&service);
+    let spawn_task = tokio::spawn(async move {
+        svc_for_spawn
+            .spawn_session(cancelled_session, SessionProfile::Standard)
+            .await
+    });
+
+    // Wait until `spawn_session` has inserted the `Starting` lease and entered `runtime.spawn()`.
+    tokio::time::timeout(Duration::from_secs(2), runtime.spawn_entered.notified())
+        .await
+        .expect("runtime.spawn() should start");
+
+    // Verify the session is visible in `Starting` state and occupies the 1-session limit.
+    let listed = client.list_sessions().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].session_id, cancelled_session);
+    assert_eq!(listed[0].state, SessionState::Starting);
+
+    let blocked_id = Uuid::new_v4();
+    assert!(matches!(
+        service
+            .spawn_session(blocked_id, SessionProfile::Standard)
+            .await,
+        Err(BrokerError::MaxSessionsReached(1))
+    ));
+
+    // Request destruction while the session is still in `SessionState::Starting`.
+    client.destroy_session(cancelled_session).await.unwrap();
+
+    // Release `runtime.spawn()`; `spawn_session` must detect cancellation, destroy the microVM,
+    // cgroup, and lease immediately, and return an error instead of transitioning to `Running`.
+    runtime.spawn_release.notify_one();
+    let spawn_err = spawn_task
+        .await
+        .unwrap()
+        .expect_err("spawn_session cancelled during Starting must return an error");
+    assert!(
+        matches!(spawn_err, BrokerError::Runtime(ref msg) if msg.contains("cancelled")),
+        "expected cancellation error, got {spawn_err:?}"
+    );
+
+    // Zero leaked VMs, cgroups, or leases, and `runtime.destroy` was called for the cancelled VM.
+    assert!(
+        runtime.inner.active_session_ids().is_empty(),
+        "cancelled Starting VM must be destroyed immediately"
+    );
+    assert!(
+        runtime.inner.destroyed_sessions().contains(&cancelled_session),
+        "runtime.destroy must be invoked for cancelled Starting session"
+    );
+    assert!(
+        cgroup.list_session_cgroups().unwrap().is_empty(),
+        "cgroup must be cleaned up for cancelled Starting session"
+    );
+    assert!(
+        client.list_sessions().await.unwrap().is_empty(),
+        "lease must be removed for cancelled Starting session"
+    );
+
+    // The `max_sessions = 1` slot MUST be freed so a new session can immediately spawn.
+    let replacement = Uuid::new_v4();
+    let info = client
+        .spawn_session(replacement, SessionProfile::Standard)
+        .await
+        .expect("max_sessions slot must be free after Starting cancellation");
+    assert_eq!(info.session_id, replacement);
+    assert_eq!(info.state, SessionState::Running);
+
+    client.destroy_session(replacement).await.unwrap();
+    handle.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// 11. Bridge setup failure rollback sets SessionState::Destroying ([INFO-01])
+// ---------------------------------------------------------------------------
+
+struct FailingBridgeRollbackRuntime {
+    inner: MockContainerRuntime,
+    bad_vsock_path: PathBuf,
+    destroy_entered: Arc<tokio::sync::Notify>,
+    destroy_release: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl ContainerRuntime for FailingBridgeRollbackRuntime {
+    async fn spawn(&self, spec: &RuntimeSpawnSpec) -> Result<RuntimeTaskInfo, BrokerError> {
+        let mut info = self.inner.spawn(spec).await?;
+        // Point at a non-existent parent directory with `kata.hvsock` so
+        // `spawn_hvsock_egress_bridge` fails and triggers `rollback_spawned_session`.
+        info.vsock_uds_path = self.bad_vsock_path.clone();
+        Ok(info)
+    }
+
+    async fn destroy(&self, session_id: Uuid) -> Result<(), BrokerError> {
+        self.destroy_entered.notify_one();
+        self.destroy_release.notified().await;
+        self.inner.destroy(session_id).await
+    }
+
+    async fn list_tasks(&self) -> Result<Vec<Uuid>, BrokerError> {
+        self.inner.list_tasks().await
+    }
+}
+
+#[tokio::test]
+async fn bridge_setup_failure_rollback_marks_destroying_and_prevents_reap_race() {
+    let tmp = TempDir::new().unwrap();
+    let (uid, _) = current_uid_gid();
+    let cgroup = CgroupManager::new(tmp.path().join("cgroups"));
+    let runtime = Arc::new(FailingBridgeRollbackRuntime {
+        inner: MockContainerRuntime::new(),
+        bad_vsock_path: tmp.path().join("missing-dir").join("kata.hvsock"),
+        destroy_entered: Arc::new(tokio::sync::Notify::new()),
+        destroy_release: Arc::new(tokio::sync::Notify::new()),
+    });
+    // Zero TTL so any non-Destroying lease would be immediately reaped by `reap_orphans()`.
+    let config = make_broker_config(
+        &tmp,
+        PeerAuthPolicy::allow_uids(vec![uid]),
+        Duration::ZERO,
+        Duration::from_secs(60),
+    );
+
+    let service = Arc::new(BrokerService::new(config, cgroup.clone(), runtime.clone()));
+    let session_id = Uuid::new_v4();
+    let svc_for_spawn = Arc::clone(&service);
+    let spawn_task = tokio::spawn(async move {
+        svc_for_spawn
+            .spawn_session(session_id, SessionProfile::Standard)
+            .await
+    });
+
+    // Wait until bridge setup fails and `rollback_spawned_session` enters `runtime.destroy()`.
+    tokio::time::timeout(Duration::from_secs(2), runtime.destroy_entered.notified())
+        .await
+        .expect("rollback should enter runtime.destroy()");
+
+    // The lease MUST already be marked `Destroying` while rollback is in progress.
+    let listed = service.list_sessions().await;
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].session_id, session_id);
+    assert_eq!(listed[0].state, SessionState::Destroying);
+
+    // Even with an expired TTL, `reap_orphans()` MUST skip the `Destroying` lease and not race.
+    let reaped = service.reap_orphans().await.unwrap();
+    assert!(
+        reaped.is_empty(),
+        "reap_orphans must not race with rollback_spawned_session, got {reaped:?}"
+    );
+
+    // Release `runtime.destroy()` and verify spawn returns the bridge error with clean state.
+    runtime.destroy_release.notify_one();
+    let err = spawn_task
+        .await
+        .unwrap()
+        .expect_err("spawn_session must fail when bridge setup fails");
+    assert!(
+        matches!(err, BrokerError::Io(_)),
+        "expected I/O error from failed bridge bind, got {err:?}"
+    );
+    assert!(service.list_sessions().await.is_empty());
+    assert!(runtime.inner.active_session_ids().is_empty());
+    assert!(cgroup.list_session_cgroups().unwrap().is_empty());
 }

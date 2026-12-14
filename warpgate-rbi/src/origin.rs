@@ -3,39 +3,9 @@ use std::fmt;
 use std::net::IpAddr;
 
 use url::{Host, Url};
+use warpgate_common::FORBIDDEN_WILDCARD_SUFFIXES;
 
 use crate::error::EgressProxyError;
-
-/// Multi-tenant hosting platforms and well-known multi-label public suffixes that
-/// must never be permitted as wildcard allowlist roots (e.g. `https://*.github.io`
-/// or `https://*.co.uk`).
-const FORBIDDEN_WILDCARD_SUFFIXES: &[&str] = &[
-    "co.uk",
-    "com.au",
-    "org.uk",
-    "gov.uk",
-    "ac.uk",
-    "github.io",
-    "gitlab.io",
-    "herokuapp.com",
-    "cloudfront.net",
-    "s3.amazonaws.com",
-    "amazonaws.com",
-    "azurewebsites.net",
-    "pages.dev",
-    "workers.dev",
-    "vercel.app",
-    "netlify.app",
-    "appspot.com",
-    "blogspot.com",
-    "firebaseapp.com",
-    "web.app",
-    "fly.dev",
-    "onrender.com",
-    "r2.dev",
-    "ngrok.io",
-    "ngrok-free.app",
-];
 
 /// Supported proxy origin schemes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

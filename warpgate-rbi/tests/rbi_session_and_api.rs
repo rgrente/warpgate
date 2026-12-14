@@ -3068,3 +3068,235 @@ async fn cdp_driver_screencast_frame_detects_magic_bytes_and_guards_zero_dimensi
         })
     );
 }
+
+#[tokio::test]
+async fn cdp_transport_and_driver_preserve_frame_integrity_under_select_cancellation() {
+    use tokio::io::AsyncWriteExt;
+
+    // 1. Verify NulDelimitedCdpTransport::send() is atomic under tokio::select! cancellation even
+    //    when the underlying stream is backpressured (8-byte duplex buffer < message length).
+    let (client_stream, peer_stream) = tokio::io::duplex(8);
+    let tx_transport = Arc::new(NulDelimitedCdpTransport::from_stream(client_stream));
+    let rx_transport = Arc::new(NulDelimitedCdpTransport::from_stream(peer_stream));
+
+    let msg1 = json!({
+        "id": 1,
+        "method": "Page.navigate",
+        "params": { "url": "https://example.internal/select-cancel-test-1" }
+    })
+    .to_string();
+    let msg2 = json!({
+        "id": 2,
+        "method": "Page.screencastFrameAck",
+        "params": { "sessionId": 42 }
+    })
+    .to_string();
+
+    // Cancel `send(msg1)` while the dedicated writer task is blocked on the 8-byte duplex buffer.
+    let cancel_notify = Arc::new(tokio::sync::Notify::new());
+    let notify_trigger = Arc::clone(&cancel_notify);
+    let trigger_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        notify_trigger.notify_one();
+    });
+
+    let cancelled = tokio::select! {
+        biased;
+        () = cancel_notify.notified() => true,
+        res = tx_transport.send(msg1.clone()) => {
+            res.expect("unexpected send error");
+            false
+        }
+    };
+    trigger_task.await.unwrap();
+    assert!(
+        cancelled,
+        "expected send(msg1) to be cancelled while blocked on 8-byte duplex buffer"
+    );
+
+    // Concurrently send msg2 while draining peer side; BOTH msg1 and msg2 must arrive as intact,
+    // NUL-delimited JSON frames with zero torn writes or concatenation.
+    let tx_clone = Arc::clone(&tx_transport);
+    let msg2_clone = msg2.clone();
+    let send2_task = tokio::spawn(async move { tx_clone.send(msg2_clone).await });
+
+    let got1 = tokio::time::timeout(Duration::from_secs(2), rx_transport.recv())
+        .await
+        .expect("timed out receiving msg1")
+        .unwrap()
+        .expect("expected msg1 frame");
+    let got2 = tokio::time::timeout(Duration::from_secs(2), rx_transport.recv())
+        .await
+        .expect("timed out receiving msg2")
+        .unwrap()
+        .expect("expected msg2 frame");
+    send2_task.await.unwrap().unwrap();
+
+    assert_eq!(got1, msg1);
+    assert_eq!(got2, msg2);
+
+    // 2. Verify CdpDriver::recv_raw_frame() + process_raw_frame() under tokio::select! biased:
+    //    - Cancelling recv_raw_frame() mid-frame (before trailing '\0') preserves buffered bytes.
+    //    - Outbound CDP responses (apply_child_target_policies, ack_screencast_frame,
+    //      cancel_download) execute outside select! and are never dropped or corrupted by
+    //      concurrent higher-priority input events.
+    let (driver_stream, peer_raw) = tokio::io::duplex(32);
+    let (peer_read, mut peer_write) = tokio::io::split(peer_raw);
+    let peer_rx = Arc::new(NulDelimitedCdpTransport::new(peer_read, tokio::io::sink()));
+
+    let driver_transport: Arc<dyn CdpTransport> =
+        Arc::new(NulDelimitedCdpTransport::from_stream(driver_stream));
+    let driver = CdpDriver::new(driver_transport);
+    let meta = test_metadata();
+    let policy = RemoteBrowserTransferPolicy {
+        clipboard: RemoteBrowserClipboardMode::Disabled,
+        upload: false,
+        download: false,
+        print: false,
+    };
+    let mut media = AdaptiveMediaController::new(AdaptiveMediaConfig::default(), 1280, 720);
+
+    let attach_frame = json!({
+        "method": "Target.attachedToTarget",
+        "params": {
+            "sessionId": "page-cancel-safe",
+            "targetInfo": { "targetId": "t1", "type": "page", "url": "about:blank" }
+        }
+    })
+    .to_string();
+    let screencast_frame = json!({
+        "method": "Page.screencastFrame",
+        "sessionId": "page-cancel-safe",
+        "params": {
+            "data": "/9j/4AAQ",
+            "metadata": { "deviceWidth": 1280, "deviceHeight": 720 },
+            "sessionId": 77
+        }
+    })
+    .to_string();
+    let download_frame = json!({
+        "method": "Browser.downloadWillBegin",
+        "params": { "guid": "dl-cancel-safe-1" }
+    })
+    .to_string();
+
+    // Write only the first partial chunk of `attach_frame` (smaller than the 32-byte duplex
+    // buffer, with no NUL terminator yet).
+    let split_at = 24.min(attach_frame.len() / 2);
+    peer_write
+        .write_all(&attach_frame.as_bytes()[..split_at])
+        .await
+        .unwrap();
+    peer_write.flush().await.unwrap();
+
+    // Let `driver.recv_raw_frame()` pull the 24-byte partial chunk into its internal `pending`
+    // buffer, then cancel it before the trailing NUL terminator arrives.
+    let (input_tx, mut input_rx) = mpsc::channel::<RbiClientMessage>(8);
+    let delayed_tx = input_tx.clone();
+    let ping_task = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        delayed_tx
+            .send(RbiClientMessage::Ping { ts: Some(1) })
+            .await
+            .unwrap();
+    });
+    let saw_ping = tokio::select! {
+        biased;
+        Some(RbiClientMessage::Ping { ts: Some(1) }) = input_rx.recv() => true,
+        _ = driver.recv_raw_frame() => {
+            panic!("recv_raw_frame must not complete before NUL terminator");
+        }
+    };
+    ping_task.await.unwrap();
+    assert!(saw_ping);
+
+    // Spawn a peer task that finishes writing the rest of `attach_frame`, followed by
+    // `screencast_frame` and `download_frame`, while concurrently draining all outbound CDP
+    // commands emitted by the driver (needed because the duplex buffer is only 32 bytes).
+    let peer_rx_clone = Arc::clone(&peer_rx);
+    let collector_task = tokio::spawn(async move {
+        let mut cmds = Vec::new();
+        while let Ok(Some(raw)) =
+            tokio::time::timeout(Duration::from_secs(2), peer_rx_clone.recv()).await.unwrap()
+        {
+            let v: Value = serde_json::from_str(&raw)
+                .expect("every outbound CDP command must be valid intact JSON");
+            cmds.push(v);
+            if cmds
+                .iter()
+                .any(|c| c["method"] == "Browser.cancelDownload")
+            {
+                break;
+            }
+        }
+        cmds
+    });
+
+    let writer_task = tokio::spawn(async move {
+        peer_write
+            .write_all(&attach_frame.as_bytes()[split_at..])
+            .await
+            .unwrap();
+        peer_write.write_all(&[0u8]).await.unwrap();
+        peer_write.write_all(screencast_frame.as_bytes()).await.unwrap();
+        peer_write.write_all(&[0u8]).await.unwrap();
+        peer_write.write_all(download_frame.as_bytes()).await.unwrap();
+        peer_write.write_all(&[0u8]).await.unwrap();
+        peer_write.flush().await.unwrap();
+        peer_write
+    });
+
+    // Interleave higher-priority input notifications while processing all 3 CDP events using the
+    // exact cancel-safe pattern from `drive_admitted_session()`.
+    input_tx
+        .send(RbiClientMessage::Ping { ts: Some(2) })
+        .await
+        .unwrap();
+    let mut events = Vec::new();
+    while events.len() < 3 {
+        tokio::select! {
+            biased;
+            Some(_msg) = input_rx.recv() => {}
+            raw = driver.recv_raw_frame() => {
+                let raw = raw.unwrap().expect("expected raw CDP frame");
+                if let Some(evt) = driver
+                    .process_raw_frame(&raw, &policy, &meta, &mut media)
+                    .await
+                    .unwrap()
+                {
+                    events.push(evt);
+                }
+            }
+        }
+    }
+
+    let _peer_write = writer_task.await.unwrap();
+    let outbound_cmds = collector_task.await.unwrap();
+
+    assert!(matches!(
+        events[0],
+        CdpDriverEvent::ChildTargetAttached {
+            is_primary_page: true,
+            ..
+        }
+    ));
+    assert!(matches!(events[1], CdpDriverEvent::Frame(_)));
+    assert_eq!(
+        events[2],
+        CdpDriverEvent::TransferBlocked(TransferChannel::Download)
+    );
+
+    let methods: Vec<&str> = outbound_cmds
+        .iter()
+        .filter_map(|c| c["method"].as_str())
+        .collect();
+    assert!(
+        methods.contains(&"Page.enable")
+            && methods.contains(&"Page.setInterceptFileChooserDialog")
+            && methods.contains(&"Runtime.addBinding")
+            && methods.contains(&"Page.addScriptToEvaluateOnNewDocument")
+            && methods.contains(&"Page.screencastFrameAck")
+            && methods.contains(&"Browser.cancelDownload"),
+        "expected all outbound CDP responses to arrive intact, got {methods:?}"
+    );
+}

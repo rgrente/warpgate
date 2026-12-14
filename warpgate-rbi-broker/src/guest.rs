@@ -44,6 +44,9 @@ pub const DEFAULT_CA_CERT_PATH: &str = "/run/warpgate-rbi-guest/ca/warpgate-rbi-
 pub const DEFAULT_GUEST_PROXY_ADDR: SocketAddr =
     SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3128);
 
+/// Default maximum concurrent connections forwarded by [`LoopbackProxyForwarder`].
+pub const DEFAULT_LOOPBACK_PROXY_MAX_CONNS: usize = 128;
+
 /// Default non-privileged UID/GID that Chromium drops privileges to.
 pub const DEFAULT_CHROMIUM_UID: u32 = 1000;
 pub const DEFAULT_CHROMIUM_GID: u32 = 1000;
@@ -261,6 +264,8 @@ pub fn build_chromium_managed_policy(
         "DnsOverHttpsMode": "off",
         "DownloadRestrictions": download_restrictions,
         "ExtensionInstallBlocklist": ["*"],
+        "FileSystemReadBlockedForUrls": ["*"],
+        "FileSystemWriteBlockedForUrls": ["*"],
         "IncognitoModeAvailability": 1,
         "PasswordManagerEnabled": false,
         "PrintingEnabled": config.transfer_policy.print,
@@ -270,10 +275,11 @@ pub fn build_chromium_managed_policy(
         "SyncDisabled": true,
         "URLBlocklist": [
             "file://*",
-            "chrome://settings*",
-            "chrome://flags*",
+            "chrome://*",
             "chrome-extension://*",
-            "devtools://*"
+            "devtools://*",
+            "mailto:*",
+            "tel:*"
         ],
         "WebRtcIPHandlingPolicy": "disable_non_proxied_udp"
     });
@@ -520,10 +526,12 @@ impl LoopbackProxyHandle {
 }
 
 /// Loopback TCP proxy listener bound exclusively to `127.0.0.1:<port>` (default `3128`)
-/// that forwards every accepted Chromium HTTP/CONNECT stream to the host egress dialer.
+/// that forwards every accepted Chromium HTTP/CONNECT stream to the host egress dialer with
+/// bounded concurrency.
 pub struct LoopbackProxyForwarder {
     bind_addr: SocketAddr,
     dialer: Arc<dyn EgressDialer>,
+    max_concurrent_connections: usize,
 }
 
 impl LoopbackProxyForwarder {
@@ -533,7 +541,18 @@ impl LoopbackProxyForwarder {
         dialer: Arc<dyn EgressDialer>,
     ) -> Result<Self, BrokerError> {
         validate_loopback_proxy_addr(bind_addr)?;
-        Ok(Self { bind_addr, dialer })
+        Ok(Self {
+            bind_addr,
+            dialer,
+            max_concurrent_connections: DEFAULT_LOOPBACK_PROXY_MAX_CONNS,
+        })
+    }
+
+    /// Configures the maximum number of concurrent forwarded connections (values < 1 clamp to 1).
+    #[must_use]
+    pub fn with_max_concurrent_connections(mut self, max: usize) -> Self {
+        self.max_concurrent_connections = max.max(1);
+        self
     }
 
     /// Binds `127.0.0.1:<port>` and starts forwarding connections in the background.
@@ -545,6 +564,8 @@ impl LoopbackProxyForwarder {
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let dialer = self.dialer;
+        let max_conns = self.max_concurrent_connections;
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(max_conns));
 
         let task = tokio::spawn(async move {
             loop {
@@ -552,8 +573,17 @@ impl LoopbackProxyForwarder {
                     accept_res = listener.accept() => {
                         match accept_res {
                             Ok((mut inbound, _peer)) => {
+                                let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
+                                    tracing::warn!(
+                                        max_conns,
+                                        "Guest loopback proxy concurrency limit reached; dropping connection"
+                                    );
+                                    drop(inbound);
+                                    continue;
+                                };
                                 let dialer = Arc::clone(&dialer);
                                 tokio::spawn(async move {
+                                    let _permit = permit;
                                     match dialer.connect().await {
                                         Ok(mut upstream) => {
                                             if let Err(err) = copy_bidirectional(&mut inbound, &mut upstream).await {

@@ -150,12 +150,14 @@ pub fn collect_local_host_management_ips() -> Vec<IpAddr> {
                 if !ifa.ifa_addr.is_null() {
                     let family = i32::from((*ifa.ifa_addr).sa_family);
                     let ip_opt = if family == libc::AF_INET {
-                        let sin = &*(ifa.ifa_addr.cast::<libc::sockaddr_in>());
+                        let sin =
+                            std::ptr::read_unaligned(ifa.ifa_addr.cast::<libc::sockaddr_in>());
                         Some(IpAddr::V4(std::net::Ipv4Addr::from(u32::from_be(
                             sin.sin_addr.s_addr,
                         ))))
                     } else if family == libc::AF_INET6 {
-                        let sin6 = &*(ifa.ifa_addr.cast::<libc::sockaddr_in6>());
+                        let sin6 =
+                            std::ptr::read_unaligned(ifa.ifa_addr.cast::<libc::sockaddr_in6>());
                         Some(IpAddr::V6(std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr)))
                     } else {
                         None
@@ -354,6 +356,12 @@ impl RbiSandboxLauncher for BrokerSandboxLauncher {
         fs::create_dir_all(&self.egress_socket_dir)?;
         #[cfg(unix)]
         fs::set_permissions(&self.egress_socket_dir, fs::Permissions::from_mode(0o700))?;
+
+        if cancel.is_cancelled() {
+            return Err(RbiError::Handshake(
+                "session cancelled before broker spawn_session".to_owned(),
+            ));
+        }
 
         let egress_socket_path = self
             .egress_socket_dir
@@ -910,9 +918,18 @@ async fn drive_admitted_session(
                     }
                 }
 
-                cdp_event = driver.next_event(&options.transfer_policy, &metadata, &mut media) => {
-                    match cdp_event? {
-                        Some(CdpDriverEvent::Frame(frame)) => {
+                raw_frame = driver.recv_raw_frame() => {
+                    let Some(raw) = raw_frame? else {
+                        break;
+                    };
+                    let Some(cdp_event) = driver
+                        .process_raw_frame(&raw, &options.transfer_policy, &metadata, &mut media)
+                        .await?
+                    else {
+                        continue;
+                    };
+                    match cdp_event {
+                        CdpDriverEvent::Frame(frame) => {
                             let dropped_delta = session.push_frame(frame).await;
                             if let Some(updated_params) = media.on_frame_delivery(dropped_delta)
                                 && driver.primary_page_session_id().await.is_some()
@@ -920,14 +937,14 @@ async fn drive_admitted_session(
                                 driver.start_screencast(updated_params).await?;
                             }
                         }
-                        Some(CdpDriverEvent::TransferBlocked(channel)) => {
+                        CdpDriverEvent::TransferBlocked(channel) => {
                             session.push(RbiServerMessage::TransferBlocked { channel }).await;
                         }
-                        Some(CdpDriverEvent::NavigationState {
+                        CdpDriverEvent::NavigationState {
                             url,
                             can_go_back,
                             can_go_forward,
-                        }) => {
+                        } => {
                             session
                                 .set_latest_navigation_state(
                                     url.clone(),
@@ -960,12 +977,12 @@ async fn drive_admitted_session(
                                 }
                             }
                         }
-                        Some(CdpDriverEvent::CursorChanged { cursor }) => {
+                        CdpDriverEvent::CursorChanged { cursor } => {
                             session
                                 .push(RbiServerMessage::CursorChanged { cursor })
                                 .await;
                         }
-                        Some(CdpDriverEvent::ChildTargetAttached { is_primary_page: true, .. }) => {
+                        CdpDriverEvent::ChildTargetAttached { is_primary_page: true, .. } => {
                             driver
                                 .set_viewport(current_viewport.0, current_viewport.1)
                                 .await?;
@@ -976,8 +993,7 @@ async fn drive_admitted_session(
                             }
                             driver.start_screencast(media.current_params()).await?;
                         }
-                        Some(CdpDriverEvent::ChildTargetAttached { is_primary_page: false, .. }) => {}
-                        None => break,
+                        CdpDriverEvent::ChildTargetAttached { is_primary_page: false, .. } => {}
                     }
                 }
             }
