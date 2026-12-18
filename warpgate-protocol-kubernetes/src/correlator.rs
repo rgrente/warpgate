@@ -282,7 +282,7 @@ async fn recheck_kubernetes_authzen(
     .await
     {
         warpgate_core::approvals::ProtocolAuthzenOutcome::Disabled
-        | warpgate_core::approvals::ProtocolAuthzenOutcome::Allowed => Ok(()),
+        | warpgate_core::approvals::ProtocolAuthzenOutcome::Allowed(_) => Ok(()),
         warpgate_core::approvals::ProtocolAuthzenOutcome::Denied => {
             Err(poem::Error::from_status(poem::http::StatusCode::FORBIDDEN))
         }
@@ -691,7 +691,7 @@ async fn open_session(
                     )
                     .await
                     {
-                        warpgate_core::approvals::ProtocolAuthzenOutcome::Allowed
+                        warpgate_core::approvals::ProtocolAuthzenOutcome::Allowed(_)
                         | warpgate_core::approvals::ProtocolAuthzenOutcome::Disabled => {
                             KubernetesSession::admit(&services.db, db_key, session_id, admitted.id())
                                 .await

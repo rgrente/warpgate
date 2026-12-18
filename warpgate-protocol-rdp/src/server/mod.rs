@@ -28,7 +28,8 @@ use warpgate_common::helpers::net::accept_loop;
 use warpgate_common::{ListenEndpoint, Protocol, TargetRdpOptions, WarpgateError};
 use warpgate_core::recordings::DesktopRecorder;
 use warpgate_core::{
-    DesktopInput, Services, State, TargetAuthorization, UserSessionStateInit, WarpgateServerHandle,
+    DesktopInput, Services, State, TargetAuthorizationDecision, UserSessionStateInit,
+    WarpgateServerHandle,
 };
 use warpgate_db_entities::Parameters;
 use warpgate_desktop_ui::{DEFAULT_SCREEN_H, DEFAULT_SCREEN_W};
@@ -468,7 +469,7 @@ async fn control_loop(
 }
 
 /// An authorized target held until the viewer's negotiated size is known.
-type PendingDial = TargetAuthorization<TargetRdpOptions>;
+type PendingDial = TargetAuthorizationDecision<TargetRdpOptions>;
 
 enum BannerOutcome {
     /// No banner is configured, so nothing was rendered and no events were consumed.

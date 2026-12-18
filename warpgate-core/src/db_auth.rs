@@ -6,7 +6,9 @@
 //! everything else is [`run_db_authorization`], so the two protocols cannot
 //! drift apart on any of the security-relevant steps.
 
+use std::future::Future;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use tracing::{error, info, warn};
 use url::Url;
@@ -22,8 +24,8 @@ use crate::approvals::{
 use crate::auth::{submit_credential, unless_refused};
 use crate::auth_state_store::TIMEOUT;
 use crate::{
-    ApprovedTarget, AuthorizedIdentity, Services, TargetAuthorization, authorize_and_spend_ticket,
-    authorize_for_target_by_name, wait_for_auth_completion,
+    ApprovedTarget, AuthorizedIdentity, Services, TargetAuthorization, TargetAuthorizationDecision,
+    authorize_and_spend_ticket, authorize_for_target_by_name, wait_for_auth_completion,
 };
 
 /// Credential kinds the database protocols can collect. In-browser approval
@@ -97,12 +99,59 @@ async fn hold_for_admin_approval<T: DbAuthTransport>(
     session_id: UserSessionId,
     connection: GatedConnection,
     auth_ok: &mut Option<AuthOkPermit>,
-) -> Result<GateOutcome, T::Error> {
-    services
-        .require_admin_approval(authorization, session_id, connection, || async move {
+) -> Result<(GateOutcome, bool), T::Error> {
+    let waited = AtomicBool::new(false);
+    let outcome = services
+        .require_admin_approval(authorization, session_id, connection, || async {
+            waited.store(true, Ordering::Relaxed);
             transport.notify_awaiting_admin_approval(auth_ok).await
         })
-        .await
+        .await?;
+    Ok((outcome, waited.load(Ordering::Relaxed)))
+}
+
+enum DbAuthzenGateOutcome<A> {
+    Approved(A),
+    NotApproved,
+    DeniedByAuthzen,
+}
+
+async fn run_db_authzen_gate<A, E, Eval, EvalFut, Hold, HoldFut>(
+    decision: TargetAuthorizationDecision,
+    mut eval_authzen: Eval,
+    hold_approval: Hold,
+) -> Result<DbAuthzenGateOutcome<A>, E>
+where
+    E: From<WarpgateError>,
+    Eval: FnMut() -> EvalFut,
+    EvalFut: Future<Output = ProtocolAuthzenOutcome>,
+    Hold: FnOnce(TargetAuthorization) -> HoldFut,
+    HoldFut: Future<Output = Result<(Option<A>, bool), E>>,
+{
+    // Evaluate AuthZEN BEFORE holding for admin approval so PDP-denied users
+    // cannot trigger admin-approval spam.
+    let proof = match eval_authzen().await {
+        ProtocolAuthzenOutcome::Disabled => None,
+        ProtocolAuthzenOutcome::Allowed(proof) => Some(proof),
+        ProtocolAuthzenOutcome::Denied => return Ok(DbAuthzenGateOutcome::DeniedByAuthzen),
+    };
+
+    let Some(authorization) = decision.into_authorized_with_proof(proof)? else {
+        return Ok(DbAuthzenGateOutcome::DeniedByAuthzen);
+    };
+
+    let (approved, waited_for_approval) = hold_approval(authorization).await?;
+    let Some(approved) = approved else {
+        return Ok(DbAuthzenGateOutcome::NotApproved);
+    };
+
+    // Re-evaluate AuthZEN after a delayed admin approval in case permissions
+    // were revoked or OIDC claims expired while waiting.
+    if waited_for_approval && matches!(eval_authzen().await, ProtocolAuthzenOutcome::Denied) {
+        return Ok(DbAuthzenGateOutcome::DeniedByAuthzen);
+    }
+
+    Ok(DbAuthzenGateOutcome::Approved(approved))
 }
 
 /// Authorizes a database-protocol login end to end.
@@ -171,7 +220,7 @@ pub async fn run_db_authorization<T: DbAuthTransport>(
             );
             let mut auth_ok = Some(AuthOkPermit);
 
-            let outcome = hold_for_admin_approval(
+            let (outcome, _waited) = hold_for_admin_approval(
                 transport,
                 services,
                 authorization,
@@ -183,9 +232,9 @@ pub async fn run_db_authorization<T: DbAuthTransport>(
                 },
                 &mut auth_ok,
             )
-            .await;
+            .await?;
 
-            let Some(approved) = outcome?.approved() else {
+            let Some(approved) = outcome.approved() else {
                 warn!("Session was not approved by an administrator");
                 transport.send_denied().await?;
                 return Ok(None);
@@ -245,13 +294,13 @@ async fn authorize_user<T: DbAuthTransport>(
                     return Ok(None);
                 };
 
-                let Some(authorization) = authorize_for_target_by_name(
+                let decision = authorize_for_target_by_name(
                     services.config_provider.as_ref(),
                     &identity,
                     target_name,
                 )
-                .await?
-                else {
+                .await?;
+                let Some(target_id) = decision.target().map(|t| t.id) else {
                     warn!("Target {target_name} not authorized for user {username}");
                     services
                         .login_protection
@@ -262,37 +311,43 @@ async fn authorize_user<T: DbAuthTransport>(
                 };
 
                 let credentials = state_arc.lock().await.remembered_by();
-                let Some(approved) = hold_for_admin_approval(
-                    transport,
-                    services,
-                    authorization,
-                    session_id,
-                    GatedConnection {
-                        remote_ip: Some(remote_ip),
-                        credentials,
+                let approved = match run_db_authzen_gate(
+                    decision,
+                    || {
+                        evaluate_protocol_authzen(
+                            &services.db,
+                            session_id,
+                            target_name,
+                            target_id,
+                            T::PROTOCOL,
+                            user_info.id,
+                        )
                     },
-                    &mut auth_ok,
+                    |authorization| async {
+                        let (outcome, waited) = hold_for_admin_approval(
+                            transport,
+                            services,
+                            authorization,
+                            session_id,
+                            GatedConnection {
+                                remote_ip: Some(remote_ip),
+                                credentials,
+                            },
+                            &mut auth_ok,
+                        )
+                        .await?;
+                        Ok::<_, T::Error>((outcome.approved(), waited))
+                    },
                 )
                 .await?
-                .approved() else {
-                    warn!("Session was not approved by an administrator");
-                    transport.send_denied().await?;
-                    return Ok(None);
-                };
-
-                let target_id = approved.target().id;
-                match evaluate_protocol_authzen(
-                    &services.db,
-                    session_id,
-                    target_name,
-                    target_id,
-                    T::PROTOCOL,
-                    user_info.id,
-                )
-                .await
                 {
-                    ProtocolAuthzenOutcome::Disabled | ProtocolAuthzenOutcome::Allowed => {}
-                    ProtocolAuthzenOutcome::Denied => {
+                    DbAuthzenGateOutcome::Approved(approved) => approved,
+                    DbAuthzenGateOutcome::NotApproved => {
+                        warn!("Session was not approved by an administrator");
+                        transport.send_denied().await?;
+                        return Ok(None);
+                    }
+                    DbAuthzenGateOutcome::DeniedByAuthzen => {
                         warn!(
                             target = %target_name,
                             protocol = %T::PROTOCOL,
@@ -301,7 +356,7 @@ async fn authorize_user<T: DbAuthTransport>(
                         transport.send_denied().await?;
                         return Ok(None);
                     }
-                }
+                };
 
                 if let Some(permit) = auth_ok.take() {
                     transport.send_auth_ok(permit).await?;
@@ -406,5 +461,131 @@ async fn authorize_user<T: DbAuthTransport>(
                 return Ok(None);
             }
         }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicUsize;
+
+    use uuid::Uuid;
+    use warpgate_common::auth::AuthStateUserInfo;
+    use warpgate_common::{Target, TargetId, TargetOptions, UserId};
+
+    use super::*;
+    use crate::ExternalAuthorizationProof;
+
+    fn pg_decision() -> (TargetAuthorizationDecision, UserId, TargetId) {
+        let user_id = UserId(Uuid::new_v4());
+        let target_id = TargetId(Uuid::new_v4());
+        let target = Target {
+            id: target_id,
+            name: "pg-prod".into(),
+            description: String::new(),
+            allow_roles: vec![],
+            options: serde_json::from_value::<TargetOptions>(serde_json::json!({
+                "postgres": { "host": "127.0.0.1" }
+            }))
+            .unwrap(),
+            rate_limit_bytes_per_second: None,
+            group_id: None,
+            ticket_max_duration_seconds: None,
+            ticket_requests_disabled: false,
+            ticket_require_approval: false,
+            require_approval: true,
+            ticket_max_uses: None,
+            provider: None,
+        };
+        let auth = TargetAuthorization::for_test(
+            AuthStateUserInfo {
+                id: user_id,
+                username: "alice".into(),
+            },
+            target,
+            Protocol::Postgres,
+        );
+        (TargetAuthorizationDecision::Authorized(auth), user_id, target_id)
+    }
+
+    #[tokio::test]
+    async fn pre_approval_authzen_deny_skips_admin_approval_hold() {
+        let (decision, _, _) = pg_decision();
+        let hold_called = AtomicBool::new(false);
+        let eval_calls = AtomicUsize::new(0);
+
+        let outcome = run_db_authzen_gate::<(), WarpgateError, _, _, _, _>(
+            decision,
+            || {
+                eval_calls.fetch_add(1, Ordering::SeqCst);
+                async { ProtocolAuthzenOutcome::Denied }
+            },
+            |_auth| {
+                hold_called.store(true, Ordering::SeqCst);
+                async { Ok((Some(()), true)) }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(outcome, DbAuthzenGateOutcome::DeniedByAuthzen));
+        assert_eq!(eval_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            !hold_called.load(Ordering::SeqCst),
+            "PDP-denied database user must not trigger admin approval"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_approval_authzen_reevaluation_denies_after_revocation() {
+        let (decision, user_id, target_id) = pg_decision();
+        let outcomes = std::sync::Mutex::new(VecDeque::from([
+            ProtocolAuthzenOutcome::Allowed(ExternalAuthorizationProof::from_verified_decision(
+                user_id,
+                target_id,
+                Protocol::Postgres,
+            )),
+            ProtocolAuthzenOutcome::Denied,
+        ]));
+        let eval_calls = AtomicUsize::new(0);
+
+        let outcome = run_db_authzen_gate::<(), WarpgateError, _, _, _, _>(
+            decision,
+            || {
+                eval_calls.fetch_add(1, Ordering::SeqCst);
+                let next = outcomes.lock().unwrap().pop_front().unwrap();
+                async move { next }
+            },
+            |_auth| async { Ok((Some(()), true)) },
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(outcome, DbAuthzenGateOutcome::DeniedByAuthzen));
+        assert_eq!(eval_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn post_approval_authzen_reevaluation_allows_when_still_authorized() {
+        let (decision, user_id, target_id) = pg_decision();
+        let eval_calls = AtomicUsize::new(0);
+
+        let outcome = run_db_authzen_gate::<usize, WarpgateError, _, _, _, _>(
+            decision,
+            || {
+                eval_calls.fetch_add(1, Ordering::SeqCst);
+                let proof = ExternalAuthorizationProof::from_verified_decision(
+                    user_id,
+                    target_id,
+                    Protocol::Postgres,
+                );
+                async move { ProtocolAuthzenOutcome::Allowed(proof) }
+            },
+            |_auth| async { Ok((Some(7), true)) },
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(outcome, DbAuthzenGateOutcome::Approved(7)));
+        assert_eq!(eval_calls.load(Ordering::SeqCst), 2);
     }
 }

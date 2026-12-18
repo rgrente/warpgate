@@ -133,6 +133,14 @@ pub async fn fresh_protocol_authzen_subject_with_ttl(
 ) -> Result<Option<AuthzenSubject>, WarpgateError> {
     use SessionApprovalRequest::{ApprovalRequestStatus, Column};
 
+    let cutoff = approval_ttl.map(|ttl| {
+        let now = OffsetDateTime::now_utc();
+        #[allow(clippy::cast_possible_wrap)]
+        {
+            now - time::Duration::seconds(ttl.as_secs() as i64)
+        }
+    });
+
     let mut exact_query = SessionApprovalRequest::Entity::find()
         .filter(Column::SessionId.eq(session_id))
         .filter(Column::UserId.eq(expected_user_id))
@@ -140,23 +148,18 @@ pub async fn fresh_protocol_authzen_subject_with_ttl(
         .filter(Column::Target.eq(target))
         .filter(Column::Protocol.eq(protocol.to_string()))
         .filter(Column::TicketId.is_null())
-        .filter(Column::Status.eq(ApprovalRequestStatus::Approved));
-    if approval_ttl.is_none() {
-        exact_query = exact_query.filter(Column::ConsumedAt.is_not_null());
-    } else {
-        exact_query = exact_query.filter(Column::ResolvedAt.is_not_null());
+        .filter(Column::Status.eq(ApprovalRequestStatus::Approved))
+        .filter(Column::ConsumedAt.is_not_null());
+    if let Some(cutoff) = cutoff {
+        exact_query = exact_query.filter(Column::ConsumedAt.gte(cutoff));
     }
     if let Some(row) = exact_query.one(db).await? {
         return Ok(extract_unexpired_subject(row));
     }
 
-    let Some(ttl) = approval_ttl else {
+    let Some(cutoff) = cutoff else {
         return Ok(None);
     };
-
-    let now = OffsetDateTime::now_utc();
-    #[allow(clippy::cast_possible_wrap)]
-    let cutoff = now - time::Duration::seconds(ttl.as_secs() as i64);
 
     let mut rows = SessionApprovalRequest::Entity::find()
         .filter(Column::UserId.eq(expected_user_id))

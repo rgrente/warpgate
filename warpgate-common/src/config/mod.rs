@@ -11,7 +11,8 @@ use defaults::{
     _default_audit_retention, _default_cookie_max_age, _default_database_url, _default_false,
     _default_http_listen, _default_kubernetes_listen, _default_mysql_advertised_version,
     _default_mysql_listen, _default_postgres_listen, _default_rdp_listen, _default_recordings_path,
-    _default_retention, _default_session_max_age, _default_ssh_listen, _default_vnc_listen,
+    _default_retention, _default_session_max_age, _default_ssh_listen, _default_true,
+    _default_vnc_listen,
 };
 use poem::http::uri::Authority;
 use poem_openapi::{Object, Union};
@@ -1053,7 +1054,7 @@ pub struct AuthzenYamlConfig {
     #[serde(default = "_default_authzen_native_approval_ttl_secs")]
     pub native_approval_ttl_seconds: u64,
 
-    #[serde(default)]
+    #[serde(default = "_default_true")]
     pub deny_uncovered_protocols: bool,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]

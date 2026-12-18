@@ -9,6 +9,7 @@ use warpgate_common::authzen::{
 };
 use warpgate_common::helpers::logging::format_related_ids;
 use warpgate_common::{Protocol, TargetId, UserId, UserSessionId};
+use warpgate_core::ExternalAuthorizationProof;
 use warpgate_core::approvals::fresh_protocol_authzen_subject_with_ttl;
 
 const ENDPOINT_ENV: &str = "WARPGATE_SSH_AUTHZEN_ENDPOINT";
@@ -179,6 +180,50 @@ async fn search_menu_target_ids_with_candidates(
     Ok(parsed_ids)
 }
 
+#[derive(Debug)]
+pub(crate) enum SshAuthzenOutcome {
+    Disabled,
+    Allowed(ExternalAuthorizationProof),
+    Denied,
+}
+
+/// Evaluates a named-target SSH dial against AuthZEN and mints an
+/// [`ExternalAuthorizationProof`] when explicitly allowed.
+pub(crate) async fn evaluate_named_target(
+    db: &sea_orm::DatabaseConnection,
+    session_id: UserSessionId,
+    target_id: Uuid,
+    target_name: &str,
+    user: &AuthStateUserInfo,
+) -> SshAuthzenOutcome {
+    let outcome = match load_config() {
+        Ok(None) => return SshAuthzenOutcome::Disabled,
+        Ok(Some(config)) => config,
+        Err(error) => {
+            audit_operational(session_id, target_id, target_name, user, &error.to_string());
+            return SshAuthzenOutcome::Denied;
+        }
+    };
+    match evaluate_with_config(db, session_id, target_id, target_name, user.id, outcome).await {
+        Ok(true) => {
+            audit_decision(session_id, target_id, target_name, user, true);
+            SshAuthzenOutcome::Allowed(ExternalAuthorizationProof::from_verified_decision(
+                user.id,
+                TargetId(target_id),
+                Protocol::Ssh,
+            ))
+        }
+        Ok(false) => {
+            audit_decision(session_id, target_id, target_name, user, false);
+            SshAuthzenOutcome::Denied
+        }
+        Err(reason) => {
+            audit_operational(session_id, target_id, target_name, user, reason);
+            SshAuthzenOutcome::Denied
+        }
+    }
+}
+
 /// `true` means AuthZEN is unconfigured or explicitly allowed the dial.
 /// Every configured error and every missing exact verified snapshot fails closed.
 pub async fn allows(
@@ -188,26 +233,47 @@ pub async fn allows(
     target_name: &str,
     user: &AuthStateUserInfo,
 ) -> bool {
-    let outcome = match load_config() {
-        Ok(None) => return true,
+    !matches!(
+        evaluate_named_target(db, session_id, target_id, target_name, user).await,
+        SshAuthzenOutcome::Denied
+    )
+}
+
+/// Evaluate a target selected from the native menu against the same exact
+/// untargeted approval snapshot that authorized Resource Search, minting an
+/// [`ExternalAuthorizationProof`] when explicitly allowed.
+pub(crate) async fn evaluate_menu_selection(
+    db: &sea_orm::DatabaseConnection,
+    session_id: UserSessionId,
+    target_id: Uuid,
+    target_name: &str,
+    user: &AuthStateUserInfo,
+) -> SshAuthzenOutcome {
+    let config = match load_config() {
+        Ok(None) => return SshAuthzenOutcome::Disabled,
         Ok(Some(config)) => config,
         Err(error) => {
             audit_operational(session_id, target_id, target_name, user, &error.to_string());
-            return false;
+            return SshAuthzenOutcome::Denied;
         }
     };
-    match evaluate_with_config(db, session_id, target_id, target_name, user.id, outcome).await {
+    let result = evaluate_menu_with_config(db, session_id, target_id, user.id, &config).await;
+    match result {
         Ok(true) => {
             audit_decision(session_id, target_id, target_name, user, true);
-            true
+            SshAuthzenOutcome::Allowed(ExternalAuthorizationProof::from_verified_decision(
+                user.id,
+                TargetId(target_id),
+                Protocol::Ssh,
+            ))
         }
         Ok(false) => {
             audit_decision(session_id, target_id, target_name, user, false);
-            false
+            SshAuthzenOutcome::Denied
         }
         Err(reason) => {
             audit_operational(session_id, target_id, target_name, user, reason);
-            false
+            SshAuthzenOutcome::Denied
         }
     }
 }
@@ -221,25 +287,10 @@ pub(crate) async fn allows_menu_selection(
     target_name: &str,
     user: &AuthStateUserInfo,
 ) -> bool {
-    let config = match load_config() {
-        Ok(None) => return true,
-        Ok(Some(config)) => config,
-        Err(error) => {
-            audit_operational(session_id, target_id, target_name, user, &error.to_string());
-            return false;
-        }
-    };
-    let result = evaluate_menu_with_config(db, session_id, target_id, user.id, &config).await;
-    match result {
-        Ok(allowed) => {
-            audit_decision(session_id, target_id, target_name, user, allowed);
-            allowed
-        }
-        Err(reason) => {
-            audit_operational(session_id, target_id, target_name, user, reason);
-            false
-        }
-    }
+    !matches!(
+        evaluate_menu_selection(db, session_id, target_id, target_name, user).await,
+        SshAuthzenOutcome::Denied
+    )
 }
 
 /// Whether the menu must apply AuthZEN's additional admission checks.
@@ -735,7 +786,7 @@ mod tests {
             search_endpoint: None,
             evaluations_endpoint: None,
             auth_scheme: warpgate_common::AuthzenAuthScheme::Bearer,
-            bearer: "test".into(),
+            bearer: warpgate_common::Secret::new("test".into()),
             model: None,
             vocabulary: AuthzenTargetVocabulary::new("connect", "target").unwrap(),
         };
@@ -814,7 +865,7 @@ mod tests {
             search_endpoint: None,
             evaluations_endpoint: None,
             auth_scheme: warpgate_common::AuthzenAuthScheme::Bearer,
-            bearer: "secret".into(),
+            bearer: warpgate_common::Secret::new("secret".into()),
             model: None,
             vocabulary: AuthzenTargetVocabulary::new("connect", "target").unwrap(),
         };
@@ -835,7 +886,7 @@ mod tests {
             search_endpoint: None,
             evaluations_endpoint: None,
             auth_scheme: warpgate_common::AuthzenAuthScheme::Bearer,
-            bearer: "secret".into(),
+            bearer: warpgate_common::Secret::new("secret".into()),
             model: None,
             vocabulary: AuthzenTargetVocabulary::new("connect", "target").unwrap(),
         };
@@ -856,7 +907,7 @@ mod tests {
             search_endpoint: None,
             evaluations_endpoint: None,
             auth_scheme: warpgate_common::AuthzenAuthScheme::Bearer,
-            bearer: "secret".into(),
+            bearer: warpgate_common::Secret::new("secret".into()),
             model: None,
             vocabulary: AuthzenTargetVocabulary::new("connect", "target").unwrap(),
         };
@@ -893,7 +944,7 @@ mod tests {
             search_endpoint: Some(endpoint),
             evaluations_endpoint: None,
             auth_scheme: warpgate_common::AuthzenAuthScheme::Bearer,
-            bearer: "menu-secret".into(),
+            bearer: warpgate_common::Secret::new("menu-secret".into()),
             model: None,
             vocabulary: AuthzenTargetVocabulary::new("connect", "target").unwrap(),
         }
@@ -1005,7 +1056,7 @@ mod tests {
             search_endpoint: None,
             evaluations_endpoint: None,
             auth_scheme: warpgate_common::AuthzenAuthScheme::Bearer,
-            bearer: "menu-secret".into(),
+            bearer: warpgate_common::Secret::new("menu-secret".into()),
             model: None,
             vocabulary: AuthzenTargetVocabulary::new("connect", "target").unwrap(),
         };
@@ -1096,5 +1147,47 @@ mod tests {
             Err(ConfigError::ChangedMenuIdentity)
         ));
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn menu_batch_evaluations_evaluates_only_passed_ssh_candidates() {
+        let (db, session_id, user_id) = menu_fixture().await;
+        let allowed_ssh = TargetId(Uuid::new_v4());
+        let denied_ssh = TargetId(Uuid::new_v4());
+        let (endpoint, requests) = search_pdp(vec![json_response(
+            r#"{"evaluations":[{"decision":true},{"decision":false}]}"#,
+        )])
+        .await;
+        let config = AuthzenEnvConfig {
+            endpoint: endpoint.clone(),
+            search_endpoint: None,
+            evaluations_endpoint: Some(endpoint),
+            auth_scheme: warpgate_common::AuthzenAuthScheme::Bearer,
+            bearer: warpgate_common::Secret::new("menu-secret".into()),
+            model: None,
+            vocabulary: AuthzenTargetVocabulary::new("connect", "target").unwrap(),
+        };
+
+        let ids = search_menu_target_ids_with_candidates(
+            &db,
+            session_id,
+            user_id,
+            &config,
+            &[allowed_ssh, denied_ssh],
+        )
+        .await
+        .unwrap();
+        assert_eq!(ids, HashSet::from([allowed_ssh]));
+
+        let requests = requests.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let body: serde_json::Value =
+            serde_json::from_str(requests[0].split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        let evals = body["evaluations"].as_array().unwrap();
+        assert_eq!(evals.len(), 2);
+        assert_eq!(evals[0]["resource"]["id"], allowed_ssh.0.to_string());
+        assert_eq!(evals[0]["resource"]["properties"]["protocol"], "ssh");
+        assert_eq!(evals[1]["resource"]["id"], denied_ssh.0.to_string());
+        assert_eq!(evals[1]["resource"]["properties"]["protocol"], "ssh");
     }
 }

@@ -24,7 +24,8 @@ use warpgate_core::approvals::{GateOutcome, GatedConnection};
 use warpgate_core::recordings::TrafficConnectionParams;
 use warpgate_core::{
     AdmittedTarget, ApprovedTarget, AuthorizedIdentity, ConfigProvider, Services,
-    TargetAuthorization, TargetSessionStart, WarpgateServerHandle, authorize_for_target,
+    TargetAuthorization, TargetAuthorizationDecision, TargetSessionStart, WarpgateServerHandle,
+    authorize_for_target,
 };
 
 use super::auth::Authenticator;
@@ -465,12 +466,18 @@ impl ServerSession {
             Ok(Some(target)) => target,
             Ok(None) | Err(_) => return false,
         };
-        let current = match authorize_for_target(config_provider, identity, current).await {
-            Ok(Some(authorization)) => authorization,
-            Ok(None) | Err(_) => return false,
+        let current_target = match authorize_for_target(config_provider, identity, current).await {
+            Ok(TargetAuthorizationDecision::Authorized(authorization)) => {
+                authorization.target().clone()
+            }
+            Ok(TargetAuthorizationDecision::PendingExternal(pending)) => pending.target().clone(),
+            Ok(TargetAuthorizationDecision::Denied) | Err(_) => return false,
         };
 
-        current.target() == admitted.target()
+        // Full equality is intentionally conservative: options, name,
+        // approval/rate-limit policy and all other capability-bearing target
+        // attributes must still describe exactly what the administrator saw.
+        &current_target == admitted.target()
     }
 
     async fn make_visual_connection_chain(
@@ -527,13 +534,15 @@ impl ServerSession {
         // requirement, connection options or the target's very
         // existence may have changed since, so authorize the current row.
         let config_provider = self.services.config_provider.as_ref();
-        let authorization = match config_provider.get_target_by_id(target_id).await? {
+        let decision = match config_provider.get_target_by_id(target_id).await? {
             Some(target) => authorize_for_target(config_provider, identity, target)
                 .await?
-                .and_then(|a| a.narrow::<TargetSSHOptions>().ok()),
-            None => None,
+                .narrow::<TargetSSHOptions>()
+                .ok()
+                .unwrap_or(TargetAuthorizationDecision::Denied),
+            None => TargetAuthorizationDecision::Denied,
         };
-        let Some(authorization) = authorization else {
+        let Some(target_name) = decision.target().map(|t| t.name.clone()) else {
             warn!(
                 "Target {} not authorized for user {}",
                 target_id, identity.username
@@ -547,18 +556,26 @@ impl ServerSession {
             .ok_or(WarpgateError::InconsistentState(
                 "No authenticated user".into(),
             ))?;
-        if !crate::authzen_admission::allows_menu_selection(
+        let proof = match crate::authzen_admission::evaluate_menu_selection(
             &self.services.db,
             self.id,
             target_id.0,
-            &authorization.target().name,
+            &target_name,
             user_info,
         )
         .await
         {
+            crate::authzen_admission::SshAuthzenOutcome::Allowed(proof) => Some(proof),
+            crate::authzen_admission::SshAuthzenOutcome::Disabled => None,
+            crate::authzen_admission::SshAuthzenOutcome::Denied => {
+                self.close(CloseReason::Notice("Access denied")).await;
+                return Ok(false);
+            }
+        };
+        let Some(authorization) = decision.into_authorized_with_proof(proof)? else {
             self.close(CloseReason::Notice("Access denied")).await;
             return Ok(false);
-        }
+        };
         self.authorized_identity = Some(identity_snapshot);
         self.authzen_proof_kind = Some(crate::authzen_admission::SessionProofKind::UntargetedMenu);
         let started = self

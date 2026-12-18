@@ -1,6 +1,7 @@
 //! Handlers for what the SSH client sends: authentication, channel opens,
 //! channel requests and data
 
+use std::collections::HashSet;
 use std::net::Ipv4Addr;
 use std::str::FromStr;
 
@@ -11,7 +12,7 @@ use russh::server::ChannelOpenHandle;
 use tokio::sync::oneshot;
 use tracing::*;
 use uuid::Uuid;
-use warpgate_common::{Secret, TargetOptions, TargetSSHOptions, WarpgateError};
+use warpgate_common::{Secret, Target, TargetId, TargetOptions, TargetSSHOptions, WarpgateError};
 use warpgate_core::ConfigProvider;
 use warpgate_core::recordings::{TerminalRecorder, TrafficConnectionParams};
 use warpgate_db_entities::Parameters;
@@ -59,22 +60,22 @@ impl ServerSession {
             .ok_or(WarpgateError::InconsistentState("No username".into()))?;
         let username = user_info.username.as_str();
 
-        let mut authorized_ids = if warpgate_common::authzen::is_external_only_mode() {
-            self.services
-                .config_provider
-                .list_targets()
-                .await?
-                .into_iter()
-                .map(|t| t.id)
-                .collect()
+        let all_targets = self.services.config_provider.list_targets().await?;
+        let locally_authorized_ids = if warpgate_common::authzen::is_external_only_mode() {
+            None
         } else {
-            self.services
-                .config_provider
-                .authorized_target_ids(user_info.id)
-                .await?
+            Some(
+                self.services
+                    .config_provider
+                    .authorized_target_ids(user_info.id)
+                    .await?,
+            )
         };
 
-        let candidate_ids: Vec<_> = authorized_ids.iter().copied().collect();
+        let mut authorized_targets =
+            ssh_menu_candidates(all_targets, locally_authorized_ids.as_ref(), username);
+
+        let candidate_ids: Vec<_> = authorized_targets.iter().map(|(t, _)| t.id).collect();
         if let Some(search_ids) = crate::authzen_admission::authorized_menu_target_ids(
             &self.services.db,
             self.id,
@@ -84,26 +85,8 @@ impl ServerSession {
         .await
         .map_err(|error| anyhow::anyhow!(error))?
         {
-            authorized_ids.retain(|id| search_ids.contains(id));
+            authorized_targets.retain(|(target, _)| search_ids.contains(&target.id));
         }
-
-        let mut authorized_targets = self
-            .services
-            .config_provider
-            .list_targets()
-            .await?
-            .into_iter()
-            .filter(|target| authorized_ids.contains(&target.id))
-            .filter_map(|target| match target.options.clone() {
-                TargetOptions::Ssh(mut options) => {
-                    if options.username.is_empty() {
-                        options.username = username.to_string();
-                    }
-                    Some((target, options))
-                }
-                _ => None,
-            })
-            .collect::<Vec<_>>();
 
         authorized_targets.sort_by(|(left, _), (right, _)| left.name.cmp(&right.name));
 
@@ -815,5 +798,105 @@ impl ServerSession {
             ChannelOperation::Signal(signal),
         ))?;
         Ok(())
+    }
+}
+
+/// Filter targets down to eligible SSH menu candidates before building the
+/// candidate ID list sent to AuthZEN batch evaluation, so non-SSH targets are
+/// never evaluated as `Protocol::Ssh` and do not count toward batch limits.
+fn ssh_menu_candidates(
+    targets: Vec<Target>,
+    locally_authorized_ids: Option<&HashSet<TargetId>>,
+    username: &str,
+) -> Vec<(Target, TargetSSHOptions)> {
+    targets
+        .into_iter()
+        .filter(|target| {
+            matches!(target.options, TargetOptions::Ssh(_))
+                && locally_authorized_ids.is_none_or(|ids| ids.contains(&target.id))
+        })
+        .filter_map(|target| match target.options.clone() {
+            TargetOptions::Ssh(mut options) => {
+                if options.username.is_empty() {
+                    options.username = username.to_string();
+                }
+                Some((target, options))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_target(name: &str, options: TargetOptions) -> Target {
+        Target {
+            id: TargetId(Uuid::new_v4()),
+            name: name.to_owned(),
+            description: String::new(),
+            allow_roles: vec![],
+            options,
+            rate_limit_bytes_per_second: None,
+            group_id: None,
+            ticket_max_duration_seconds: None,
+            ticket_requests_disabled: false,
+            ticket_require_approval: false,
+            require_approval: false,
+            ticket_max_uses: None,
+            provider: None,
+        }
+    }
+
+    #[test]
+    fn ssh_menu_candidates_excludes_non_ssh_targets_before_pdp_batching() {
+        let ssh_allowed = make_target(
+            "ssh-allowed",
+            serde_json::from_value(
+                serde_json::json!({"ssh": {"host": "a.example", "username": ""}}),
+            )
+            .unwrap(),
+        );
+        let ssh_denied = make_target(
+            "ssh-denied",
+            serde_json::from_value(
+                serde_json::json!({"ssh": {"host": "b.example", "username": "root"}}),
+            )
+            .unwrap(),
+        );
+        let http_target = make_target(
+            "web-app",
+            serde_json::from_value(serde_json::json!({"http": {"url": "https://app.example"}}))
+                .unwrap(),
+        );
+        let pg_target = make_target(
+            "pg-db",
+            serde_json::from_value(
+                serde_json::json!({"postgres": {"host": "pg.example", "username": "pg"}}),
+            )
+            .unwrap(),
+        );
+
+        let all = vec![
+            ssh_allowed.clone(),
+            ssh_denied.clone(),
+            http_target.clone(),
+            pg_target.clone(),
+        ];
+
+        // Hybrid/local mode: both local RBAC and SSH protocol filter apply.
+        let local_ids = HashSet::from([ssh_allowed.id, http_target.id, pg_target.id]);
+        let candidates = ssh_menu_candidates(all.clone(), Some(&local_ids), "alice");
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].0.id, ssh_allowed.id);
+        assert_eq!(candidates[0].1.username, "alice");
+
+        // External-only mode: non-SSH targets are still excluded before batching.
+        let external_candidates = ssh_menu_candidates(all, None, "alice");
+        let ids: HashSet<_> = external_candidates.iter().map(|(t, _)| t.id).collect();
+        assert_eq!(ids, HashSet::from([ssh_allowed.id, ssh_denied.id]));
+        assert!(!ids.contains(&http_target.id));
+        assert!(!ids.contains(&pg_target.id));
     }
 }

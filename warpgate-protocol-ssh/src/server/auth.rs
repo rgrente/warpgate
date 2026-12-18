@@ -27,7 +27,7 @@ use warpgate_common_http::ext::construct_external_url;
 use warpgate_core::auth::{rate_limited_credential_type, submit_credential, unless_refused};
 use warpgate_core::{
     AuthorizedIdentity, ConfigProvider, Services, TIMEOUT, TargetAuthorization,
-    authorize_and_spend_ticket, authorize_for_target_by_name,
+    TargetAuthorizationDecision, authorize_and_spend_ticket, authorize_for_target_by_name,
 };
 
 use super::get_allowed_auth_methods;
@@ -465,18 +465,46 @@ impl Authenticator {
                 let destination = if target_name.is_empty() {
                     LoginDestination::Menu(identity)
                 } else {
-                    let Some(authorization) = authorize_for_target_by_name(
+                    let decision = authorize_for_target_by_name(
                         self.services.config_provider.as_ref(),
                         &identity,
                         target_name,
                     )
-                    .await?
-                    else {
-                        warn!(
-                            "Target {} not authorized for user {}",
-                            target_name, username
-                        );
-                        return Ok(Evaluation::Rejected);
+                    .await?;
+                    let authorization = match decision {
+                        TargetAuthorizationDecision::Authorized(auth) => auth,
+                        TargetAuthorizationDecision::PendingExternal(pending) => {
+                            let target_id = pending.target().id.0;
+                            let resolved_name = pending.target().name.clone();
+                            match crate::authzen_admission::evaluate_named_target(
+                                &self.services.db,
+                                self.session_id,
+                                target_id,
+                                &resolved_name,
+                                &user_info,
+                            )
+                            .await
+                            {
+                                crate::authzen_admission::SshAuthzenOutcome::Allowed(proof) => {
+                                    pending.authorize_with_proof(proof)?
+                                }
+                                crate::authzen_admission::SshAuthzenOutcome::Denied
+                                | crate::authzen_admission::SshAuthzenOutcome::Disabled => {
+                                    warn!(
+                                        "Target {} denied by AuthZEN for user {}",
+                                        target_name, username
+                                    );
+                                    return Ok(Evaluation::Rejected);
+                                }
+                            }
+                        }
+                        TargetAuthorizationDecision::Denied => {
+                            warn!(
+                                "Target {} not authorized for user {}",
+                                target_name, username
+                            );
+                            return Ok(Evaluation::Rejected);
+                        }
                     };
                     LoginDestination::Target(authorization)
                 };

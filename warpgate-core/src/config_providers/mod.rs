@@ -301,39 +301,252 @@ impl<O> Deref for ApprovedTarget<O> {
     }
 }
 
-/// Checks whether the user may access the target; `Ok(None)` means not
-/// authorized.
+/// Proof that an external authorization (AuthZEN) PDP evaluation explicitly
+/// allowed `(user_id, target_id, protocol)`.
+///
+/// Only AuthZEN admission evaluators should construct this value, and only
+/// after both the PDP decision and post-roundtrip identity freshness check
+/// succeed. Consuming this proof is the sole way to promote a
+/// [`PendingExternalAuthorization`] into a [`TargetAuthorization`].
+#[must_use]
+#[derive(Debug)]
+pub struct ExternalAuthorizationProof {
+    user_id: UserId,
+    target_id: TargetId,
+    protocol: Protocol,
+}
+
+impl ExternalAuthorizationProof {
+    /// Mint a proof after a verified external AuthZEN `allow` decision for
+    /// `(user_id, target_id, protocol)`.
+    pub const fn from_verified_decision(
+        user_id: UserId,
+        target_id: TargetId,
+        protocol: Protocol,
+    ) -> Self {
+        Self {
+            user_id,
+            target_id,
+            protocol,
+        }
+    }
+}
+
+/// A target authorization returned by [`authorize_for_target`] when
+/// `authorization.mode: external` is active (local `target_roles` bypassed).
+///
+/// Cannot be handed to `start_target_session`, `admit_target_session`, or
+/// admin approval until an external AuthZEN evaluation confirms access and
+/// supplies a matching [`ExternalAuthorizationProof`].
+pub struct PendingExternalAuthorization<O = TargetOptions> {
+    user_info: AuthStateUserInfo,
+    target: SpecificTarget<O>,
+    protocol: Protocol,
+}
+
+impl PendingExternalAuthorization {
+    pub fn narrow<O: TargetOptionsVariant>(
+        self,
+    ) -> Result<PendingExternalAuthorization<O>, WarpgateError> {
+        if O::PROTOCOL != self.protocol {
+            return Err(WarpgateError::InvalidTarget);
+        }
+        Ok(PendingExternalAuthorization {
+            user_info: self.user_info,
+            target: self.target.narrow()?,
+            protocol: self.protocol,
+        })
+    }
+}
+
+impl<O> PendingExternalAuthorization<O> {
+    pub const fn user_info(&self) -> &AuthStateUserInfo {
+        &self.user_info
+    }
+
+    pub fn target(&self) -> &Target {
+        &self.target
+    }
+
+    pub fn specific_target(&self) -> &SpecificTarget<O> {
+        &self.target
+    }
+
+    pub const fn protocol(&self) -> Protocol {
+        self.protocol
+    }
+
+    /// Consume a matching [`ExternalAuthorizationProof`] to promote this
+    /// pending external authorization into a [`TargetAuthorization<O>`].
+    /// Fails closed if the proof does not match `(user_id, target_id, protocol)`.
+    pub fn authorize_with_proof(
+        self,
+        proof: ExternalAuthorizationProof,
+    ) -> Result<TargetAuthorization<O>, WarpgateError> {
+        if proof.user_id != self.user_info.id
+            || proof.target_id != self.target.id
+            || proof.protocol != self.protocol
+        {
+            return Err(WarpgateError::InvalidTarget);
+        }
+        Ok(TargetAuthorization {
+            user_info: self.user_info,
+            target: self.target,
+            protocol: self.protocol,
+            ticket_id: None,
+        })
+    }
+}
+
+/// Outcome of [`authorize_for_target`] / [`authorize_for_target_by_name`].
+///
+/// In `Local` and `Hybrid` modes, local RBAC has already verified access and
+/// [`Self::Authorized`] carries a ready [`TargetAuthorization`].
+///
+/// In `External` mode, local `target_roles` are bypassed; returning
+/// [`Self::PendingExternal`] makes it impossible at compile time for a caller
+/// to skip the external AuthZEN check and accidentally fail open.
+#[must_use]
+#[allow(clippy::large_enum_variant)]
+pub enum TargetAuthorizationDecision<O = TargetOptions> {
+    Authorized(TargetAuthorization<O>),
+    PendingExternal(PendingExternalAuthorization<O>),
+    Denied,
+}
+
+impl TargetAuthorizationDecision {
+    pub fn narrow<O: TargetOptionsVariant>(
+        self,
+    ) -> Result<TargetAuthorizationDecision<O>, WarpgateError> {
+        match self {
+            Self::Authorized(auth) => Ok(TargetAuthorizationDecision::Authorized(auth.narrow()?)),
+            Self::PendingExternal(pending) => Ok(TargetAuthorizationDecision::PendingExternal(
+                pending.narrow()?,
+            )),
+            Self::Denied => Ok(TargetAuthorizationDecision::Denied),
+        }
+    }
+}
+
+impl<O> TargetAuthorizationDecision<O> {
+    pub fn target(&self) -> Option<&Target> {
+        match self {
+            Self::Authorized(auth) => Some(auth.target()),
+            Self::PendingExternal(pending) => Some(pending.target()),
+            Self::Denied => None,
+        }
+    }
+
+    pub fn user_info(&self) -> Option<&AuthStateUserInfo> {
+        match self {
+            Self::Authorized(auth) => Some(auth.user_info()),
+            Self::PendingExternal(pending) => Some(pending.user_info()),
+            Self::Denied => None,
+        }
+    }
+
+    pub const fn protocol(&self) -> Option<Protocol> {
+        match self {
+            Self::Authorized(auth) => Some(auth.protocol()),
+            Self::PendingExternal(pending) => Some(pending.protocol()),
+            Self::Denied => None,
+        }
+    }
+
+    /// Resolve to a [`TargetAuthorization<O>`] using an optional external
+    /// AuthZEN proof. Fails closed (`Ok(None)`) when `Self::PendingExternal`
+    /// is given `None`, or `Err(InvalidTarget)` if the proof does not match.
+    pub fn into_authorized_with_proof(
+        self,
+        proof: Option<ExternalAuthorizationProof>,
+    ) -> Result<Option<TargetAuthorization<O>>, WarpgateError> {
+        match self {
+            Self::Authorized(auth) => Ok(Some(auth)),
+            Self::PendingExternal(pending) => match proof {
+                Some(proof) => pending.authorize_with_proof(proof).map(Some),
+                None => Ok(None),
+            },
+            Self::Denied => Ok(None),
+        }
+    }
+
+    /// Resolve only when local authorization already succeeded. Fails closed
+    /// (`None`) in `authorization.mode: external` (`Self::PendingExternal`).
+    pub fn into_local_authorized(self) -> Option<TargetAuthorization<O>> {
+        match self {
+            Self::Authorized(auth) => Some(auth),
+            Self::PendingExternal(_) | Self::Denied => None,
+        }
+    }
+}
+
+/// Checks whether the user may access the target.
 ///
 /// Takes the resolved [`Target`] rather than a name so the authorization and the
 /// subsequent connection are provably about the same row.
+///
+/// In `Local` and `Hybrid` modes, checks local `target_roles` and returns
+/// [`TargetAuthorizationDecision::Authorized`] or [`TargetAuthorizationDecision::Denied`].
+/// In `External` mode, returns [`TargetAuthorizationDecision::PendingExternal`],
+/// forcing callers to present an [`ExternalAuthorizationProof`] from an AuthZEN
+/// PDP before a [`TargetAuthorization`] can be obtained.
 pub async fn authorize_for_target<C: ConfigProvider + ?Sized>(
     config_provider: &C,
     identity: &AuthorizedIdentity,
     target: Target,
-) -> Result<Option<TargetAuthorization>, WarpgateError> {
-    let locally_allowed = if warpgate_common::authzen::is_external_only_mode() {
-        true
+) -> Result<TargetAuthorizationDecision, WarpgateError> {
+    authorize_for_target_with_mode(
+        config_provider,
+        identity,
+        target,
+        warpgate_common::authzen::is_external_only_mode(),
+    )
+    .await
+}
+
+async fn authorize_for_target_with_mode<C: ConfigProvider + ?Sized>(
+    config_provider: &C,
+    identity: &AuthorizedIdentity,
+    target: Target,
+    external_only: bool,
+) -> Result<TargetAuthorizationDecision, WarpgateError> {
+    if external_only {
+        return Ok(TargetAuthorizationDecision::PendingExternal(
+            PendingExternalAuthorization {
+                user_info: identity.user_info.clone(),
+                target: SpecificTarget::any(target),
+                protocol: identity.protocol,
+            },
+        ));
+    }
+
+    let locally_allowed = config_provider
+        .authorize_target_by_id(identity.user_info.id, target.id)
+        .await?;
+    Ok(if locally_allowed {
+        TargetAuthorizationDecision::Authorized(TargetAuthorization {
+            user_info: identity.user_info.clone(),
+            target: SpecificTarget::any(target),
+            protocol: identity.protocol,
+            ticket_id: None,
+        })
     } else {
-        config_provider
-            .authorize_target_by_id(identity.user_info.id, target.id)
-            .await?
-    };
-    Ok(locally_allowed.then(|| {
-        TargetAuthorization::new(identity.user_info.clone(), target, identity.protocol, None)
-    }))
+        TargetAuthorizationDecision::Denied
+    })
 }
 
 /// Resolves the target by name and checks authorization. A target that
-/// doesn't exist and one the user may not reach are the same `None` here, so
-/// a caller can't be used as a target-existence oracle.
+/// doesn't exist and one the user may not reach are the same
+/// [`TargetAuthorizationDecision::Denied`] here, so a caller can't be used as a
+/// target-existence oracle.
 pub async fn authorize_for_target_by_name<C: ConfigProvider + ?Sized>(
     config_provider: &C,
     identity: &AuthorizedIdentity,
     target_name: &str,
-) -> Result<Option<TargetAuthorization>, WarpgateError> {
+) -> Result<TargetAuthorizationDecision, WarpgateError> {
     match config_provider.get_target_by_name(target_name).await? {
         Some(target) => authorize_for_target(config_provider, identity, target).await,
-        None => Ok(None),
+        None => Ok(TargetAuthorizationDecision::Denied),
     }
 }
 
@@ -859,5 +1072,87 @@ mod tests {
         // An unsatisfied policy yields no identity, so `authorize_for_target`
         // can't be reached from a state that never passed the policy.
         assert!(AuthorizedIdentity::from_auth_state(&auth_state(false)).is_none());
+    }
+
+    #[test]
+    fn external_mode_requires_matching_proof_to_obtain_target_authorization() {
+        let user_id = UserId(Uuid::new_v4());
+        let target = http_target();
+        let target_id = target.id;
+        let pending = PendingExternalAuthorization {
+            user_info: AuthStateUserInfo {
+                id: user_id,
+                username: "alice".into(),
+            },
+            target: SpecificTarget::any(target.clone()),
+            protocol: Protocol::Http,
+        };
+
+        // Without an external proof, callers fail closed.
+        let decision = TargetAuthorizationDecision::PendingExternal(pending);
+        assert!(decision.into_local_authorized().is_none());
+
+        let make_decision = || {
+            TargetAuthorizationDecision::PendingExternal(PendingExternalAuthorization {
+                user_info: AuthStateUserInfo {
+                    id: user_id,
+                    username: "alice".into(),
+                },
+                target: SpecificTarget::any(target.clone()),
+                protocol: Protocol::Http,
+            })
+        };
+
+        assert!(
+            make_decision()
+                .into_authorized_with_proof(None)
+                .unwrap()
+                .is_none()
+        );
+
+        // Wrong user, target, or protocol proof must fail closed.
+        let wrong_user = ExternalAuthorizationProof::from_verified_decision(
+            UserId(Uuid::new_v4()),
+            target_id,
+            Protocol::Http,
+        );
+        assert!(
+            make_decision()
+                .into_authorized_with_proof(Some(wrong_user))
+                .is_err()
+        );
+
+        let wrong_target = ExternalAuthorizationProof::from_verified_decision(
+            user_id,
+            TargetId(Uuid::new_v4()),
+            Protocol::Http,
+        );
+        assert!(
+            make_decision()
+                .into_authorized_with_proof(Some(wrong_target))
+                .is_err()
+        );
+
+        let wrong_protocol = ExternalAuthorizationProof::from_verified_decision(
+            user_id,
+            target_id,
+            Protocol::Ssh,
+        );
+        assert!(
+            make_decision()
+                .into_authorized_with_proof(Some(wrong_protocol))
+                .is_err()
+        );
+
+        // Matching proof promotes PendingExternal to TargetAuthorization.
+        let matching =
+            ExternalAuthorizationProof::from_verified_decision(user_id, target_id, Protocol::Http);
+        let authorized = make_decision()
+            .into_authorized_with_proof(Some(matching))
+            .unwrap()
+            .expect("matching proof should authorize");
+        assert_eq!(authorized.user_info().id, user_id);
+        assert_eq!(authorized.target().id, target_id);
+        assert_eq!(authorized.protocol(), Protocol::Http);
     }
 }
