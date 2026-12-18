@@ -111,9 +111,9 @@ Prioritized after `architecture-challenger` Round 1 (`gemini-4-neon`) on `b703b0
   - Hardened `kata-clh-configuration.toml` (`shared_fs = "none"`, `virtio_fs_daemon = ""`, `rootless = true`, `use_vsock = true`, no `enable_template`), documented CLH + `INFO-2` in `OPS_AND_SECURITY.md`, and extended `deploy_seccomp_and_kata_config_enforce_required_hardening`.
 
 ### Vague 2 — PAM Differentiation (Priority 2)
-- [ ] **2.1 Host-side egress credential/mTLS injection** for `target_origin` (zero secret exposed to client or guest).
-- [ ] **2.2 RBI Session Recording** integrated into Warpgate admin UI (leveraging WRBI v2 elementary stream if validated).
-- [ ] **2.3 Controlled file-transfer sas** (size cap, MIME allowlist, SHA-256 audit, optional ICAP scan).
+- [ ] **2.1 Host-side egress credential/mTLS injection** for `target_origin` (zero secret exposed to client or guest) — specified in `openspec/changes/rbi-egress-auth/` (MEA-43).
+- [ ] **2.2 RBI Session Recording** integrated into Warpgate admin UI (leveraging validated WRBI v2 elementary stream with WRBI v1 fallback) — specified in `openspec/changes/rbi-session-recording/` (MEA-43).
+- [ ] **2.3 Controlled file-transfer sas** (size cap, MIME allowlist, SHA-256 audit, optional fail-closed ICAP scan) — specified in `openspec/changes/rbi-file-transfer-sas/` (MEA-43).
 
 ### Vague 1 — AuthZEN & UX polish (Priority 3, after full `authzen` integration)
 - [ ] **1.1 Full `rbi-authzen` integration** (fine-grained actions/obligations: `copy`, `paste`, `upload`, `download`, `allow_private_egress`).
