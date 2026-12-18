@@ -38,11 +38,11 @@ use warpgate_web_clients_common::{PostApprovalCheck,
 // Shared test helpers
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
 fn allow_post_approval_check() -> PostApprovalCheck {
     Box::new(|| Box::pin(async { true }))
 }
 
+#[derive(Debug, Clone)]
 struct CapturedAuditEvent {
     fields: HashMap<String, String>,
 }

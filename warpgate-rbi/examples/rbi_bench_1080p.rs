@@ -435,7 +435,13 @@ async fn main() {
 
         let wall_start = Instant::now();
         let session_id = manager
-            .create_session(&services, auth, None, Some((args.width, args.height)))
+            .create_session(
+                &services,
+                auth,
+                None,
+                Some((args.width, args.height)),
+                Box::new(|| Box::pin(async { true })),
+            )
             .await
             .expect("create_session");
         let session = manager

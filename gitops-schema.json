@@ -250,6 +250,98 @@
         }
       ]
     },
+    "RemoteBrowserClipboardMode": {
+      "enum": [
+        "disabled",
+        "copy_only",
+        "paste_only",
+        "bidirectional"
+      ],
+      "type": "string"
+    },
+    "RemoteBrowserSessionLimits": {
+      "properties": {
+        "idle_timeout_seconds": {
+          "default": 900,
+          "description": "Idle timeout in seconds",
+          "format": "uint32",
+          "minimum": 30,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "max_duration_seconds": {
+          "default": 3600,
+          "description": "Maximum session duration in seconds",
+          "format": "uint32",
+          "minimum": 60,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "viewport_max": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RemoteBrowserViewport"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": {
+            "height": 1080,
+            "width": 1920
+          },
+          "description": "Maximum viewport dimensions"
+        }
+      },
+      "type": "object",
+      "unevaluatedProperties": false
+    },
+    "RemoteBrowserTransferPolicy": {
+      "properties": {
+        "clipboard": {
+          "$ref": "#/$defs/RemoteBrowserClipboardMode",
+          "default": "disabled"
+        },
+        "download": {
+          "default": false,
+          "type": "boolean"
+        },
+        "print": {
+          "default": false,
+          "type": "boolean"
+        },
+        "upload": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object",
+      "unevaluatedProperties": false
+    },
+    "RemoteBrowserViewport": {
+      "properties": {
+        "height": {
+          "default": 1080,
+          "format": "uint16",
+          "maximum": 4320,
+          "minimum": 240,
+          "type": "integer"
+        },
+        "width": {
+          "default": 1920,
+          "format": "uint16",
+          "maximum": 7680,
+          "minimum": 320,
+          "type": "integer"
+        }
+      },
+      "type": "object",
+      "unevaluatedProperties": false
+    },
     "RoleSpec": {
       "properties": {
         "description": {
@@ -687,6 +779,18 @@
             "rdp"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "remote_browser": {
+              "$ref": "#/$defs/TargetRemoteBrowserOptions"
+            }
+          },
+          "required": [
+            "remote_browser"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -813,6 +917,55 @@
           "default": false,
           "description": "Verify the RDP server's TLS certificate against the system root store.\nRDP servers commonly use self-signed certificates, so this is off by default.",
           "type": "boolean"
+        }
+      },
+      "type": "object",
+      "unevaluatedProperties": false
+    },
+    "TargetRemoteBrowserOptions": {
+      "properties": {
+        "allow_private_egress": {
+          "default": false,
+          "type": "boolean"
+        },
+        "allowed_origins": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "session_limits": {
+          "$ref": "#/$defs/RemoteBrowserSessionLimits",
+          "default": {
+            "idle_timeout_seconds": 900,
+            "max_duration_seconds": 3600,
+            "viewport_max": {
+              "height": 1080,
+              "width": 1920
+            }
+          }
+        },
+        "tls": {
+          "$ref": "#/$defs/Tls",
+          "default": {
+            "crypto_level": "normal",
+            "mode": "preferred",
+            "verify": true
+          }
+        },
+        "transfer_policy": {
+          "$ref": "#/$defs/RemoteBrowserTransferPolicy",
+          "default": {
+            "clipboard": "disabled",
+            "download": false,
+            "print": false,
+            "upload": false
+          }
+        },
+        "url": {
+          "default": "",
+          "type": "string"
         }
       },
       "type": "object",
