@@ -688,6 +688,7 @@ mod tests {
             username: Set("alice".into()),
             user_id: Set(user_id),
             target: Set("prod".into()),
+            target_id: Set(None),
             remote_address: Set(None),
             identification_string: Set(Some("TEST".into())),
             match_digest: Set(None),

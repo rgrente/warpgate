@@ -35,6 +35,7 @@ pub struct WarpgateServerHandle {
     node_owned: bool,
     node_id: NodeId,
     provisional: bool,
+    discarded: bool,
 }
 
 impl WarpgateServerHandle {
@@ -59,6 +60,7 @@ impl WarpgateServerHandle {
             node_owned,
             node_id,
             provisional: false,
+            discarded: false,
         }
     }
 
@@ -78,6 +80,20 @@ impl WarpgateServerHandle {
     /// Turns a provisional session into a real one.
     pub const fn confirm(&mut self) {
         self.provisional = false;
+    }
+
+    /// Explicitly discards a still-provisional session in the database now
+    /// (rather than deferring to a fire-and-forget `Drop` task). Safe to call
+    /// multiple times; confirmed sessions are left untouched.
+    pub async fn discard_if_provisional(&mut self) {
+        if self.provisional && !self.discarded {
+            self.discarded = true;
+            self.state
+                .lock()
+                .await
+                .discard_session(self.user_session_id)
+                .await;
+        }
     }
 
     pub const fn user_session_state(&self) -> &Arc<Mutex<UserSessionState>> {
@@ -161,7 +177,7 @@ impl WarpgateServerHandle {
         Ok(AdmittedTarget { id, approved })
     }
 
-    async fn stamp_target_session_identity<O>(
+    pub(crate) async fn stamp_target_session_identity<O>(
         &self,
         authorization: &TargetAuthorization<O>,
     ) -> Result<(), WarpgateError> {
@@ -221,7 +237,7 @@ impl WarpgateServerHandle {
         Ok(target_session.id)
     }
 
-    async fn needs_target_approval(&self, target: &Target) -> Result<bool, WarpgateError> {
+    pub(crate) async fn needs_target_approval(&self, target: &Target) -> Result<bool, WarpgateError> {
         if !target.require_approval {
             return Ok(false);
         }
@@ -314,6 +330,9 @@ impl<O> TargetSessionStart<O> {
 
 impl Drop for WarpgateServerHandle {
     fn drop(&mut self) {
+        if self.discarded {
+            return;
+        }
         let id = self.user_session_id;
         let state = self.state.clone();
         let user_session_state = self.user_session_state.clone();

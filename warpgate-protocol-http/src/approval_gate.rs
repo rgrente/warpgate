@@ -9,6 +9,7 @@
 use std::sync::Arc;
 
 use http::StatusCode;
+use poem::session::Session;
 use poem::{IntoResponse, Request, Response};
 use tokio::sync::Mutex;
 use warpgate_common::TargetHTTPOptions;
@@ -21,9 +22,13 @@ use warpgate_core::{AdmittedTarget, TargetAuthorization, WarpgateServerHandle};
 
 const RETRY_AFTER_SECONDS: u32 = 3;
 
-/// Start an approval procees if needed (idempotent) and then poll for status once
+/// Start an approval process if needed (idempotent), poll for status once, and
+/// revalidate target/identity/RBAC + AuthZEN BEFORE registering `TargetSession`
+/// so a post-approval denial never creates a phantom `TargetSession` row or
+/// emits `TargetSessionStarted`.
 pub async fn resolve_admin_approval(
     req: &Request,
+    session: &Session,
     ctx: &AuthenticatedRequestContext,
     handle: &Arc<Mutex<WarpgateServerHandle>>,
     authorization: TargetAuthorization<TargetHTTPOptions>,
@@ -47,11 +52,21 @@ pub async fn resolve_admin_approval(
         .await?;
 
     Ok(match gate {
-        PolledGate::Approved(approved) => Ok(handle
-            .lock()
-            .await
-            .register_approved_target_session(approved)
-            .await?),
+        PolledGate::Approved(approved) => {
+            if !services.revalidate_target_authorization(&approved).await?
+                || !crate::authzen_admission::allows(session, ctx, approved.target()).await
+            {
+                services
+                    .invalidate_remembered_admin_approval(session_id, &approved.target().name)
+                    .await;
+                return Err(poem::Error::from_status(StatusCode::FORBIDDEN));
+            }
+            Ok(handle
+                .lock()
+                .await
+                .register_approved_target_session(approved)
+                .await?)
+        }
         PolledGate::Pending => Err(gate_response(
             &target_name,
             "Waiting for approval",

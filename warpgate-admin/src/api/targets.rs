@@ -227,6 +227,9 @@ impl DetailApi {
         if target.kind == Target::TargetKind::RemoteBrowser {
             services.close_sessions_for_target(target.id).await?;
         }
+        services
+            .invalidate_target_approvals(target.id, Some(&target.name))
+            .await?;
 
         Ok(UpdateTargetResponse::Ok(Json(
             target.try_into().map_err(WarpgateError::from)?,
@@ -253,6 +256,9 @@ impl DetailApi {
                 if target.kind == Target::TargetKind::RemoteBrowser {
                     services.close_sessions_for_target(target.id).await?;
                 }
+                services
+                    .invalidate_target_approvals(target.id, Some(&target.name))
+                    .await?;
                 services.close_sessions_without_role_access().await?;
                 Ok(DeleteTargetResponse::Deleted)
             }

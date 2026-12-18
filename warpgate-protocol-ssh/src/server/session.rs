@@ -1147,6 +1147,72 @@ impl ServerSession {
                         self.disconnect_server().await;
                         return Ok(());
                     };
+                    // Revalidate identity, target snapshot equality, local RBAC
+                    // (`local`/`hybrid`), and AuthZEN BEFORE registering
+                    // `TargetSession` so a post-approval denial never emits
+                    // `TargetSessionStarted` or leaves a remembered approval
+                    // eligible for grace-period reuse.
+                    let core_ok = self
+                        .services
+                        .revalidate_target_authorization(&approved)
+                        .await
+                        .unwrap_or(false);
+                    let authzen_ok = if core_ok {
+                        let target = approved.target();
+                        match self.authzen_proof_kind {
+                            Some(crate::authzen_admission::SessionProofKind::UntargetedMenu) => {
+                                if crate::authzen_admission::menu_admission_checks_required() {
+                                    crate::authzen_admission::allows_menu_selection(
+                                        &self.services.db,
+                                        self.id,
+                                        target.id.0,
+                                        &target.name,
+                                        approved.user_info(),
+                                    )
+                                    .await
+                                        && self
+                                            .services
+                                            .revalidate_target_authorization(&approved)
+                                            .await
+                                            .unwrap_or(false)
+                                } else {
+                                    true
+                                }
+                            }
+                            Some(crate::authzen_admission::SessionProofKind::NamedTarget)
+                            | None => {
+                                crate::authzen_admission::allows(
+                                    &self.services.db,
+                                    self.id,
+                                    target.id.0,
+                                    &target.name,
+                                    approved.user_info(),
+                                )
+                                .await
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    if !core_ok || !authzen_ok {
+                        warn!(
+                            target_id = %approved.target().id,
+                            core_ok,
+                            authzen_ok,
+                            "SSH connection denied by post-approval revalidation"
+                        );
+                        self.services
+                            .invalidate_remembered_admin_approval(
+                                self.id,
+                                &approved.target().name,
+                            )
+                            .await;
+                        self.emit_service_message("Access denied by authorization policy")?;
+                        self.request_disconnect();
+                        self.disconnect_server().await;
+                        return Ok(());
+                    }
+
                     let admitted = self
                         .server_handle
                         .lock()

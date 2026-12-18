@@ -237,7 +237,7 @@ pub async fn run_db_authorization<T: DbAuthTransport>(
             );
             let mut auth_ok = Some(AuthOkPermit);
 
-            let (outcome, _waited) = hold_for_admin_approval(
+            let (outcome, waited) = hold_for_admin_approval(
                 transport,
                 services,
                 authorization,
@@ -256,6 +256,19 @@ pub async fn run_db_authorization<T: DbAuthTransport>(
                 transport.send_denied().await?;
                 return Ok(None);
             };
+
+            if waited && !services.revalidate_target_authorization(&approved).await? {
+                warn!(
+                    target_id = %approved.target().id,
+                    protocol = %T::PROTOCOL,
+                    "Database ticket session denied by post-approval target/ticket revalidation"
+                );
+                services
+                    .invalidate_remembered_admin_approval(session_id, &approved.target().name)
+                    .await;
+                transport.send_denied().await?;
+                return Ok(None);
+            }
 
             if let Some(permit) = auth_ok.take() {
                 transport.send_auth_ok(permit).await?;
@@ -358,7 +371,24 @@ async fn authorize_user<T: DbAuthTransport>(
                             &mut auth_ok,
                         )
                         .await?;
-                        Ok::<_, T::Error>((outcome.approved(), waited))
+                        let Some(approved) = outcome.approved() else {
+                            return Ok::<_, T::Error>((None, waited));
+                        };
+                        if waited && !services.revalidate_target_authorization(&approved).await? {
+                            warn!(
+                                target = %target_name,
+                                protocol = %T::PROTOCOL,
+                                "Database target denied by post-approval target/identity/RBAC revalidation"
+                            );
+                            services
+                                .invalidate_remembered_admin_approval(
+                                    session_id,
+                                    &approved.target().name,
+                                )
+                                .await;
+                            return Ok::<_, T::Error>((None, waited));
+                        }
+                        Ok::<_, T::Error>((Some(approved), waited))
                     },
                 )
                 .await?
@@ -370,6 +400,9 @@ async fn authorize_user<T: DbAuthTransport>(
                         return Ok(None);
                     }
                     DbAuthzenGateOutcome::DeniedByAuthzen => {
+                        services
+                            .invalidate_remembered_admin_approval(session_id, target_name)
+                            .await;
                         warn!(
                             target = %target_name,
                             protocol = %T::PROTOCOL,

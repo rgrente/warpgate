@@ -32,7 +32,7 @@ pub(crate) async fn try_web_approval_bypass(
     let Some(key) = state_arc.lock().await.web_approval_match_key() else {
         return Ok(false);
     };
-    if !approval_is_remembered(db, &key, grace).await? {
+    if !approval_is_remembered(db, &key, None, grace).await? {
         return Ok(false);
     }
 
@@ -167,6 +167,7 @@ pub(crate) async fn advertise_user_request(
     let row = SessionApprovalRequest::NewRequest {
         session_id: *state.session_id(),
         target: state.target_name().to_string(),
+        target_id: None,
         node_id,
         protocol: state.protocol().to_string(),
         username: state.user_info().username.clone(),
