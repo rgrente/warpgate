@@ -357,6 +357,7 @@ impl E2eHarness {
             max_lease_ttl,
             reconcile_interval: Duration::from_secs(60),
             max_sessions: 16,
+            warm_pool_size: 0,
         };
         let broker_service = Arc::new(BrokerService::new(
             broker_cfg,
