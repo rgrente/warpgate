@@ -948,6 +948,7 @@ async fn guest_single_shot_handshake_writes_policy_and_ca_with_0755_0644_and_clo
     );
     assert_eq!(policy_val["DnsOverHttpsMode"], "off");
     assert_eq!(policy_val["DownloadRestrictions"], 3);
+    assert_eq!(policy_val["EncryptedClientHelloEnabled"], false);
     assert_eq!(policy_val["AllowFileSelectionDialogs"], false);
     assert_eq!(policy_val["PrintingEnabled"], true);
     assert_eq!(policy_val["DefaultClipboardSetting"], 2);
@@ -977,6 +978,7 @@ async fn guest_single_shot_handshake_writes_policy_and_ca_with_0755_0644_and_clo
     cfg_no_ca.custom_ca_pem = None;
     let policy_no_ca = build_chromium_managed_policy(&cfg_no_ca, DEFAULT_GUEST_PROXY_ADDR);
     assert_eq!(policy_no_ca["ProxyBypassList"], "<-loopback>");
+    assert_eq!(policy_no_ca["EncryptedClientHelloEnabled"], false);
     assert!(policy_no_ca.get("CACertificates").is_none());
 
     // Strict PEM validation rejects reversed END/BEGIN, empty body, and unclosed blocks.
@@ -1015,6 +1017,46 @@ async fn guest_single_shot_handshake_writes_policy_and_ca_with_0755_0644_and_clo
         r#"{{"session_id":"{session_id}","target_url":"https://example.com","extra_flag":"--no-sandbox"}}"#
     ));
     assert!(bad_cfg.is_err());
+}
+
+#[test]
+fn chromium_managed_policy_disables_encrypted_client_hello_across_configs() {
+    let restrictive_cfg = GuestSessionConfig {
+        session_id: Uuid::new_v4(),
+        target_url: "https://example.com/".to_owned(),
+        transfer_policy: GuestTransferPolicy::default(),
+        custom_ca_pem: None,
+        viewport_width: Some(1280),
+        viewport_height: Some(720),
+        h264_capture: false,
+    };
+    let permissive_cfg = GuestSessionConfig {
+        session_id: Uuid::new_v4(),
+        target_url: "https://example.com/".to_owned(),
+        transfer_policy: GuestTransferPolicy {
+            clipboard: GuestClipboardMode::Bidirectional,
+            upload: true,
+            download: true,
+            print: true,
+        },
+        custom_ca_pem: Some(
+            "-----BEGIN CERTIFICATE-----\nMIIBTEST\n-----END CERTIFICATE-----\n".to_owned(),
+        ),
+        viewport_width: Some(1920),
+        viewport_height: Some(1080),
+        h264_capture: true,
+    };
+
+    for cfg in [&restrictive_cfg, &permissive_cfg] {
+        let policy = build_chromium_managed_policy(cfg, DEFAULT_GUEST_PROXY_ADDR);
+        assert_eq!(
+            policy["EncryptedClientHelloEnabled"],
+            serde_json::json!(false),
+            "EncryptedClientHelloEnabled must be strictly false to suppress ECH and ECH GREASE (0xfe0d)"
+        );
+        assert_eq!(policy["DnsOverHttpsMode"], "off");
+        assert_eq!(policy["ProxyMode"], "fixed_servers");
+    }
 }
 
 #[tokio::test]
