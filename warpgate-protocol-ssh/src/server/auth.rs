@@ -5,6 +5,7 @@
 //! target only for a request that was accepted here
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -16,6 +17,7 @@ use russh::{MethodKind, MethodSet};
 use tokio::sync::Mutex;
 use tracing::*;
 use url::Url;
+use uuid::Uuid;
 use warpgate_common::auth::{
     AuthCredential, AuthResult, AuthSelector, AuthState, AuthStateUserInfo, CredentialKind,
     RememberApprovalBy,
@@ -471,40 +473,37 @@ impl Authenticator {
                         target_name,
                     )
                     .await?;
-                    let authorization = match decision {
-                        TargetAuthorizationDecision::Authorized(auth) => auth,
-                        TargetAuthorizationDecision::PendingExternal(pending) => {
-                            let target_id = pending.target().id.0;
-                            let resolved_name = pending.target().name.clone();
-                            match crate::authzen_admission::evaluate_named_target(
-                                &self.services.db,
-                                self.session_id,
-                                target_id,
-                                &resolved_name,
-                                &user_info,
-                            )
-                            .await
-                            {
-                                crate::authzen_admission::SshAuthzenOutcome::Allowed(proof) => {
-                                    pending.authorize_with_proof(proof)?
-                                }
-                                crate::authzen_admission::SshAuthzenOutcome::Denied
-                                | crate::authzen_admission::SshAuthzenOutcome::Disabled => {
-                                    warn!(
-                                        "Target {} denied by AuthZEN for user {}",
-                                        target_name, username
-                                    );
-                                    return Ok(Evaluation::Rejected);
-                                }
+                    let locally_denied = matches!(decision, TargetAuthorizationDecision::Denied);
+                    let Some(authorization) =
+                        gate_named_target_authorization(decision, |target_id, resolved_name| {
+                            let db = &self.services.db;
+                            let session_id = self.session_id;
+                            let user_info = &user_info;
+                            async move {
+                                crate::authzen_admission::evaluate_named_target(
+                                    db,
+                                    session_id,
+                                    target_id,
+                                    &resolved_name,
+                                    user_info,
+                                )
+                                .await
                             }
-                        }
-                        TargetAuthorizationDecision::Denied => {
+                        })
+                        .await?
+                    else {
+                        if locally_denied {
                             warn!(
                                 "Target {} not authorized for user {}",
                                 target_name, username
                             );
-                            return Ok(Evaluation::Rejected);
+                        } else {
+                            warn!(
+                                "Target {} denied by AuthZEN for user {}",
+                                target_name, username
+                            );
                         }
+                        return Ok(Evaluation::Rejected);
                     };
                     LoginDestination::Target(authorization)
                 };
@@ -739,6 +738,34 @@ impl Drop for Authenticator {
     }
 }
 
+/// Applies the pre-approval AuthZEN gate to a named-target authorization
+/// decision before `_auth_accept` / `start_target_session` / `PendingApproval`.
+///
+/// Both `Authorized` (local/hybrid mode or legacy SSH AuthZEN) and
+/// `PendingExternal` (external-only mode) pass through `evaluate` so a PDP
+/// denial or operational failure rejects immediately rather than creating a
+/// `TargetSession` or waiting for admin approval first.
+async fn gate_named_target_authorization<F, Fut>(
+    decision: TargetAuthorizationDecision,
+    evaluate: F,
+) -> Result<Option<TargetAuthorization>, WarpgateError>
+where
+    F: FnOnce(Uuid, String) -> Fut,
+    Fut: Future<Output = crate::authzen_admission::SshAuthzenOutcome>,
+{
+    let Some(resolved_target) = decision.target() else {
+        return Ok(None);
+    };
+    let target_id = resolved_target.id.0;
+    let resolved_name = resolved_target.name.clone();
+    let proof = match evaluate(target_id, resolved_name).await {
+        crate::authzen_admission::SshAuthzenOutcome::Allowed(proof) => Some(proof),
+        crate::authzen_admission::SshAuthzenOutcome::Disabled => None,
+        crate::authzen_admission::SshAuthzenOutcome::Denied => return Ok(None),
+    };
+    decision.into_authorized_with_proof(proof)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -777,5 +804,246 @@ mod tests {
         let (partial_success, remaining) = reply(&[CredentialKind::Totp], false);
         assert!(!partial_success);
         assert_eq!(remaining, methods(&[MethodKind::KeyboardInteractive]));
+    }
+
+    #[tokio::test]
+    async fn named_target_pre_approval_gate_evaluates_authzen_in_hybrid_and_external_modes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use sea_orm::ActiveValue::Set;
+        use sea_orm::{Database, EntityTrait};
+        use tokio::sync::broadcast;
+        use warpgate_common::auth::{CredentialPolicy, CredentialPolicyResponse};
+        use warpgate_common::{
+            AuthorizationConfig, AuthorizationMode, Protocol, RoleId, TargetId, TargetOptions,
+            UserId,
+        };
+        use warpgate_core::{DatabaseConfigProvider, ExternalAuthorizationProof};
+        use warpgate_db_entities::Parameters::{
+            ConfigMigrationValues, set_config_migration_values,
+        };
+        use warpgate_db_entities::{
+            Role, Target as TargetEntity, TargetRoleAssignment, User, UserRoleAssignment,
+        };
+        use warpgate_db_migrations::migrate_database;
+
+        use crate::authzen_admission::SshAuthzenOutcome;
+
+        struct AlwaysAllowPolicy;
+        impl CredentialPolicy for AlwaysAllowPolicy {
+            fn is_sufficient(
+                &self,
+                _protocol: Protocol,
+                _valid_credentials: &HashSet<CredentialKind>,
+            ) -> CredentialPolicyResponse {
+                CredentialPolicyResponse::Ok
+            }
+        }
+
+        struct RuntimeAuthzGuard;
+        impl Drop for RuntimeAuthzGuard {
+            fn drop(&mut self) {
+                warpgate_common::authzen::set_runtime_authorization_config(None);
+            }
+        }
+
+        let _guard = RuntimeAuthzGuard;
+        set_config_migration_values(ConfigMigrationValues::default());
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        migrate_database(&db).await.unwrap();
+
+        let user_id = UserId(Uuid::new_v4());
+        let role_id = RoleId(Uuid::new_v4());
+        let target_id = TargetId(Uuid::new_v4());
+
+        User::Entity::insert(User::ActiveModel {
+            id: Set(user_id),
+            username: Set("alice".into()),
+            description: Set(String::new()),
+            credential_policy: Set(serde_json::json!({})),
+            rate_limit_bytes_per_second: Set(None),
+            ldap_server_id: Set(None),
+            ldap_object_uuid: Set(None),
+            allowed_ip_ranges: Set(serde_json::Value::Null),
+            ..Default::default()
+        })
+        .exec(&db)
+        .await
+        .unwrap();
+        Role::Entity::insert(Role::ActiveModel {
+            id: Set(role_id),
+            name: Set("ssh-users".into()),
+            description: Set(String::new()),
+            is_default: Set(false),
+            provider: Set(None),
+        })
+        .exec(&db)
+        .await
+        .unwrap();
+        let ssh_options: TargetOptions = serde_json::from_value(serde_json::json!({
+            "ssh": { "host": "prod.example", "username": "alice" }
+        }))
+        .unwrap();
+        TargetEntity::Entity::insert(TargetEntity::ActiveModel {
+            id: Set(target_id),
+            name: Set("prod-ssh".into()),
+            description: Set(String::new()),
+            kind: Set(TargetEntity::TargetKind::Ssh),
+            options: Set(serde_json::to_value(&ssh_options).unwrap()),
+            rate_limit_bytes_per_second: Set(None),
+            group_id: Set(None),
+            ticket_max_duration_seconds: Set(None),
+            ticket_requests_disabled: Set(false),
+            ticket_require_approval: Set(false),
+            require_approval: Set(true),
+            ticket_max_uses: Set(None),
+            provider: Set(None),
+        })
+        .exec(&db)
+        .await
+        .unwrap();
+        UserRoleAssignment::Entity::insert(UserRoleAssignment::ActiveModel {
+            user_id: Set(user_id),
+            role_id: Set(role_id),
+            granted_at: Set(None),
+            expires_at: Set(None),
+            revoked_at: Set(None),
+        })
+        .exec(&db)
+        .await
+        .unwrap();
+        TargetRoleAssignment::Entity::insert(TargetRoleAssignment::ActiveModel {
+            target_id: Set(target_id),
+            role_id: Set(role_id),
+        })
+        .exec(&db)
+        .await
+        .unwrap();
+
+        let (tx, _rx) = broadcast::channel(1);
+        let auth_state = AuthState::new(
+            UserSessionId(Uuid::new_v4()),
+            None,
+            AuthStateUserInfo {
+                id: user_id,
+                username: "alice".into(),
+            },
+            Protocol::Ssh,
+            "prod-ssh".into(),
+            Box::new(AlwaysAllowPolicy),
+            tx,
+        );
+        let identity = AuthorizedIdentity::from_auth_state(&auth_state).unwrap();
+        let provider = DatabaseConfigProvider::new(&db);
+
+        // Hybrid / local mode: authorize_for_target_by_name yields `Authorized`.
+        warpgate_common::authzen::set_runtime_authorization_config(Some(AuthorizationConfig {
+            mode: AuthorizationMode::Hybrid,
+            authzen: None,
+        }));
+
+        // 1. Denied by AuthZEN in hybrid mode -> rejected immediately before approval/session creation.
+        let eval_calls = Arc::new(AtomicUsize::new(0));
+        let decision = authorize_for_target_by_name(&provider, &identity, "prod-ssh")
+            .await
+            .unwrap();
+        assert!(matches!(
+            decision,
+            TargetAuthorizationDecision::Authorized(_)
+        ));
+        let calls_clone = eval_calls.clone();
+        let gated = gate_named_target_authorization(decision, move |id, name| async move {
+            calls_clone.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(id, target_id.0);
+            assert_eq!(name, "prod-ssh");
+            SshAuthzenOutcome::Denied
+        })
+        .await
+        .unwrap();
+        assert!(gated.is_none());
+        assert_eq!(eval_calls.load(Ordering::SeqCst), 1);
+
+        // 2. Allowed by AuthZEN in hybrid mode -> returns TargetAuthorization (proceeds to approval gate).
+        let decision = authorize_for_target_by_name(&provider, &identity, "prod-ssh")
+            .await
+            .unwrap();
+        let proof =
+            ExternalAuthorizationProof::from_verified_decision(user_id, target_id, Protocol::Ssh);
+        let gated = gate_named_target_authorization(decision, |_, _| async move {
+            SshAuthzenOutcome::Allowed(proof)
+        })
+        .await
+        .unwrap();
+        let authorized = gated.expect("hybrid Allowed should proceed");
+        assert_eq!(authorized.target().id, target_id);
+        assert!(authorized.target().require_approval);
+
+        // 3. AuthZEN wholly disabled in local mode -> Authorized proceeds without proof.
+        let decision = authorize_for_target_by_name(&provider, &identity, "prod-ssh")
+            .await
+            .unwrap();
+        let gated = gate_named_target_authorization(decision, |_, _| async {
+            SshAuthzenOutcome::Disabled
+        })
+        .await
+        .unwrap();
+        assert!(gated.is_some());
+
+        // 4. Locally denied target -> short-circuits without calling AuthZEN evaluator.
+        let decision = authorize_for_target_by_name(&provider, &identity, "nonexistent")
+            .await
+            .unwrap();
+        assert!(matches!(decision, TargetAuthorizationDecision::Denied));
+        let calls_clone = eval_calls.clone();
+        let gated = gate_named_target_authorization(decision, move |_, _| async move {
+            calls_clone.fetch_add(1, Ordering::SeqCst);
+            SshAuthzenOutcome::Disabled
+        })
+        .await
+        .unwrap();
+        assert!(gated.is_none());
+        assert_eq!(eval_calls.load(Ordering::SeqCst), 1);
+
+        // 5. External-only mode: `PendingExternal` requires `Allowed(proof)`; `Denied` and `Disabled` fail closed.
+        warpgate_common::authzen::set_runtime_authorization_config(Some(AuthorizationConfig {
+            mode: AuthorizationMode::External,
+            authzen: None,
+        }));
+        let decision = authorize_for_target_by_name(&provider, &identity, "prod-ssh")
+            .await
+            .unwrap();
+        assert!(matches!(
+            decision,
+            TargetAuthorizationDecision::PendingExternal(_)
+        ));
+        assert!(
+            gate_named_target_authorization(decision, |_, _| async { SshAuthzenOutcome::Denied })
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let decision = authorize_for_target_by_name(&provider, &identity, "prod-ssh")
+            .await
+            .unwrap();
+        assert!(
+            gate_named_target_authorization(decision, |_, _| async { SshAuthzenOutcome::Disabled })
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let decision = authorize_for_target_by_name(&provider, &identity, "prod-ssh")
+            .await
+            .unwrap();
+        let proof =
+            ExternalAuthorizationProof::from_verified_decision(user_id, target_id, Protocol::Ssh);
+        let authorized = gate_named_target_authorization(decision, |_, _| async move {
+            SshAuthzenOutcome::Allowed(proof)
+        })
+        .await
+        .unwrap()
+        .expect("external-only Allowed with matching proof should authorize");
+        assert_eq!(authorized.target().id, target_id);
     }
 }
