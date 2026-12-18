@@ -458,21 +458,26 @@ impl Debug for HTTPProtocolServer {
 
 /// Computes the `Domain` cookie attribute for an external URL's host.
 ///
-/// Returns `None` (host-only cookie) when `host` is empty, `"localhost"`
-/// (case-insensitive), or an IPv4/IPv6 literal (including bracketed IPv6 as
-/// returned by [`url::Url::host_str`]). Otherwise returns `Some(".{host}")`.
+/// Returns `None` (host-only cookie) when `host` (after stripping any optional
+/// IPv6 brackets and trailing `.`) is empty, an IPv4/IPv6 literal, a
+/// single-label host (contains no `.`), `"localhost"` (case-insensitive), or
+/// ends with `".localhost"` (case-insensitive). Otherwise returns
+/// `Some(".{trimmed_host}")`.
 fn base_cookie_domain_for_host(host: &str) -> Option<String> {
     let unbracketed = host
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
+        .unwrap_or(host)
+        .trim_end_matches('.');
     if unbracketed.is_empty()
-        || unbracketed.eq_ignore_ascii_case("localhost")
         || IpAddr::from_str(unbracketed).is_ok()
+        || !unbracketed.contains('.')
+        || unbracketed.eq_ignore_ascii_case("localhost")
+        || unbracketed.to_ascii_lowercase().ends_with(".localhost")
     {
         return None;
     }
-    Some(format!(".{host}"))
+    Some(format!(".{unbracketed}"))
 }
 
 #[cfg(test)]
@@ -489,6 +494,11 @@ mod tests {
             "[2001:db8::1]",
             "localhost",
             "LOCALHOST",
+            "localhost.",
+            "app.localhost",
+            "APP.LOCALHOST.",
+            "warpgate",
+            "warpgate.",
             "",
         ] {
             assert_eq!(
@@ -503,6 +513,9 @@ mod tests {
             "https://10.10.10.33:8888/",
             "https://[::1]:8888/",
             "https://localhost:8888/",
+            "https://localhost.:8888/",
+            "https://app.localhost:8888/",
+            "https://warpgate:8888/",
         ] {
             let url = url::Url::parse(raw_url).unwrap();
             assert_eq!(
@@ -517,6 +530,10 @@ mod tests {
     fn base_cookie_domain_prefixes_dns_hosts_with_dot() {
         assert_eq!(
             base_cookie_domain_for_host("warp.tavahealth.com").as_deref(),
+            Some(".warp.tavahealth.com")
+        );
+        assert_eq!(
+            base_cookie_domain_for_host("warp.tavahealth.com.").as_deref(),
             Some(".warp.tavahealth.com")
         );
         assert_eq!(

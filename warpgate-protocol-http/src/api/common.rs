@@ -412,6 +412,253 @@ mod tests {
             .unwrap();
         assert!(!is_user_session_active(&db, &auth, &session).await);
     }
+
+    #[tokio::test]
+    async fn remote_browser_external_mode_authorize_and_post_approval_detects_revocation_and_claims_expiry() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex as StdMutex};
+
+        use poem::listener::{Acceptor, Listener, TcpListener};
+        use poem::web::{Data, Json};
+        use poem::{Route, Server, handler, post};
+        use sea_orm::ActiveModelTrait;
+        use sea_orm::ActiveValue::Set;
+        use time::Duration;
+        use warpgate_common::{
+            AuthorizationConfig, AuthorizationMode, AuthzenAuthScheme, AuthzenYamlConfig,
+            GlobalParams, RemoteBrowserSessionLimits, RemoteBrowserTransferPolicy, Secret,
+            TargetRemoteBrowserOptions, Tls, WarpgateConfigStore,
+        };
+        use warpgate_common_http::auth::UnauthenticatedRequestContext;
+        use warpgate_core::Services;
+
+        struct RuntimeAuthzGuard;
+        impl Drop for RuntimeAuthzGuard {
+            fn drop(&mut self) {
+                warpgate_common::authzen::set_runtime_authorization_config(None);
+            }
+        }
+        let _authz_guard = RuntimeAuthzGuard;
+
+        #[handler]
+        async fn mock_pdp_evaluate(
+            body: Json<serde_json::Value>,
+            allow: Data<&Arc<AtomicBool>>,
+            seen: Data<&Arc<StdMutex<Vec<serde_json::Value>>>>,
+        ) -> Json<serde_json::Value> {
+            seen.lock().unwrap().push(body.0);
+            Json(serde_json::json!({ "decision": allow.load(Ordering::SeqCst) }))
+        }
+
+        let allow = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(StdMutex::new(Vec::<serde_json::Value>::new()));
+        let pdp_app = Route::new()
+            .at("/access/v1/evaluation", post(mock_pdp_evaluate))
+            .data(allow.clone())
+            .data(seen.clone());
+        let acceptor = TcpListener::bind("127.0.0.1:0")
+            .into_acceptor()
+            .await
+            .unwrap();
+        let pdp_addr = *acceptor.local_addr()[0].as_socket_addr().unwrap();
+        let pdp_task = tokio::spawn(async move {
+            let _ = Server::new_with_acceptor(acceptor).run(pdp_app).await;
+        });
+
+        let tmp = tempfile::Builder::new()
+            .prefix("rbi-authzen-")
+            .tempdir()
+            .unwrap();
+        let config_path = tmp.path().join("warpgate.yaml");
+        let db_path = tmp.path().join("warpgate.sqlite");
+
+        let mut config = WarpgateConfig {
+            store: WarpgateConfigStore::default(),
+        };
+        config.store.database_url =
+            Secret::new(format!("sqlite://{}?mode=rwc", db_path.display()));
+        config.store.authorization = Some(AuthorizationConfig {
+            mode: AuthorizationMode::External,
+            authzen: Some(AuthzenYamlConfig {
+                evaluation_endpoint: format!("http://{pdp_addr}/access/v1/evaluation"),
+                resource_search_endpoint: None,
+                evaluations_endpoint: None,
+                auth_scheme: AuthzenAuthScheme::Bearer,
+                bearer_token_env: None,
+                bearer_token: Some(Secret::new("test-pdp-secret".into())),
+                allow_insecure_http: true,
+                action: "connect".into(),
+                resource_type: "target".into(),
+                native_approval_ttl_seconds: 300,
+                deny_uncovered_protocols: true,
+                model_id_header: None,
+                model_id: None,
+                forward_claims: vec![],
+            }),
+        });
+        let params = GlobalParams::new(config_path, false).unwrap();
+        let services = Services::new(config, None, params).await.unwrap();
+
+        let user_id = UserId(Uuid::new_v4());
+        let session_id = UserSessionId(Uuid::new_v4());
+        let target_id = TargetId(Uuid::new_v4());
+
+        // Create user and RemoteBrowser target with NO local role assignments,
+        // proving external mode authorizes solely through AuthZEN.
+        entities::User::ActiveModel {
+            id: Set(user_id),
+            username: Set("alice".into()),
+            credential_policy: Set(serde_json::json!({})),
+            description: Set(String::new()),
+            rate_limit_bytes_per_second: Set(None),
+            ldap_server_id: Set(None),
+            ldap_object_uuid: Set(None),
+            allowed_ip_ranges: Set(serde_json::json!([])),
+            provider: Set(None),
+        }
+        .insert(&services.db)
+        .await
+        .unwrap();
+
+        let rbi_options = TargetOptions::RemoteBrowser(TargetRemoteBrowserOptions {
+            url: "https://rbi.example".into(),
+            allowed_origins: vec![],
+            allow_private_egress: false,
+            tls: Tls::default(),
+            transfer_policy: RemoteBrowserTransferPolicy::default(),
+            session_limits: RemoteBrowserSessionLimits::default(),
+        });
+        entities::Target::ActiveModel {
+            id: Set(target_id),
+            name: Set("rbi-prod".into()),
+            description: Set(String::new()),
+            kind: Set(entities::Target::TargetKind::RemoteBrowser),
+            options: Set(serde_json::to_value(&rbi_options).unwrap()),
+            rate_limit_bytes_per_second: Set(None),
+            group_id: Set(None),
+            ticket_max_duration_seconds: Set(None),
+            ticket_requests_disabled: Set(false),
+            ticket_require_approval: Set(false),
+            ticket_max_uses: Set(None),
+            require_approval: Set(true),
+            provider: Set(None),
+        }
+        .insert(&services.db)
+        .await
+        .unwrap();
+
+        let now = OffsetDateTime::now_utc();
+        entities::UserSession::ActiveModel {
+            id: Set(session_id),
+            user_id: Set(Some(user_id)),
+            username: Set(Some("alice".into())),
+            remote_address: Set("127.0.0.1".into()),
+            started: Set(now),
+            ended: Set(None),
+            protocol: Set(Protocol::Http.to_string()),
+            node_id: Set(None),
+            auth_state_node_id: Set(None),
+        }
+        .insert(&services.db)
+        .await
+        .unwrap();
+
+        entities::HttpSession::ActiveModel {
+            id: Set("rbi-cookie-1".into()),
+            expires: Set(Some(now + Duration::minutes(10))),
+            data: Set("{}".into()),
+            updated: Set(now),
+            user_session_id: Set(Some(session_id)),
+            sso_provider: Set(None),
+            sso_subject: Set(None),
+            sso_sid: Set(None),
+        }
+        .insert(&services.db)
+        .await
+        .unwrap();
+
+        let auth = RequestAuthorization::Session(SessionAuthorization::User {
+            user_id,
+            username: "alice".into(),
+        });
+        let ctx = UnauthenticatedRequestContext::new(services)
+            .await
+            .to_authenticated(auth);
+
+        let session = Session::default();
+        session.set(crate::session::SESSION_ID_SESSION_KEY, session_id);
+        let set_claims_expiry = |expires_at: i64| {
+            let state_json = serde_json::json!({
+                "token": "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJodHRwczovL2lkcC5leGFtcGxlLmNvbSIsInN1YiI6ImFsaWNlIiwiYXVkIjoid2FycGdhdGUiLCJleHAiOjE4OTM0NTYwMDAsImlhdCI6MTg5MzQ1MjQwMH0.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "provider": "oidc",
+                "supports_single_logout": false,
+                "subject": "subject-42",
+                "sid": null,
+                "verified_oidc_claims": {
+                    "issuer": "https://issuer.example",
+                    "subject": "subject-42",
+                    "groups": ["ops"],
+                    "expires_at": expires_at,
+                },
+                "claims_user_id": user_id,
+                "claims_auth_session_id": session_id,
+            });
+            session.set("auth_sso_login_state", state_json.to_string());
+        };
+        set_claims_expiry(OffsetDateTime::now_utc().unix_timestamp() + 300);
+
+        // Initial session creation when PDP denies -> Forbidden.
+        assert!(matches!(
+            authorize_web_client_target(&ctx, &session, target_id)
+                .await
+                .unwrap(),
+            WebClientTargetAccess::Forbidden
+        ));
+
+        // Initial session creation when PDP allows -> Authorized for Protocol::RemoteBrowser.
+        allow.store(true, Ordering::SeqCst);
+        let authorization = match authorize_web_client_target(&ctx, &session, target_id)
+            .await
+            .unwrap()
+        {
+            WebClientTargetAccess::Authorized(authz) => authz,
+            _ => panic!("expected RemoteBrowser target to be authorized in external mode"),
+        };
+        assert_eq!(authorization.protocol(), Protocol::RemoteBrowser);
+        assert_eq!(authorization.target().id, target_id);
+
+        // Build post-approval re-evaluation checks for the authorized RemoteBrowser target.
+        let make_post_approval = || {
+            web_client_post_approval_check(
+                &ctx,
+                &session,
+                authorization.target().clone(),
+                authorization.protocol(),
+            )
+        };
+
+        // Post-approval re-evaluation while still allowed: allowed.
+        assert!(make_post_approval()().await);
+
+        // Policy revoked during delayed admin approval: post-approval check denies.
+        allow.store(false, Ordering::SeqCst);
+        assert!(!make_post_approval()().await);
+
+        // Policy restored, but OIDC claims expired during delayed admin approval: denies.
+        allow.store(true, Ordering::SeqCst);
+        set_claims_expiry(OffsetDateTime::now_utc().unix_timestamp() - 1);
+        assert!(!make_post_approval()().await);
+
+        // Verify PDP received RemoteBrowser evaluations for this target.
+        let recorded = seen.lock().unwrap();
+        assert_eq!(recorded.len(), 4);
+        for req in recorded.iter() {
+            assert_eq!(req["resource"]["id"], target_id.0.to_string());
+            assert_eq!(req["resource"]["properties"]["protocol"], "remote_browser");
+        }
+
+        pdp_task.abort();
+    }
 }
 
 /// Resolves the model for the authenticated account. Takes a
