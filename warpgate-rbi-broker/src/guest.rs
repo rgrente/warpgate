@@ -263,6 +263,11 @@ pub fn build_chromium_managed_policy(
         "DeveloperToolsAvailability": 1,
         "DnsOverHttpsMode": "off",
         "DownloadRestrictions": download_restrictions,
+        // Chromium 135+/156 emits TLS 1.3 ECH GREASE (extension 0xfe0d) even when
+        // `--disable-features=EncryptedClientHello` is passed. Disabling the managed
+        // enterprise policy suppresses both real ECH and ECH GREASE so the host egress
+        // proxy can retain strict fail-closed rejection of all 0xfe0d extensions.
+        "EncryptedClientHelloEnabled": false,
         "ExtensionInstallBlocklist": ["*"],
         "FileSystemReadBlockedForUrls": ["*"],
         "FileSystemWriteBlockedForUrls": ["*"],
