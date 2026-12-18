@@ -1,0 +1,36 @@
+schema: spec-driven
+
+context: |
+  Unified OpenSpec repository for Romain Grente's Warpgate fork (`rgrente/warpgate`) and companion streams.
+  Git branch: `docs/openspec` (orphan branch pushed to `origin` / `rgrente/warpgate`, checked out at `/srv/data/projects/warpgate-openspec`).
+
+  Repository and stream governance:
+  - Upstream repo: `warp-tech/warpgate` (`upstream`). NEVER merge, push, open PRs, or post comments on `upstream` without explicit human confirmation.
+  - Personal fork: `rgrente/warpgate` (`origin`). All active work, branches, and specs are versioned and pushed here.
+  - Lignée A (`upstream/main` / `v0.32.0+` — clean upstream-aligned PR stack):
+    - AuthZEN stack: `feat/oidc-claims-snapshot` -> `feat/authzen-client-and-config` -> `feat/authzen-http-admission` -> `feat/authzen-native-admission` (Draft PR #3090 on `warp-tech/warpgate`).
+    - RBI stack: `feat/remote-browser-access` -> `feat/rbi-wrbi-v2` -> `feat/rbi-remote-broker`.
+  - Lignée B (`v0.31.1` — live integration stack):
+    - `poc/authzen` (includes Dec 14 security audit fixes `eb009f94`, `75914f92`).
+    - `integration/stack` (AuthZEN + RBI combined live stack).
+    - `feat/rbi-live-deploy` (GREASE ECH proxy relax) and `fix/rbi-ech-compat` (Chromium `EncryptedClientHelloEnabled: false` strict fail-closed option).
+  - Companion external UI repo: `/srv/data/projects/warpgate-portal` (`portal-ui` capability).
+
+  Specification layout:
+  - `openspec/specs/` holds canonical, implemented capability specifications (promoted via `openspec archive`).
+  - `openspec/changes/` holds ONLY active / in-progress proposals, designs, delta specs, and tasks.
+  - `openspec/changes/archive/` preserves completed historical changes.
+
+rules:
+  proposal:
+    - Explicitly state the target stream(s) and Git lineage (Lignée A `upstream/main` vs Lignée B `integration/stack` vs `warpgate-portal`).
+    - Always state what is out of scope and preserve upstream/fork boundaries.
+  tasks:
+    - Mark a task `[x]` only when executed with retained verification evidence, not merely designed.
+  spec:
+    - Follow OpenSpec strict validation (`npx -y @fission-ai/openspec validate --all --strict`).
+
+operations:
+  archive:
+    guidance:
+      - Only archive changes when all tasks are verified complete; run `npx -y @fission-ai/openspec validate --all --strict` before and after archiving.

@@ -1,0 +1,52 @@
+# Design: Native Web Clients, OOB Approval Scope Selection, and AuthZEN 403 Resync Classification
+
+## 1. Native Warpgate Browser Client Launch Links & Truthful Native Instructions (`src/lib/webClients.ts`, `src/lib/connectionInstructions.ts`, `src/components/ConnectionModal.svelte`)
+- **Pure browser-launch resolver (`src/lib/webClients.ts`)**: `getNativeWebClientLaunch(target, info)` resolves a launch descriptor only when:
+  - `Boolean(info?.web_clients_enabled)` is `true`, and
+  - `target?.id` is non-empty, and
+  - `target.kind` is `'Ssh'`, `'Rdp'`, or `'Vnc'`.
+- **Same-origin routes with safe encoding**:
+  - `Ssh` → `/@warpgate/#/web-ssh/start/${encodeURIComponent(target.id)}`
+  - `Rdp` / `Vnc` → `/@warpgate/#/web-desktop/start/${encodeURIComponent(target.id)}`
+- **Advertised port gating, gateway host resolution & POSIX shell quoting (`src/lib/connectionInstructions.ts`)**:
+  - Matches `warpgate-protocol-http/src/api/info.rs` (`PortsInfo`), where each protocol port (`ssh`, `postgres`, `mysql`, `kubernetes`, `rdp`, `vnc`) is `Some(port)` only when enabled and `null` otherwise.
+  - Native protocol host resolution strictly uses `info.external_hosts[protocol]`, then `info.external_host`, then the browser hostname fallback—never `target.external_host` (which applies to HTTP targets, not the gateway endpoint).
+  - `posixShellQuote` single-quotes every untrusted dynamic argument (username, target name, hostname, database name) with `'\''` escaping and strips NUL bytes; SSH/SFTP use `--` before the quoted destination, MySQL uses `-D` for the quoted database name, and FreeRDP quotes `/v:...` and `/u:...` arguments to prevent shell and option injection while preserving intended semantics.
+  - `getAdvertisedPort(info, protocol)` accepts only valid integer TCP ports (`1..65535`) and returns `null` for `null`, omitted, or invalid values—never inventing default fallback ports (`2222`, `55432`, `33306`, `8443`, `33389`, `55900`).
+  - When a protocol port is `null`, `resolveNativeConnectionInstructions` returns zero snippets (`snippets: []`) and a protocol-specific `unavailable` explanation (rendered in `ConnectionModal.svelte` as an OUDS warning alert with `data-native-unavailable="{protocol}"`), so no runnable commands pointing to another instance or default port are shown.
+  - Because Warpgate Web SSH and Web Desktop run over Warpgate's HTTP/WebSocket API gated solely on `web_clients_enabled`, the `.portal-web-client-callout` launch link for `Ssh`, `Rdp`, and `Vnc` remains preserved even when the corresponding native TCP listener port is `null`.
+- **Kubernetes API endpoint & kubeconfig guidance**:
+  - Aligned with native `warpgate-web/src/common/ConnectionInstructions.svelte` and `warpgate-web/src/common/protocols.ts`: `https://{host}:{port}/{encodedTargetName}` is the Warpgate **Kubernetes API server endpoint** (`cluster.server` in a kubeconfig), not a downloadable kubeconfig file.
+  - When `ports.kubernetes` is advertised, `ConnectionModal.svelte` renders only the copyable API server endpoint (never an `<a href="https://...">` download link) and omits any bare `kubectl --server=...` command.
+  - An explicit OUDS guidance alert (`data-native-guidance="kubernetes-kubeconfig"`) explains that `kubectl` requires kubeconfig authentication credentials using OIDC (for example via `kubelogin`) or other approved credentials configured for the gateway policy, avoids claiming non-OIDC client certificate or access ticket guarantees when external AuthZEN authorization is enabled, states that a bare `kubectl` command without credentials will not work, and provides a safe same-origin link (`/@warpgate/`, `target="_blank" rel="noopener noreferrer"`) directing the user to native Warpgate target instructions to obtain a kubeconfig.
+- **Safe new-tab rendering & retention of native instructions**:
+  - `ConnectionModal.svelte` renders a prominent OUDS-styled callout box (`.portal-web-client-callout`) above the native instructions section containing an explicit `<a href={webClientLaunch.url} target="_blank" rel="noopener noreferrer" class="btn btn-brand btn-small">` link when `web_clients_enabled` is true for `Ssh`/`Rdp`/`Vnc`.
+  - When the protocol port is advertised, native snippets (`ssh`/`sftp`, `psql`/URI, `mysql`, Kubernetes API endpoint, `xfreerdp`/RDP host, VNC host), copy buttons, and the in-browser session/approval footer remain intact.
+  - When `info.web_clients_enabled` is false/omitted, or for protocols without a Warpgate web client (`Postgres`, `MySql`, `Kubernetes`, etc.), the browser launch callout is omitted.
+
+## 2. OOB Web Approval Scope Selection (`src/lib/approvals.ts`, `src/components/ApprovalRequests.svelte`)
+- **Grace-aware defaults, fail-closed validation, & clamping**:
+  - `getPositiveGraceSeconds(graceSeconds)` floors finite inputs via `Math.floor(graceSeconds)` and returns the positive whole-second count only when `>= 1` whole second (e.g., `1.9` → `1`), or `null` otherwise.
+  - When grace is at least 1 whole second (`>= 1`): `getDefaultApprovalScope` returns `'Target'` (absent selection defaults to `'Target'` to match native Warpgate UX) and `getAvailableApprovalScopes` returns `['Once', 'Target', 'AllTargets']`.
+  - When grace is `< 1` whole second (`0`, negative, sub-second fractional `< 1` such as `0.5`/`0.99`, `null`, `undefined`, or non-finite): `getDefaultApprovalScope` returns `'Once'`, `getAvailableApprovalScopes` returns `['Once']`, and `resolveApprovalScope` always clamps to `'Once'` without displaying `0s` labels.
+  - Invalid non-`undefined` runtime selections in `resolveApprovalScope`, `pruneSelectedScopes`, `setSelectedScope`, and `resolveDecisionAction` fail closed to `'Once'` rather than falling back to a broader cached scope.
+- **UI, cached scope explanation, `AllTargets` warning & per-request concurrency**:
+  - Per-request state is tracked in `selectedScopes: Record<string, ApprovalScope>` keyed by `request.id` and pruned via `pruneSelectedScopes` when requests refresh, preserving each pending request's explicit choice across WebSocket updates while dropping resolved IDs and failing closed on invalid runtime values.
+  - Each pending request with grace `>= 1` whole second renders a per-request `<fieldset>` with radio inputs (`name="approval-scope-{req.id}"`) defaulting to `'Target'`, explains the selected single-use or cached scope duration via `getApprovalScopeDescription`, and displays a clear OUDS warning alert (`alert-warning`, `role="alert"`) whenever `'AllTargets'` is selected.
+  - Submitting a request sets `submitting[request.id]` only for that request, disabling that card's controls while leaving sibling requests interactive and allowing concurrent approvals/rejections. HTTP `401` or HTTP `403` with `requiresRelogin: true` during approval/rejection terminates the stream, clears stale UI state, and triggers `onRequireRelogin` just as refresh does.
+  - API payloads remain unchanged: `POST /@warpgate/api/auth/state/{id}/approve` with `{ scope: "Once" | "Target" | "AllTargets" }` and `POST /@warpgate/api/auth/state/{id}/reject`.
+
+## 3. AuthZEN 403 Error Classification (`src/lib/api.ts`)
+- **Problem**: The integration backend returns HTTP `403` with plain-text, JSON string, or JSON object body `"OIDC SSO authentication is required to list AuthZEN-governed targets"` when OIDC SSO provenance is absent. Overly loose patterns or matching raw JSON keys risk misclassifying ordinary policy denials such as `"Access denied: policy requires OIDC group admins"` or `{"message":"Access denied","requires_oidc":false}` as session errors.
+- **Extraction (`extractServerMessage`)**: Parses JSON string responses cleanly (unquoting and trimming), extracts string fields (`message`, `error`, `detail`, `reason`) from JSON objects, returns `''` for JSON objects/primitives without recognized message strings, and falls back to trimmed plain text.
+- **Conservative Classifier (`indicatesMissingOrExpiredOidcIdentity`)**: Evaluates ONLY the extracted `serverMessage` string (never raw JSON keys) against the known backend message (`"OIDC SSO authentication is required to list AuthZEN-governed targets"`) and conservative explicit OIDC session/identity failure patterns where the auth/session noun is required.
+- **False-positive avoidance**: Ordinary 403 denials—including `"Access denied: policy requires OIDC group admins"`, `{"message":"Access denied","requires_oidc":false}`, `"Forbidden"`, `"Access denied by AuthZEN policy"`, `"Permission denied for OIDC user alice@example.com"`, `"OIDC user alice@example.com does not have required role admin"`, `"Access denied for verified identity alice@example.com"`, and `"Role admin is required"`—do not match and keep `requiresRelogin: false`.
+
+## 4. Verification Strategy
+- Zero-dependency automated tests via Node 22 `node --test tests/*.test.ts`:
+  - `tests/web-clients.test.ts`: Unit tests for `getNativeWebClientLaunch` plus Svelte 5 SSR compilation and rendering assertions on `src/components/ConnectionModal.svelte`.
+  - `tests/connection-instructions.test.ts`: Unit tests for `src/lib/connectionInstructions.ts` plus Svelte 5 SSR regression tests on `src/components/ConnectionModal.svelte` covering enabled/non-default ports, disabled/null/omitted ports across all six native protocols (verifying zero fallback ports or runnable commands and preserved Web SSH / Web Desktop launches), mixed port configurations, and Kubernetes API endpoint / kubeconfig credential guidance.
+  - `tests/approvals.test.ts`: Unit tests for `src/lib/approvals.ts` (including fail-closed invalid runtime selection handling and scope descriptions) and mocked-`fetch` concurrency/payload checks on `approveAuthRequest` and `rejectAuthRequest`.
+  - `tests/approval-requests.test.ts`: Svelte 5 SSR compilation and rendering component tests on `src/components/ApprovalRequests.svelte` covering positive/zero grace, `Target` default, cached-scope explanation, `AllTargets` warning alert, fail-closed invalid selection, per-request concurrency locks, and conditional re-login error banners.
+  - `tests/error-classification.test.ts`: Positive, negative, JSON string, and JSON object regression tests for `extractServerMessage`, `indicatesMissingOrExpiredOidcIdentity`, `mapHttpError`, and `getTargets`.
+- Static type-checking (`npm run check`), production bundle (`npm run build`), and strict OpenSpec validation (`npx -y @fission-ai/openspec validate --all --strict`).
