@@ -98,7 +98,7 @@ pub async fn catchall_endpoint(
         .await
         .start_target_session(authorization)
         .await;
-    let (admitted, waited_for_approval) = match started {
+    let admitted = match started {
         Err(WarpgateError::UserSessionEnded) => {
             // got revoked in the meantime
             session.purge();
@@ -106,12 +106,13 @@ pub async fn catchall_endpoint(
                 poem::http::StatusCode::UNAUTHORIZED,
             ));
         }
-        Ok(TargetSessionStart::Started(started)) => (started, false),
+        Ok(TargetSessionStart::Started(started)) => started,
         Err(error) => return Err(error.into()),
         Ok(TargetSessionStart::NeedsApproval(authorization)) => {
-            // Fail early, before we get to websocket
-            match resolve_admin_approval(req, &ctx, &handle, authorization).await? {
-                Ok(started) => (started, true),
+            // Fail early, before we get to websocket — `resolve_admin_approval`
+            // revalidates target/RBAC + AuthZEN BEFORE registering `TargetSession`.
+            match resolve_admin_approval(req, session, &ctx, &handle, authorization).await? {
+                Ok(started) => started,
                 Err(response) => return Ok(response),
             }
         }
@@ -120,14 +121,6 @@ pub async fn catchall_endpoint(
         .await
         .ok()
         .map(|keepalive| keepalive.guard());
-
-    // If an admin approval wait occurred, re-check AuthZEN immediately before
-    // forwarding to the upstream (including a websocket upgrade).
-    if waited_for_approval
-        && !crate::authzen_admission::allows(session, &ctx, admitted.target()).await
-    {
-        return Err(poem::Error::from_status(poem::http::StatusCode::FORBIDDEN));
-    }
 
     // `session` field is UserSession, not this
     let span = info_span!("", target_session=%admitted.id(), target=%admitted.target().name);

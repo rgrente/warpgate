@@ -151,11 +151,16 @@ pub async fn authorize_web_client_target(
     }
 }
 
-/// Builds the post-approval authorization check run by browser SSH and browser
-/// desktop clients after delayed admin approval and immediately before dialing
-/// the backend target. Verifies the parent user session is still active (not
-/// ended, revoked, or logged out) and re-evaluates AuthZEN policy and OIDC
-/// claims freshness.
+/// Builds the post-approval authorization check run by browser clients
+/// (Web-SSH, Web-Desktop, Web-RBI) after delayed admin approval and BEFORE
+/// registering the `TargetSession` or confirming the provisional `UserSession`.
+///
+/// Revalidates:
+/// 1. Parent HTTP session liveness (or unexpired API token for `UserToken`),
+/// 2. Fresh global parameters (`web_clients_enabled`, `web_auth_max_age_seconds`),
+/// 3. Current user existence/lockout, reloaded target strict equality with the
+///    approved snapshot, and local RBAC (`local`/`hybrid` modes),
+/// 4. AuthZEN PDP decision and OIDC claims freshness.
 pub fn web_client_post_approval_check(
     ctx: &AuthenticatedRequestContext,
     session: &Session,
@@ -166,10 +171,43 @@ pub fn web_client_post_approval_check(
     let session = session.clone();
     Box::new(move || {
         Box::pin(async move {
+            let Some(full) = ctx.auth.as_full_user() else {
+                return false;
+            };
             if !is_user_session_active(&ctx.services().db, &ctx.auth, &session).await {
                 return false;
             }
-            match crate::authzen_admission::allows_web_client(&session, &ctx, &target, protocol)
+
+            // Use a fresh per-check context so global `Parameters` are reloaded
+            // from the DB rather than read from the pre-wait request cache.
+            let fresh_ctx = ctx.for_request().to_authenticated(ctx.auth.clone());
+            let Ok(params) = fresh_ctx.parameters().await else {
+                return false;
+            };
+            if !params.web_clients_enabled {
+                return false;
+            }
+            if web_reauth_required(&fresh_ctx, &session)
+                .await
+                .unwrap_or(true)
+            {
+                return false;
+            }
+
+            let user_info = warpgate_common::auth::AuthStateUserInfo {
+                id: full.user_id(),
+                username: full.username().to_owned(),
+            };
+            if !ctx
+                .services()
+                .revalidate_target_authorization_snapshot(&user_info, &target, protocol, None)
+                .await
+                .unwrap_or(false)
+            {
+                return false;
+            }
+
+            match crate::authzen_admission::allows_web_client(&session, &fresh_ctx, &target, protocol)
                 .await
             {
                 crate::authzen_admission::WebClientAuthzenOutcome::Allowed(_) => true,
@@ -191,7 +229,15 @@ async fn is_user_session_active(
 ) -> bool {
     let user_id = match auth {
         RequestAuthorization::Session(SessionAuthorization::User { user_id, .. }) => *user_id,
-        RequestAuthorization::UserToken { .. } => return true,
+        RequestAuthorization::UserToken { user_id, .. } => {
+            let now = OffsetDateTime::now_utc();
+            return entities::ApiToken::Entity::find()
+                .filter(entities::ApiToken::Column::UserId.eq(*user_id))
+                .filter(entities::ApiToken::Column::Expiry.gt(now))
+                .count(db)
+                .await
+                .is_ok_and(|count| count > 0);
+        }
         _ => return false,
     };
 

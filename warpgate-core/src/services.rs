@@ -22,8 +22,8 @@ use warpgate_common::{
 };
 use warpgate_db_entities::Parameters::MfaEnforcement;
 use warpgate_db_entities::{
-    OtpCredential, Parameters, SsoCredential, TargetSession, Ticket, TicketRequest, UserSession,
-    begin_write,
+    OtpCredential, Parameters, SessionApprovalRequest, SsoCredential, TargetSession, Ticket,
+    TicketRequest, UserSession, begin_write,
 };
 use warpgate_tls::{HandshakeFuture, TlsCryptoLevel};
 
@@ -191,11 +191,77 @@ impl Services {
             }
         }
         self.close_admitted_sessions(AdmittedSessions(lost.into_iter().collect()))
-            .await
+            .await?;
+
+        // Proactively abandon pending admin approvals whose user no longer
+        // holds local role access to the target (defense-in-depth alongside
+        // post-approval revalidation).
+        let pending = SessionApprovalRequest::pending_admin_requests(&self.db).await?;
+        let mut abandoned_any = false;
+        for row in pending {
+            let Some(target_id) = row.target_id else {
+                continue;
+            };
+            if let Some(ticket_id) = row.ticket_id {
+                let is_role_access_ticket = Ticket::Entity::find_by_id(ticket_id)
+                    .one(&self.db)
+                    .await?
+                    .is_some_and(|t| t.origin == Ticket::TicketOrigin::RoleAccess);
+                if !is_role_access_ticket {
+                    continue;
+                }
+            }
+            let targets = match allowed.entry(row.user_id) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(
+                    self.config_provider
+                        .authorized_target_ids(row.user_id)
+                        .await?,
+                ),
+            };
+            if !targets.contains(&target_id)
+                && SessionApprovalRequest::abandon_pending_row(&self.db, &row).await?
+            {
+                abandoned_any = true;
+            }
+        }
+        if abandoned_any {
+            self.cluster
+                .notify_global(ClusterNotification::SessionApprovalsChanged);
+        }
+        Ok(())
+    }
+
+    /// Abandon pending admin approvals and invalidate remembered
+    /// `ApprovalScope::Target` admin approvals for a target whose configuration
+    /// changed or which was deleted.
+    pub async fn invalidate_target_approvals(
+        &self,
+        target_id: TargetId,
+        target_name: Option<&str>,
+    ) -> Result<(), WarpgateError> {
+        let abandoned = SessionApprovalRequest::abandon_pending_admin_requests_for_target(
+            &self.db,
+            target_id,
+            target_name,
+        )
+        .await?;
+        let _ = SessionApprovalRequest::invalidate_remembered_admin_approvals_for_target(
+            &self.db,
+            target_id,
+            target_name,
+        )
+        .await?;
+        if abandoned > 0 {
+            self.cluster
+                .notify_global(ClusterNotification::SessionApprovalsChanged);
+        }
+        Ok(())
     }
 
     /// Close every open session targeting `target_id` across the cluster so
-    /// live target-policy edits take effect immediately.
+    /// live target-policy edits take effect immediately, and abandon any
+    /// pending admin approvals for that target.
     pub async fn close_sessions_for_target(&self, target_id: TargetId) -> Result<(), WarpgateError> {
         let ids: Vec<UserSessionId> = TargetSession::Entity::find()
             .filter(TargetSession::Column::TargetId.eq(target_id))
@@ -206,6 +272,7 @@ impl Services {
             .into_tuple()
             .all(&self.db)
             .await?;
+        self.invalidate_target_approvals(target_id, None).await?;
         self.close_admitted_sessions(AdmittedSessions(ids)).await
     }
 

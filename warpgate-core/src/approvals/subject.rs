@@ -4,7 +4,7 @@ use uuid::Uuid;
 use warpgate_common::auth::{
     ApprovalKind, AuthState, AuthStateUserInfo, RememberApprovalBy, WebApprovalMatchKey,
 };
-use warpgate_common::{Protocol, UserSessionId};
+use warpgate_common::{Protocol, TargetId, UserSessionId};
 
 use crate::logging::{AuditEvent, SessionApprovalStep};
 
@@ -15,6 +15,7 @@ pub(super) struct ApprovalSubject {
     pub(super) user_info: AuthStateUserInfo,
     pub(super) protocol: Protocol,
     pub(super) target_name: String,
+    pub(super) target_id: Option<TargetId>,
     pub(super) remote_ip: Option<IpAddr>,
     pub(super) remember_by: RememberApprovalBy,
     /// Ticket to refund if the approval is not granted
@@ -29,6 +30,7 @@ impl ApprovalSubject {
             user_info: state.user_info().clone(),
             protocol: state.protocol(),
             target_name: state.target_name().to_string(),
+            target_id: None,
             remote_ip: state.remote_ip(),
             remember_by: state.remembered_by(),
             ticket_id: None,

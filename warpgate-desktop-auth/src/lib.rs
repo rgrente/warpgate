@@ -31,8 +31,8 @@ use warpgate_common::{
 };
 use warpgate_common_http::ext::construct_external_url;
 use warpgate_core::approvals::{
-    GatedConnection, ProtocolAuthzenOutcome, admit_target_session, evaluate_protocol_authzen,
-    protocol_authzen_active,
+    Admission, GatedConnection, ProtocolAuthzenOutcome, admit_target_session_with_revalidation,
+    evaluate_protocol_authzen, protocol_authzen_active,
 };
 use warpgate_core::auth::{submit_credential, unless_refused};
 use warpgate_core::recordings::{DesktopRecorder, DesktopRecordingMetadata};
@@ -303,8 +303,12 @@ pub async fn admit_desktop_session<O: FromTargetOptions + Send + Sync>(
             )
         },
         |authorization| async {
-            let waited = AtomicBool::new(false);
-            let admitted = admit_target_session(
+            let denied = || {
+                WarpgateError::Other(
+                    anyhow::anyhow!("Target {target_name} denied by AuthZEN").into(),
+                )
+            };
+            let admission = admit_target_session_with_revalidation(
                 services,
                 server_handle,
                 authorization,
@@ -313,14 +317,42 @@ pub async fn admit_desktop_session<O: FromTargetOptions + Send + Sync>(
                     credentials,
                 },
                 || async {
-                    waited.store(true, Ordering::Relaxed);
                     hold.awaiting_approval.store(true, Ordering::Relaxed);
                     Ok(())
                 },
+                |_approved, waited| {
+                    let target_name = target_name.clone();
+                    async move {
+                        if !waited {
+                            return Ok(true);
+                        }
+                        Ok(!matches!(
+                            evaluate_protocol_authzen(
+                                &services.db,
+                                session_id,
+                                &target_name,
+                                target_id,
+                                protocol,
+                                user_id,
+                            )
+                            .await,
+                            ProtocolAuthzenOutcome::Denied
+                        ))
+                    }
+                },
             )
-            .await?
-            .admitted()?;
-            Ok((admitted, waited.load(Ordering::Relaxed)))
+            .await?;
+            match admission {
+                Admission::Admitted(admitted) => Ok((admitted, false)),
+                Admission::Denied => {
+                    server_handle.lock().await.discard_if_provisional().await;
+                    Err(denied())
+                }
+                Admission::Refused | Admission::Expired => {
+                    server_handle.lock().await.discard_if_provisional().await;
+                    Err(WarpgateError::SessionNotApproved)
+                }
+            }
         },
     )
     .await

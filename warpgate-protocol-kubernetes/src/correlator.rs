@@ -13,7 +13,10 @@ use warpgate_common::{
     UserSessionId, WarpgateError,
 };
 use warpgate_common_http::logging::get_client_ip;
-use warpgate_core::approvals::{Admission, GatedConnection, admit_target_session};
+use warpgate_core::approvals::{
+    Admission, GatedConnection, ProtocolAuthzenOutcome, admit_target_session_with_revalidation,
+    evaluate_protocol_authzen,
+};
 use warpgate_core::recordings::SessionRecordings;
 use warpgate_core::{
     AdmittedTarget, AuthStateStore, Services, State, TargetAuthorization, TargetSessionStart,
@@ -708,7 +711,7 @@ async fn open_session(
                         }
                     }
                 }
-                Ok(Admission::Refused) => {
+                Ok(Admission::Refused | Admission::Denied) => {
                     // End the session instead of discarding it: waiters on other
                     // nodes read an ended session as refused, but a deleted one
                     // as abandoned, and would ask again.
@@ -752,14 +755,16 @@ async fn open_session(
     }
 }
 
-/// Start the target session, waiting for approval if needed
+/// Start the target session, waiting for approval if needed, and revalidating
+/// target/identity/RBAC + AuthZEN before registering the `TargetSession`.
 async fn admit_kubernetes_session(
     request: &Request,
     services: &Services,
     handle: &Arc<Mutex<WarpgateServerHandle>>,
     resolved: TargetAuthorization<TargetKubernetesOptions>,
 ) -> Result<Admission<TargetKubernetesOptions>, WarpgateError> {
-    admit_target_session(
+    let session_id = handle.lock().await.user_session_id();
+    admit_target_session_with_revalidation(
         services,
         handle,
         resolved,
@@ -771,6 +776,28 @@ async fn admit_kubernetes_session(
             credentials: RememberApprovalBy::Nothing,
         },
         || async { Ok(()) },
+        |approved, waited| {
+            let target_name = approved.target().name.clone();
+            let target_id = approved.target().id;
+            let user_id = approved.user_info().id;
+            async move {
+                if !waited {
+                    return Ok(true);
+                }
+                Ok(!matches!(
+                    evaluate_protocol_authzen(
+                        &services.db,
+                        session_id,
+                        &target_name,
+                        target_id,
+                        warpgate_common::Protocol::Kubernetes,
+                        user_id,
+                    )
+                    .await,
+                    ProtocolAuthzenOutcome::Denied
+                ))
+            }
+        },
     )
     .await
 }
