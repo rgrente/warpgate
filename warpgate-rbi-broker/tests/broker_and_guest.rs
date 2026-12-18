@@ -1328,6 +1328,78 @@ fn deploy_seccomp_and_kata_config_enforce_required_hardening() {
             "kata-clh-configuration.toml must not configure `{forbidden_prefix}`"
         );
     }
+
+    // Validate Containerfile supply-chain pinning & Debian Trixie reconciliation
+    let containerfile = fs::read_to_string(manifest_dir.join("deploy/Containerfile")).unwrap();
+    let from_lines: Vec<&str> = containerfile
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("FROM "))
+        .collect();
+    assert_eq!(
+        from_lines.len(),
+        2,
+        "Containerfile must declare exactly builder and runtime FROM stages"
+    );
+    for from_line in &from_lines {
+        let image_ref = from_line
+            .split_whitespace()
+            .nth(1)
+            .expect("FROM line must include image ref");
+        let (_, digest) = image_ref
+            .split_once("@sha256:")
+            .unwrap_or_else(|| panic!("FROM image must be pinned by @sha256: digest: {from_line}"));
+        assert_eq!(
+            digest.len(),
+            64,
+            "FROM @sha256: digest must be 64 hex chars: {from_line}"
+        );
+        assert!(
+            digest.bytes().all(|b| b.is_ascii_hexdigit()),
+            "FROM @sha256: digest must be hexadecimal: {from_line}"
+        );
+        assert!(
+            !image_ref.contains("bookworm"),
+            "Containerfile must not reference legacy bookworm base image: {from_line}"
+        );
+    }
+    assert!(
+        from_lines[0].contains("rust:trixie@sha256:"),
+        "builder stage must pin rust:trixie@sha256:..."
+    );
+    assert!(
+        from_lines[1].contains("debian:trixie-slim@sha256:"),
+        "runtime stage must pin debian:trixie-slim@sha256:..."
+    );
+    assert!(
+        !containerfile.lines().any(|line| line.trim_start().starts_with("VOLUME ")),
+        "Containerfile must not declare VOLUME directives"
+    );
+    for required_pkg in ["chromium", "ffmpeg", "xvfb", "ca-certificates", "libnss3"] {
+        assert!(
+            containerfile.contains(required_pkg),
+            "Containerfile runtime stage must install `{required_pkg}`"
+        );
+    }
+
+    // Validate seccomp-container.json allows link/linkat for Xvfb `/tmp/.X99-lock` under --read-only
+    let container_seccomp_raw =
+        fs::read_to_string(manifest_dir.join("deploy/seccomp-container.json")).unwrap();
+    let container_seccomp: serde_json::Value =
+        serde_json::from_str(&container_seccomp_raw).unwrap();
+    let container_syscalls = container_seccomp["syscalls"].as_array().unwrap();
+    for needed in ["link", "linkat"] {
+        let allowed = container_syscalls.iter().any(|rule| {
+            rule["action"] == "SCMP_ACT_ALLOW"
+                && rule["names"]
+                    .as_array()
+                    .is_some_and(|names| names.iter().any(|n| n == needed))
+        });
+        assert!(
+            allowed,
+            "seccomp-container.json must allow `{needed}` for Xvfb lock file creation in WRBI v2"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

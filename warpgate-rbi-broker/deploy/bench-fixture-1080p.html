@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Warpgate RBI 1080p 2-vCPU Benchmark Fixture</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background: #0f172a; color: #e2e8f0; }
+  header { position: sticky; top: 0; background: #1e293b; border-bottom: 1px solid #334155; padding: 12px 24px; display: flex; justify-content: space-between; align-items: center; z-index: 10; }
+  .badge { background: #0ea5e9; color: #0f172a; padding: 3px 10px; border-radius: 4px; font-weight: bold; }
+  .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; padding: 20px 24px; }
+  .card { background: #1e293b; border: 1px solid #334155; border-radius: 8px; padding: 16px; }
+  .val { font-size: 28px; color: #38bdf8; margin-top: 8px; }
+  table { width: calc(100% - 48px); margin: 0 24px 40px; border-collapse: collapse; font-size: 13px; }
+  th, td { border-bottom: 1px solid #334155; padding: 8px 12px; text-align: left; }
+  th { background: #1e293b; color: #94a3b8; }
+  tr:nth-child(even) { background: #162032; }
+</style>
+</head>
+<body>
+<header>
+  <div><strong>Warpgate RBI Console Benchmark</strong> — 1920x1080 Steady-State Scroll + Live Metrics</div>
+  <div class="badge" id="tick">TICK 0</div>
+</header>
+<div class="grid">
+  <div class="card"><div>CPU Usage</div><div class="val" id="m1">42.1%</div></div>
+  <div class="card"><div>Memory RSS</div><div class="val" id="m2">684 MiB</div></div>
+  <div class="card"><div>Active Streams</div><div class="val" id="m3">12</div></div>
+  <div class="card"><div>Egress Mbps</div><div class="val" id="m4">1.84</div></div>
+</div>
+<table>
+  <thead><tr><th>Timestamp</th><th>Pod / VM</th><th>Status</th><th>Latency</th><th>Message</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+<script>
+  const tbody = document.getElementById('rows');
+  for (let i = 0; i < 120; i++) {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `<td>2026-12-18T12:${String(i%60).padStart(2,'0')}:00Z</td><td>rbi-worker-${i%8}</td><td>RUNNING</td><td>${(10 + (i*7)%90)} ms</td><td>GET /api/v1/namespaces/prod/pods/web-${i} 200 OK</td>`;
+    tbody.appendChild(tr);
+  }
+  let tick = 0;
+  let dir = 1;
+  setInterval(() => {
+    tick++;
+    document.getElementById('tick').textContent = 'TICK ' + tick;
+    document.getElementById('m1').textContent = (35 + (tick % 40)).toFixed(1) + '%';
+    document.getElementById('m2').textContent = (640 + (tick * 3) % 120) + ' MiB';
+    document.getElementById('m3').textContent = String(8 + (tick % 16));
+    document.getElementById('m4').textContent = (1.1 + ((tick % 20) * 0.12)).toFixed(2);
+    window.scrollBy(0, dir * 28);
+    if (window.scrollY + window.innerHeight >= document.body.scrollHeight - 10) dir = -1;
+    if (window.scrollY <= 0) dir = 1;
+  }, 50);
+</script>
+</body>
+</html>

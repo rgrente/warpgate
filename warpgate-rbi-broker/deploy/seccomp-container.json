@@ -175,6 +175,8 @@
         "inotify_rm_watch",
         "ioctl",
         "kill",
+        "link",
+        "linkat",
         "listen",
         "lseek",
         "lstat",
