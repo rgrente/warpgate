@@ -26,7 +26,7 @@ use warpgate_rbi_broker::{
     read_frame, read_media_au_frame, write_frame,
 };
 use warpgate_web_clients_common::{
-    ClientManager, LiveSessionPhase, register_provisional_web_client_session,
+    ClientManager, LiveSessionPhase, PostApprovalCheck, register_provisional_web_client_session,
     run_web_client_lifecycle,
 };
 
@@ -952,6 +952,7 @@ impl RbiClientManager {
         authorization: TargetAuthorization,
         remote_address: Option<SocketAddr>,
         viewport: Option<(u16, u16)>,
+        post_approval_check: PostApprovalCheck,
     ) -> Result<UserSessionId, WarpgateError> {
         let authorization = authorization.narrow::<TargetRemoteBrowserOptions>()?;
         let user_id = authorization.user_info().id;
@@ -1007,6 +1008,7 @@ impl RbiClientManager {
                 authorization,
                 remote_address,
                 viewport,
+                post_approval_check,
                 config,
                 launcher,
                 registry,
@@ -1026,6 +1028,7 @@ async fn run_session(
     authorization: TargetAuthorization<TargetRemoteBrowserOptions>,
     remote_address: Option<SocketAddr>,
     requested_viewport: Option<(u16, u16)>,
+    post_approval_check: PostApprovalCheck,
     config: RbiManagerConfig,
     launcher: Arc<dyn RbiSandboxLauncher>,
     registry: ClientManager<RbiSession>,
@@ -1038,6 +1041,7 @@ async fn run_session(
         &services,
         authorization,
         remote_address,
+        post_approval_check,
         |admitted| async move {
             drive_admitted_session(
                 &session_for_connect,

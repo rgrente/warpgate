@@ -29,7 +29,7 @@ use warpgate_rbi::{
     SessionMetadata, SessionRevokeReason, TransferChannel, clamp_viewport,
     encode_server_ws_message, run_limit_timers, sanitize_css_cursor,
 };
-use warpgate_web_clients_common::{
+use warpgate_web_clients_common::{PostApprovalCheck, 
     CloseReason, LiveSessionPhase, SessionPhase, Sheddable,
     register_provisional_web_client_session,
 };
@@ -39,6 +39,10 @@ use warpgate_web_clients_common::{
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
+fn allow_post_approval_check() -> PostApprovalCheck {
+    Box::new(|| Box::pin(async { true }))
+}
+
 struct CapturedAuditEvent {
     fields: HashMap<String, String>,
 }
@@ -1304,6 +1308,7 @@ async fn rbi_client_manager_enforces_admission_cross_user_denial_and_capacity_li
             make_rbi_auth(alice_id, "alice", target.clone()),
             None,
             Some((1280, 720)),
+            allow_post_approval_check(),
         )
         .await
         .unwrap();
@@ -1384,6 +1389,7 @@ async fn rbi_client_manager_enforces_admission_cross_user_denial_and_capacity_li
             make_rbi_auth(alice_id, "alice", target.clone()),
             None,
             None,
+            allow_post_approval_check(),
         )
         .await
         .unwrap_err();
@@ -1396,6 +1402,7 @@ async fn rbi_client_manager_enforces_admission_cross_user_denial_and_capacity_li
             make_rbi_auth(bob_id, "bob", target.clone()),
             None,
             None,
+            allow_post_approval_check(),
         )
         .await
         .unwrap();
@@ -1408,6 +1415,7 @@ async fn rbi_client_manager_enforces_admission_cross_user_denial_and_capacity_li
             make_rbi_auth(charlie_id, "charlie", target),
             None,
             None,
+            allow_post_approval_check(),
         )
         .await
         .unwrap_err();
@@ -1451,6 +1459,7 @@ async fn manager_distinguishes_disconnect_grace_expiry_from_admin_revocation() {
             make_rbi_auth(user_a, "grace-user", target.clone()),
             None,
             None,
+            allow_post_approval_check(),
         )
         .await
         .unwrap();
@@ -1516,6 +1525,7 @@ async fn manager_distinguishes_disconnect_grace_expiry_from_admin_revocation() {
             make_rbi_auth(user_b, "revoked-user", target),
             None,
             None,
+            allow_post_approval_check(),
         )
         .await
         .unwrap();
@@ -1867,6 +1877,7 @@ async fn manager_polls_target_get_targets_repeatedly_until_delayed_page_attaches
             make_rbi_auth(user_id, "delayed-user", target),
             None,
             Some((1280, 720)),
+            allow_post_approval_check(),
         )
         .await
         .unwrap();
@@ -2310,6 +2321,7 @@ async fn manager_enforces_allowed_origins_on_navigate_and_forwards_nav_and_curso
             make_rbi_auth(user_id, "nav-user", target),
             None,
             Some((1280, 720)),
+            allow_post_approval_check(),
         )
         .await
         .unwrap();
@@ -3355,6 +3367,7 @@ async fn manager_streams_wrbi_v2_h264_with_gop_shedding_and_automatic_v1_fallbac
             make_rbi_auth(user_id, "wrbi-v2-user", target),
             None,
             Some((1280, 720)),
+            allow_post_approval_check(),
         )
         .await
         .unwrap();
@@ -3592,6 +3605,7 @@ async fn manager_h264_outbox_saturation_and_cursor_eviction_preserve_gop_integri
             make_rbi_auth(user_id, "wrbi-gop-user", target),
             None,
             Some((1280, 720)),
+            allow_post_approval_check(),
         )
         .await
         .unwrap();
@@ -4856,6 +4870,7 @@ async fn manager_broker_transports_fails_closed_and_remote_client_drop_closes_co
             make_rbi_auth(user_id, "alice", target),
             None,
             None,
+            allow_post_approval_check(),
         )
         .await
         .unwrap();

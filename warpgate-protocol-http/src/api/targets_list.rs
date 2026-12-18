@@ -196,6 +196,7 @@ fn target_protocol(target: &TargetConfig) -> Option<warpgate_common::Protocol> {
         TargetOptions::Kubernetes(_) => Some(warpgate_common::Protocol::Kubernetes),
         TargetOptions::Vnc(_) => Some(warpgate_common::Protocol::Vnc),
         TargetOptions::Rdp(_) => Some(warpgate_common::Protocol::Rdp),
+        TargetOptions::RemoteBrowser(_) => Some(warpgate_common::Protocol::RemoteBrowser),
     }
 }
 
@@ -252,9 +253,17 @@ mod tests {
             serde_json::from_str::<TargetHTTPOptions>(r#"{"url":"https://http.example"}"#).unwrap(),
         ));
 
+        let rbi = target(TargetOptions::RemoteBrowser(
+            serde_json::from_str::<warpgate_common::TargetRemoteBrowserOptions>(
+                r#"{"url":"https://app.example"}"#,
+            )
+            .unwrap(),
+        ));
+
         assert!(!has_governed_target(&[]));
         assert!(has_governed_target(&[&ssh]));
-        assert!(has_governed_target(&[&ssh, &http]));
+        assert!(has_governed_target(&[&rbi]));
+        assert!(has_governed_target(&[&ssh, &http, &rbi]));
     }
 
     #[test]
