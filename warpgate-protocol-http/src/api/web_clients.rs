@@ -23,6 +23,7 @@ use crate::api::common::{
     WebClientTargetAccess, authorize_web_client_target, web_client_post_approval_check,
     web_client_session_owner,
 };
+use crate::common::SessionExt;
 
 #[derive(Object)]
 pub struct WebClientSessionCreated {
@@ -94,6 +95,7 @@ where
 
     Ok(match start(authorization, post_approval_check).await {
         Ok(session_id) => {
+            session.record_web_client_session(session_id);
             CreateWebClientSessionResponse::Created(Json(WebClientSessionCreated { session_id }))
         }
         Err(WarpgateError::SessionLimitReached) => CreateWebClientSessionResponse::TooManyRequests,

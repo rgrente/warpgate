@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use poem::web::{Data, Form};
 use poem_openapi::param::Path;
 use poem_openapi::{ApiResponse, OpenApi};
@@ -9,6 +11,8 @@ use warpgate_common_http::auth::UnauthenticatedRequestContext;
 use warpgate_core::SessionsFilter;
 use warpgate_db_entities::HttpSession;
 use warpgate_sso::SsoClient;
+
+use crate::common::web_client_session_ids_from_session_data;
 
 pub struct Api;
 
@@ -77,22 +81,32 @@ impl Api {
         if let Some(sid) = &logout.sid {
             query = query.filter(HttpSession::Column::SsoSid.eq(sid));
         }
-        let session_ids: Vec<Option<UserSessionId>> = query
+        let rows: Vec<(Option<UserSessionId>, String)> = query
             .select_only()
             .column(HttpSession::Column::UserSessionId)
-            .distinct()
+            .column(HttpSession::Column::Data)
             .into_tuple()
             .all(&services.db)
             .await?;
+
+        let mut unique_ids = HashSet::new();
+        for (parent_id, data_json) in &rows {
+            if let Some(id) = parent_id {
+                unique_ids.insert(*id);
+            }
+            for child_id in web_client_session_ids_from_session_data(data_json) {
+                unique_ids.insert(child_id);
+            }
+        }
+        let ids: Vec<UserSessionId> = unique_ids.into_iter().collect();
 
         info!(
             provider = %name,
             subject = ?logout.subject,
             sid = ?logout.sid,
-            sessions = session_ids.len(),
+            sessions = ids.len(),
             "SSO back-channel logout",
         );
-        let ids: Vec<UserSessionId> = session_ids.into_iter().flatten().collect();
         if !ids.is_empty() {
             services
                 .close_sessions(SessionsFilter::Sessions { ids })

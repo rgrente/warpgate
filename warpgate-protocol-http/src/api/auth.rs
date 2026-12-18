@@ -237,7 +237,7 @@ impl Api {
         if local_logout_disabled(session, &*ctx.services().config.lock().await) {
             return Ok(LogoutResponse::LocalLogoutDisabled);
         }
-        logout(session, &mut *session_middleware.lock().await);
+        logout(session, &session_middleware, ctx.services()).await;
         Ok(LogoutResponse::Success)
     }
 
