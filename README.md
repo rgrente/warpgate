@@ -13,7 +13,8 @@ Canonical, Git-versioned OpenSpec repository unifying all Warpgate fork streams 
 | **AuthZEN** | *(pending PR #3090 / upstream alignment)* | `authzen-target-authorization` | — | Lignée A: `feat/oidc-claims-snapshot` → `feat/authzen-client-and-config` → `feat/authzen-http-admission` → `feat/authzen-native-admission` (Draft PR #3090)<br>Lignée B: `poc/authzen` |
 | **RBI (Remote Browser Isolation)** | `rbi-wrbi-v2`, `remote-rbi-broker` | `remote-browser-access` | `rbi-wrbi-v2`, `remote-rbi-broker` | Lignée A: `feat/remote-browser-access` → `feat/rbi-wrbi-v2` → `feat/rbi-remote-broker`<br>Lignée B: `feat/rbi-authzen`, `feat/rbi-live-deploy`, `fix/rbi-ech-compat` |
 | **Stack & Kubernetes Integration** | *(feasibility & hardening active)* | `stack-kubernetes-integration` | — | Lignée B: `integration/stack` (and future convergence branch on `upstream/main`) |
-| **External Portal** | `portal-ui` | — | `external-orange-portal`, `portal-web-clients` | `/srv/data/projects/warpgate-portal` (`master` + `feat/portal-web-clients`) |
+| **External Portal** | `portal-ui` | — | `external-orange-portal`, `portal-web-clients` | `rgrente/warpgate-portal` (private) / `/srv/data/projects/warpgate-portal` (`master` + `feat/portal-web-clients`) |
+| **Gateway Orange Theme *(Archived)*** | *(superseded by `warpgate-portal`)* | — | — | Archived at tag `archive/gateway-orange-theme` (`5e248222`, branch `feat/gateway-orange-theme` on `rgrente/warpgate`; local worktree removed) |
 
 ## Workflow for Future Evolutions
 
