@@ -22,15 +22,15 @@ Unauthenticated users MUST be presented with an OUDS Web login view that initiat
 - **AND** clicking an SSO provider fetches `/@warpgate/api/sso/providers/{name}/start?next=/portal/` and redirects to the returned `url`
 
 ### Requirement: Target catalog with AuthZEN-aware error handling
-Authenticated users MUST see their authorized targets grouped/filterable by protocol and group, with explicit handling of session/AuthZEN errors (`401`, `403`, `500`, `503`).
+Authenticated users MUST see their authorized targets grouped/filterable by protocol and group, with explicit handling of versioned session and AuthZEN target-list errors (`401` expired/changed OIDC session or unauthenticated, `403` missing OIDC SSO identity vs ordinary policy denial, `503` AuthZEN PDP/search/config unavailable, and `500` defensive fallback for unexpected internal/DB gateway errors only).
 
 #### Scenario: Targets loaded successfully
 - **WHEN** `GET /@warpgate/api/targets` returns `200 OK`
 - **THEN** targets are rendered in OUDS cards with search, protocol filter chips, group badges, and local favorites (`wgPortalFavorites`)
 
 #### Scenario: AuthZEN or session error returned
-- **WHEN** `GET /@warpgate/api/targets` returns `401`, `403`, `500`, or `503`
-- **THEN** the portal displays an OUDS alert explaining the failure (expired/missing OIDC session with re-login CTA, or AuthZEN/PDP error) instead of crashing or showing a blank screen
+- **WHEN** `GET /@warpgate/api/targets` returns `401` (`"OIDC session expired; please sign in again via SSO"`), `403` (`"OIDC SSO authentication is required to list AuthZEN-governed targets"` or ordinary policy denial), `503` (`"Authorization PDP is unavailable"`), or defensive `500` (internal/DB error)
+- **THEN** the portal displays an OUDS alert explaining the failure (expired/missing OIDC session with re-login CTA for `401` and OIDC-requirement `403`, policy denial without re-login CTA for ordinary `403`, or AuthZEN/PDP/gateway unavailability alert for `503`/`500`) instead of crashing or showing a blank screen
 
 ### Requirement: Protocol-appropriate target launch
 The portal MUST launch each target according to its protocol without bypassing Warpgate admission or RBI isolation.
