@@ -18,6 +18,12 @@
         '/web-desktop/:sessionId': wrap({
             asyncComponent: () => import('./WebDesktop.svelte'),
         }),
+        '/web-rbi/start/:targetId': wrap({
+            asyncComponent: () => import('./WebRbi.svelte'),
+        }),
+        '/web-rbi/:sessionId': wrap({
+            asyncComponent: () => import('./WebRbi.svelte'),
+        }),
         '/': appRoute,
         '/*': appRoute,
     }

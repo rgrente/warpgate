@@ -1,0 +1,2054 @@
+use std::fs;
+use std::io::ErrorKind;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::os::fd::{AsRawFd, BorrowedFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command as StdCommand, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use nix::errno::Errno;
+use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::{Pid, dup2_raw};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy, copy_bidirectional};
+use tokio::net::unix::pipe;
+use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+
+use crate::error::BrokerError;
+use crate::protocol::{read_frame, write_frame};
+use crate::vsock::{VMADDR_CID_ANY, VMADDR_CID_HOST, VsockListener, VsockStream};
+
+/// Default managed Chromium policy directory on UID-0-only tmpfs.
+pub const DEFAULT_POLICY_DIR: &str = "/etc/chromium/policies/managed";
+
+/// Managed policy filename written inside the Chromium managed policies directory.
+pub const MANAGED_POLICY_FILENAME: &str = "rbi.json";
+
+/// Default custom CA certificate copy path on UID-0-only tmpfs.
+///
+/// Chromium consumes custom CAs directly via the `CACertificates` enterprise policy in
+/// `/etc/chromium/policies/managed/rbi.json`, leaving `/etc/ssl/certs` untouched on the
+/// read-only rootfs so system root CAs remain intact.
+pub const DEFAULT_CA_CERT_PATH: &str = "/run/warpgate-rbi-guest/ca/warpgate-rbi-ca.pem";
+
+/// Default loopback HTTP/CONNECT proxy listen address inside the Kata guest.
+pub const DEFAULT_GUEST_PROXY_ADDR: SocketAddr =
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3128);
+
+/// Default maximum concurrent connections forwarded by [`LoopbackProxyForwarder`].
+pub const DEFAULT_LOOPBACK_PROXY_MAX_CONNS: usize = 128;
+
+/// Default non-privileged UID/GID that Chromium drops privileges to.
+pub const DEFAULT_CHROMIUM_UID: u32 = 1000;
+pub const DEFAULT_CHROMIUM_GID: u32 = 1000;
+
+/// Directory permission mode on UID-0-only tmpfs (`rwxr-xr-x`, writable only by UID 0).
+pub const TMPFS_DIR_MODE: u32 = 0o755;
+
+/// File permission mode on UID-0-only tmpfs (`rw-r--r--`, readable by UID 1000, writable only by UID 0).
+pub const TMPFS_FILE_MODE: u32 = 0o644;
+
+/// File descriptor Chromium `--remote-debugging-pipe` reads inbound CDP commands from.
+pub const CHROMIUM_CDP_READ_FD: RawFd = 3;
+
+/// File descriptor Chromium `--remote-debugging-pipe` writes outbound CDP events/responses to.
+pub const CHROMIUM_CDP_WRITE_FD: RawFd = 4;
+
+/// Default drain window for flushing trailing FD 4 bytes after host EOF on the control stream.
+pub const DEFAULT_CDP_BRIDGE_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Maximum size of a single framed H.264 Annex-B Access Unit transmitted over `vsock:3130` (4 MiB).
+pub const MAX_MEDIA_AU_BYTES: usize = 4 * 1024 * 1024;
+
+/// Default X11 display identifier used by `Xvfb` when H.264 capture is enabled.
+pub const DEFAULT_XVFB_DISPLAY: &str = ":99";
+
+/// Default capture framerate for `ffmpeg -f x11grab`.
+pub const DEFAULT_H264_FRAMERATE: u8 = 24;
+
+/// Clipboard policy mode mirrored from `TargetRemoteBrowserOptions::transfer_policy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuestClipboardMode {
+    #[default]
+    Disabled,
+    CopyOnly,
+    PasteOnly,
+    Bidirectional,
+}
+
+/// Transfer policy delivered to the guest supervisor during the single-shot handshake.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GuestTransferPolicy {
+    pub clipboard: GuestClipboardMode,
+    pub upload: bool,
+    pub download: bool,
+    pub print: bool,
+}
+
+/// Per-session configuration received once over the guest control-plane channel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuestSessionConfig {
+    pub session_id: Uuid,
+    pub target_url: String,
+    #[serde(default)]
+    pub transfer_policy: GuestTransferPolicy,
+    #[serde(default)]
+    pub custom_ca_pem: Option<String>,
+    #[serde(default)]
+    pub viewport_width: Option<u16>,
+    #[serde(default)]
+    pub viewport_height: Option<u16>,
+    /// Requests optional Xvfb + ffmpeg libx264 capture over `vsock:3130` when binaries are
+    /// installed in the guest image; falls back cleanly to headless CDP screencast otherwise.
+    #[serde(default)]
+    pub h264_capture: bool,
+}
+
+/// Acknowledgement returned to the host after writing policy and trust store files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuestHandshakeAck {
+    pub session_id: Uuid,
+    pub policy_path: PathBuf,
+    pub ca_cert_path: Option<PathBuf>,
+}
+
+/// Filesystem paths where the guest supervisor writes managed Chromium policy and trust store
+/// files (UID-0-only tmpfs in production, tempdir in tests).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestFsPaths {
+    pub policy_dir: PathBuf,
+    pub ca_cert_path: PathBuf,
+}
+
+impl Default for GuestFsPaths {
+    fn default() -> Self {
+        Self {
+            policy_dir: PathBuf::from(DEFAULT_POLICY_DIR),
+            ca_cert_path: PathBuf::from(DEFAULT_CA_CERT_PATH),
+        }
+    }
+}
+
+impl GuestFsPaths {
+    /// Returns the full path to the managed Chromium policy file (`rbi.json`).
+    pub fn policy_file_path(&self) -> PathBuf {
+        self.policy_dir.join(MANAGED_POLICY_FILENAME)
+    }
+}
+
+/// Validates a target URL before persisting policy or launching Chromium.
+pub fn validate_target_url(target_url: &str) -> Result<(), BrokerError> {
+    let trimmed = target_url.trim();
+    if trimmed.is_empty() || trimmed != target_url {
+        return Err(BrokerError::GuestConfig(
+            "target_url must not be empty or have leading/trailing whitespace".to_owned(),
+        ));
+    }
+    if target_url.chars().any(char::is_control) {
+        return Err(BrokerError::GuestConfig(
+            "target_url must not contain control characters".to_owned(),
+        ));
+    }
+    let rest = target_url
+        .strip_prefix("https://")
+        .or_else(|| target_url.strip_prefix("http://"))
+        .ok_or_else(|| {
+            BrokerError::GuestConfig("target_url must use http:// or https:// scheme".to_owned())
+        })?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty() {
+        return Err(BrokerError::GuestConfig(
+            "target_url must contain a non-empty host".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+const PEM_BEGIN_CERTIFICATE: &str = "-----BEGIN CERTIFICATE-----";
+const PEM_END_CERTIFICATE: &str = "-----END CERTIFICATE-----";
+
+/// Parses and validates one or more PEM-encoded X.509 certificates, ensuring every
+/// `BEGIN CERTIFICATE` precedes its matching `END CERTIFICATE` with a non-empty base64 body.
+fn parse_pem_certificates(pem: &str) -> Result<Vec<String>, BrokerError> {
+    let mut certs = Vec::new();
+    let mut rest = pem;
+
+    loop {
+        let trimmed = rest.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        let Some(begin_idx) = trimmed.find(PEM_BEGIN_CERTIFICATE) else {
+            return Err(BrokerError::GuestConfig(
+                "custom_ca_pem must contain only PEM-encoded X.509 certificate blocks".to_owned(),
+            ));
+        };
+        if begin_idx != 0 {
+            return Err(BrokerError::GuestConfig(
+                "custom_ca_pem contains unexpected data before BEGIN CERTIFICATE".to_owned(),
+            ));
+        }
+
+        let after_begin = &trimmed[PEM_BEGIN_CERTIFICATE.len()..];
+        let Some(end_rel_idx) = after_begin.find(PEM_END_CERTIFICATE) else {
+            return Err(BrokerError::GuestConfig(
+                "custom_ca_pem has BEGIN CERTIFICATE without matching END CERTIFICATE".to_owned(),
+            ));
+        };
+
+        let body = &after_begin[..end_rel_idx];
+        if body.contains(PEM_BEGIN_CERTIFICATE) {
+            return Err(BrokerError::GuestConfig(
+                "custom_ca_pem has nested BEGIN CERTIFICATE before END CERTIFICATE".to_owned(),
+            ));
+        }
+        let body_non_ws: String = body.chars().filter(|c| !c.is_whitespace()).collect();
+        if body_non_ws.is_empty()
+            || !body_non_ws
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+        {
+            return Err(BrokerError::GuestConfig(
+                "custom_ca_pem certificate body must be non-empty base64".to_owned(),
+            ));
+        }
+
+        let block_end = PEM_BEGIN_CERTIFICATE.len() + end_rel_idx + PEM_END_CERTIFICATE.len();
+        certs.push(trimmed[..block_end].to_owned());
+        rest = &trimmed[block_end..];
+    }
+
+    if certs.is_empty() {
+        return Err(BrokerError::GuestConfig(
+            "custom_ca_pem must contain at least one PEM-encoded X.509 certificate".to_owned(),
+        ));
+    }
+
+    Ok(certs)
+}
+
+/// Validates an optional custom CA PEM bundle before installing into Chromium policy / tmpfs.
+pub fn validate_custom_ca_pem(pem: &str) -> Result<(), BrokerError> {
+    let _ = parse_pem_certificates(pem)?;
+    Ok(())
+}
+
+/// Builds the Chromium Enterprise managed policy JSON written to
+/// `/etc/chromium/policies/managed/rbi.json`.
+pub fn build_chromium_managed_policy(
+    config: &GuestSessionConfig,
+    proxy_addr: SocketAddr,
+) -> serde_json::Value {
+    let download_restrictions: u8 = if config.transfer_policy.download {
+        0
+    } else {
+        3 // Block all downloads
+    };
+
+    let clipboard_setting: u8 = match config.transfer_policy.clipboard {
+        GuestClipboardMode::Disabled => 2, // Block clipboard access
+        GuestClipboardMode::CopyOnly
+        | GuestClipboardMode::PasteOnly
+        | GuestClipboardMode::Bidirectional => 1,
+    };
+
+    let mut policy = json!({
+        "AllowFileSelectionDialogs": config.transfer_policy.upload,
+        "AutofillAddressEnabled": false,
+        "AutofillCreditCardEnabled": false,
+        "BrowserSignin": 0,
+        "DefaultClipboardSetting": clipboard_setting,
+        // Chromium 143 blocks Target.attachToTarget (-32000 "Not allowed") even over
+        // --remote-debugging-pipe when DeveloperToolsAvailability is 2 (disallowed).
+        "DeveloperToolsAvailability": 1,
+        "DnsOverHttpsMode": "off",
+        "DownloadRestrictions": download_restrictions,
+        // Chromium 135+/156 emits TLS 1.3 ECH GREASE (extension 0xfe0d) even when
+        // `--disable-features=EncryptedClientHello` is passed. Disabling the managed
+        // enterprise policy suppresses both real ECH and ECH GREASE so the host egress
+        // proxy can retain strict fail-closed rejection of all 0xfe0d extensions.
+        "EncryptedClientHelloEnabled": false,
+        "ExtensionInstallBlocklist": ["*"],
+        "FileSystemReadBlockedForUrls": ["*"],
+        "FileSystemWriteBlockedForUrls": ["*"],
+        "IncognitoModeAvailability": 1,
+        "PasswordManagerEnabled": false,
+        "PrintingEnabled": config.transfer_policy.print,
+        "ProxyBypassList": "<-loopback>",
+        "ProxyMode": "fixed_servers",
+        "ProxyServer": format!("http://{proxy_addr}"),
+        "SyncDisabled": true,
+        "URLBlocklist": [
+            "file://*",
+            "chrome://*",
+            "chrome-extension://*",
+            "devtools://*",
+            "mailto:*",
+            "tel:*"
+        ],
+        "WebRtcIPHandlingPolicy": "disable_non_proxied_udp"
+    });
+
+    if let Some(ca_pem) = &config.custom_ca_pem {
+        let certs = parse_pem_certificates(ca_pem)
+            .unwrap_or_else(|_| vec![ca_pem.trim().to_owned()]);
+        if let Some(obj) = policy.as_object_mut() {
+            obj.insert("CACertificates".to_owned(), json!(certs));
+        }
+    }
+
+    policy
+}
+
+/// Writes the managed Chromium policy file and optional custom CA certificate onto UID-0-only
+/// tmpfs with `0755` directory mode and `0644` file mode.
+pub fn apply_guest_session_files(
+    config: &GuestSessionConfig,
+    paths: &GuestFsPaths,
+    proxy_addr: SocketAddr,
+) -> Result<GuestHandshakeAck, BrokerError> {
+    validate_target_url(&config.target_url)?;
+    validate_loopback_proxy_addr(proxy_addr)?;
+
+    if config.viewport_width == Some(0) || config.viewport_height == Some(0) {
+        return Err(BrokerError::GuestConfig(
+            "viewport dimensions must be non-zero".to_owned(),
+        ));
+    }
+
+    if let Some(ca_pem) = &config.custom_ca_pem {
+        validate_custom_ca_pem(ca_pem)?;
+    }
+
+    ensure_dir_mode(&paths.policy_dir, TMPFS_DIR_MODE)?;
+    let policy_path = paths.policy_file_path();
+    let policy_json = build_chromium_managed_policy(config, proxy_addr);
+    let rendered = serde_json::to_vec_pretty(&policy_json)?;
+    write_file_mode(&policy_path, &rendered, TMPFS_FILE_MODE)?;
+
+    let installed_ca_path = if let Some(ca_pem) = &config.custom_ca_pem {
+        if let Some(parent) = paths.ca_cert_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            ensure_dir_mode(parent, TMPFS_DIR_MODE)?;
+        }
+        write_file_mode(&paths.ca_cert_path, ca_pem.as_bytes(), TMPFS_FILE_MODE)?;
+        Some(paths.ca_cert_path.clone())
+    } else {
+        None
+    };
+
+    Ok(GuestHandshakeAck {
+        session_id: config.session_id,
+        policy_path,
+        ca_cert_path: installed_ca_path,
+    })
+}
+
+/// Performs the single-shot control-plane handshake on an already-connected stream:
+/// reads ONE `GuestSessionConfig`, applies policy/CA files, sends `GuestHandshakeAck`, and returns.
+pub async fn handle_single_shot_handshake_stream<S>(
+    stream: &mut S,
+    paths: &GuestFsPaths,
+    proxy_addr: SocketAddr,
+) -> Result<(GuestSessionConfig, GuestHandshakeAck), BrokerError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let config: GuestSessionConfig = read_frame(stream)
+        .await?
+        .ok_or_else(|| BrokerError::Protocol("control stream closed before handshake".to_owned()))?;
+
+    let ack = apply_guest_session_files(&config, paths, proxy_addr)?;
+    write_frame(stream, &ack).await?;
+    Ok((config, ack))
+}
+
+/// Accepts EXACTLY ONE control-plane handshake over a Unix domain socket (representing the
+/// host-to-guest vsock control channel), writes policy/trust files, sends `GuestHandshakeAck`,
+/// closes the listener and unlinks the control socket so no second handshake can ever occur,
+/// and returns the accepted `UnixStream` still open so the supervisor can bridge it directly to
+/// Chromium's `--remote-debugging-pipe` FDs 3 and 4.
+pub async fn accept_single_shot_handshake_uds_with_stream(
+    control_socket_path: &Path,
+    paths: &GuestFsPaths,
+    proxy_addr: SocketAddr,
+) -> Result<(GuestSessionConfig, GuestHandshakeAck, UnixStream), BrokerError> {
+    if let Some(parent) = control_socket_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let _ = fs::remove_file(control_socket_path);
+
+    let listener = UnixListener::bind(control_socket_path)?;
+    let result = async {
+        let (mut stream, _addr) = listener.accept().await?;
+        let (config, ack) = handle_single_shot_handshake_stream(&mut stream, paths, proxy_addr).await?;
+        Ok((config, ack, stream))
+    }
+    .await;
+
+    // Close listener and remove socket unconditionally so the control plane is strictly one-shot.
+    drop(listener);
+    let _ = fs::remove_file(control_socket_path);
+    result
+}
+
+/// Accepts EXACTLY ONE control-plane handshake over a Unix domain socket (representing the
+/// host-to-guest vsock control channel), writes policy/trust files, acknowledges, and immediately
+/// closes and removes the control socket so no second handshake can ever occur.
+pub async fn accept_single_shot_handshake_uds(
+    control_socket_path: &Path,
+    paths: &GuestFsPaths,
+    proxy_addr: SocketAddr,
+) -> Result<(GuestSessionConfig, GuestHandshakeAck), BrokerError> {
+    let (config, ack, stream) =
+        accept_single_shot_handshake_uds_with_stream(control_socket_path, paths, proxy_addr)
+            .await?;
+    drop(stream);
+    Ok((config, ack))
+}
+
+/// Accepts EXACTLY ONE control-plane handshake over `AF_VSOCK` (`VMADDR_CID_ANY`, `port`),
+/// rejecting any peer whose CID is not `VMADDR_CID_HOST` (`2`), writes policy/trust files,
+/// sends `GuestHandshakeAck`, closes the listener so no second handshake can ever occur, and
+/// returns the accepted `VsockStream` still open for the `--remote-debugging-pipe` bridge.
+pub async fn accept_single_shot_handshake_vsock_with_stream(
+    port: u32,
+    paths: &GuestFsPaths,
+    proxy_addr: SocketAddr,
+) -> Result<(GuestSessionConfig, GuestHandshakeAck, VsockStream), BrokerError> {
+    let listener = VsockListener::bind(VMADDR_CID_ANY, port)?;
+    let mut stream = accept_host_vsock_connection(|| listener.accept()).await?;
+    let (config, ack) = handle_single_shot_handshake_stream(&mut stream, paths, proxy_addr).await?;
+    drop(listener);
+    Ok((config, ack, stream))
+}
+
+async fn accept_host_vsock_connection<S, F, Fut>(mut accept_fn: F) -> Result<S, BrokerError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<(S, u32)>>,
+{
+    loop {
+        let (stream, peer_cid) = accept_fn().await?;
+        if peer_cid != VMADDR_CID_HOST {
+            tracing::warn!(
+                peer_cid,
+                expected_cid = VMADDR_CID_HOST,
+                "Rejecting non-host AF_VSOCK control connection"
+            );
+            drop(stream);
+            continue;
+        }
+        return Ok(stream);
+    }
+}
+
+/// Validates that `addr` is exclusively IPv4 loopback (`127.0.0.1`).
+pub fn validate_loopback_proxy_addr(addr: SocketAddr) -> Result<(), BrokerError> {
+    if addr.ip() != IpAddr::V4(Ipv4Addr::LOCALHOST) {
+        return Err(BrokerError::GuestConfig(format!(
+            "guest proxy must bind exclusively to 127.0.0.1, refusing {addr}"
+        )));
+    }
+    Ok(())
+}
+
+/// Boxed bidirectional async byte stream used by `EgressDialer`.
+pub trait AsyncByteStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncByteStream for T {}
+
+/// Abstraction for opening a host egress stream (vsock or UDS in production, TCP/duplex in tests).
+#[async_trait]
+pub trait EgressDialer: Send + Sync {
+    async fn connect(&self) -> Result<Box<dyn AsyncByteStream>, BrokerError>;
+}
+
+/// `EgressDialer` implementation connecting to a host egress Unix domain socket / vsock proxy path.
+#[derive(Debug, Clone)]
+pub struct UdsEgressDialer {
+    path: PathBuf,
+}
+
+impl UdsEgressDialer {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+}
+
+#[async_trait]
+impl EgressDialer for UdsEgressDialer {
+    async fn connect(&self) -> Result<Box<dyn AsyncByteStream>, BrokerError> {
+        let stream = UnixStream::connect(&self.path).await?;
+        Ok(Box::new(stream))
+    }
+}
+
+/// `EgressDialer` implementation connecting to the host over `AF_VSOCK` (`VMADDR_CID_HOST`).
+#[derive(Debug, Clone, Copy)]
+pub struct VsockEgressDialer {
+    cid: u32,
+    port: u32,
+}
+
+impl VsockEgressDialer {
+    pub const fn new(port: u32) -> Self {
+        Self {
+            cid: VMADDR_CID_HOST,
+            port,
+        }
+    }
+}
+
+#[async_trait]
+impl EgressDialer for VsockEgressDialer {
+    async fn connect(&self) -> Result<Box<dyn AsyncByteStream>, BrokerError> {
+        let stream = VsockStream::connect(self.cid, self.port).await?;
+        Ok(Box::new(stream))
+    }
+}
+
+/// `EgressDialer` implementation connecting to a TCP endpoint (useful for testing/forwarding).
+#[derive(Debug, Clone, Copy)]
+pub struct TcpEgressDialer {
+    addr: SocketAddr,
+}
+
+impl TcpEgressDialer {
+    pub const fn new(addr: SocketAddr) -> Self {
+        Self { addr }
+    }
+}
+
+#[async_trait]
+impl EgressDialer for TcpEgressDialer {
+    async fn connect(&self) -> Result<Box<dyn AsyncByteStream>, BrokerError> {
+        let stream = TcpStream::connect(self.addr).await?;
+        Ok(Box::new(stream))
+    }
+}
+
+/// Handle to a running guest loopback HTTP/CONNECT proxy forwarder.
+pub struct LoopbackProxyHandle {
+    local_addr: SocketAddr,
+    shutdown_tx: watch::Sender<bool>,
+    task: JoinHandle<()>,
+}
+
+impl LoopbackProxyHandle {
+    /// Returns the actual bound loopback socket address (guaranteed `127.0.0.1:<port>`).
+    pub const fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Shuts down the loopback proxy listener.
+    pub async fn shutdown(self) {
+        let _ = self.shutdown_tx.send(true);
+        let _ = self.task.await;
+    }
+}
+
+/// Loopback TCP proxy listener bound exclusively to `127.0.0.1:<port>` (default `3128`)
+/// that forwards every accepted Chromium HTTP/CONNECT stream to the host egress dialer with
+/// bounded concurrency.
+pub struct LoopbackProxyForwarder {
+    bind_addr: SocketAddr,
+    dialer: Arc<dyn EgressDialer>,
+    max_concurrent_connections: usize,
+}
+
+impl LoopbackProxyForwarder {
+    /// Creates a forwarder that refuses any non-`127.0.0.1` bind address.
+    pub fn new(
+        bind_addr: SocketAddr,
+        dialer: Arc<dyn EgressDialer>,
+    ) -> Result<Self, BrokerError> {
+        validate_loopback_proxy_addr(bind_addr)?;
+        Ok(Self {
+            bind_addr,
+            dialer,
+            max_concurrent_connections: DEFAULT_LOOPBACK_PROXY_MAX_CONNS,
+        })
+    }
+
+    /// Configures the maximum number of concurrent forwarded connections (values < 1 clamp to 1).
+    #[must_use]
+    pub fn with_max_concurrent_connections(mut self, max: usize) -> Self {
+        self.max_concurrent_connections = max.max(1);
+        self
+    }
+
+    /// Binds `127.0.0.1:<port>` and starts forwarding connections in the background.
+    pub async fn start(self) -> Result<LoopbackProxyHandle, BrokerError> {
+        validate_loopback_proxy_addr(self.bind_addr)?;
+        let listener = TcpListener::bind(self.bind_addr).await?;
+        let local_addr = listener.local_addr()?;
+        validate_loopback_proxy_addr(local_addr)?;
+
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+        let dialer = self.dialer;
+        let max_conns = self.max_concurrent_connections;
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(max_conns));
+
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    accept_res = listener.accept() => {
+                        match accept_res {
+                            Ok((mut inbound, _peer)) => {
+                                let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
+                                    tracing::warn!(
+                                        max_conns,
+                                        "Guest loopback proxy concurrency limit reached; dropping connection"
+                                    );
+                                    drop(inbound);
+                                    continue;
+                                };
+                                let dialer = Arc::clone(&dialer);
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    match dialer.connect().await {
+                                        Ok(mut upstream) => {
+                                            if let Err(err) = copy_bidirectional(&mut inbound, &mut upstream).await {
+                                                tracing::debug!(error = %err, "Guest loopback proxy stream ended with error");
+                                            }
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(error = %err, "Guest loopback proxy failed to connect to host egress");
+                                        }
+                                    }
+                                });
+                            }
+                            Err(err) => {
+                                tracing::warn!(error = %err, "Guest loopback proxy accept error");
+                            }
+                        }
+                    }
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(LoopbackProxyHandle {
+            local_addr,
+            shutdown_tx,
+            task,
+        })
+    }
+}
+
+/// Configuration for launching Chromium under the guest supervisor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChromiumLaunchConfig {
+    pub chromium_binary: PathBuf,
+    pub user_data_dir: PathBuf,
+    pub target_url: String,
+    pub proxy_addr: SocketAddr,
+    pub uid: u32,
+    pub gid: u32,
+    pub viewport_width: u16,
+    pub viewport_height: u16,
+    /// Optional X11 `DISPLAY` (e.g. `":99"`) when running under `Xvfb` for H.264 capture.
+    /// When `None`, Chromium launches with `--headless=new` for WRBI v1 CDP screencast.
+    pub x11_display: Option<String>,
+}
+
+impl ChromiumLaunchConfig {
+    /// Creates a hardened default launch configuration targeting `target_url`.
+    pub fn hardened(target_url: impl Into<String>) -> Self {
+        Self {
+            chromium_binary: PathBuf::from("/usr/bin/chromium"),
+            user_data_dir: PathBuf::from("/tmp/chromium-profile"),
+            target_url: target_url.into(),
+            proxy_addr: DEFAULT_GUEST_PROXY_ADDR,
+            uid: DEFAULT_CHROMIUM_UID,
+            gid: DEFAULT_CHROMIUM_GID,
+            viewport_width: 1920,
+            viewport_height: 1080,
+            x11_display: None,
+        }
+    }
+}
+
+/// Validated, immutable launch specification for the isolated Chromium process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChromiumLaunchSpec {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub uid: u32,
+    pub gid: u32,
+    /// Child `HOME` directory (set to the ephemeral writable `user_data_dir` on `/tmp` tmpfs
+    /// so Chromium never inherits `/root` and never writes to the `--read-only` rootfs).
+    pub home_dir: PathBuf,
+    /// Optional `DISPLAY` environment variable when running Chromium on `Xvfb`.
+    pub x11_display: Option<String>,
+}
+
+impl ChromiumLaunchSpec {
+    /// Converts this validated specification into a `std::process::Command` configured to
+    /// drop privileges to `self.uid` / `self.gid`, clear all supplementary groups
+    /// (`groups(&[])`), and set `HOME` to `self.home_dir` before `exec`.
+    pub fn to_std_command(&self) -> StdCommand {
+        let mut cmd = StdCommand::new(&self.program);
+        cmd.args(&self.args);
+        cmd.uid(self.uid);
+        cmd.gid(self.gid);
+        cmd.groups(&[]);
+        cmd.env("HOME", &self.home_dir);
+        if let Some(display) = &self.x11_display {
+            cmd.env("DISPLAY", display);
+        }
+        cmd
+    }
+
+    /// Spawns Chromium with its `--remote-debugging-pipe` FDs 3 (read) and 4 (write) wired to
+    /// async Tokio pipes owned by the guest supervisor, and installs a seccomp-BPF filter
+    /// denying `socket(AF_VSOCK, ...)`, `io_uring_*`, `ptrace`, and `process_vm_*` on the child.
+    pub fn spawn_with_cdp_pipe(&self) -> Result<SpawnedCdpChild, BrokerError> {
+        spawn_command_with_cdp_pipe_inner(self.to_std_command(), true)
+    }
+}
+
+/// Spawned child process paired with the parent ends of Chromium's `--remote-debugging-pipe`
+/// (FD 3 inbound to Chromium, FD 4 outbound from Chromium).
+pub struct SpawnedCdpChild {
+    pub child: tokio::process::Child,
+    pub to_chromium: pipe::Sender,
+    pub from_chromium: pipe::Receiver,
+}
+
+/// Reason why [`bridge_stream_to_cdp_pipe`] exited.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CdpBridgeOutcome {
+    /// Chromium closed its outbound CDP pipe (FD 4) or exited.
+    ChildPipeClosed,
+    /// Host control stream closed (EOF or I/O reset).
+    ControlStreamClosed,
+}
+
+/// Spawns `cmd` with two newly created OS pipes inherited by the child strictly on FD 3
+/// (child read end, receiving host CDP commands) and FD 4 (child write end, emitting Chromium CDP
+/// responses/events).
+///
+/// The parent's ends are immediately wrapped in non-blocking Tokio Unix pipes via safe
+/// `OwnedFd` conversions, and the child's ends are closed in the parent immediately after spawn.
+pub fn spawn_command_with_cdp_pipe(cmd: StdCommand) -> Result<SpawnedCdpChild, BrokerError> {
+    spawn_command_with_cdp_pipe_inner(cmd, false)
+}
+
+fn spawn_command_with_cdp_pipe_inner(
+    mut cmd: StdCommand,
+    apply_chromium_seccomp: bool,
+) -> Result<SpawnedCdpChild, BrokerError> {
+    let (to_child_rx, to_child_tx) = std::io::pipe()?;
+    let (from_child_rx, from_child_tx) = std::io::pipe()?;
+
+    let to_child_rx: OwnedFd = to_child_rx.into();
+    let to_child_tx: OwnedFd = to_child_tx.into();
+    let from_child_rx: OwnedFd = from_child_rx.into();
+    let from_child_tx: OwnedFd = from_child_tx.into();
+
+    let raw_child_read: RawFd = to_child_rx.as_raw_fd();
+    let raw_child_write: RawFd = from_child_tx.as_raw_fd();
+
+    // Wire `raw_child_read` -> FD 3 and `raw_child_write` -> FD 4 in the forked child before exec,
+    // and optionally install the Chromium seccomp-BPF filter denying AF_VSOCK.
+    #[allow(unsafe_code)]
+    unsafe {
+        cmd.pre_exec(move || {
+            wire_child_cdp_fds(raw_child_read, raw_child_write)?;
+            if apply_chromium_seccomp {
+                install_chromium_seccomp_filter()?;
+            }
+            Ok(())
+        });
+    }
+
+    let child = tokio::process::Command::from(cmd).spawn()?;
+
+    // Close the child ends in the parent immediately so child exit delivers clean EOF on FD 4 and
+    // parent drop delivers clean EOF on FD 3.
+    drop(to_child_rx);
+    drop(from_child_tx);
+
+    let to_chromium = pipe::Sender::from_owned_fd(to_child_tx)?;
+    let from_chromium = pipe::Receiver::from_owned_fd(from_child_rx)?;
+
+    Ok(SpawnedCdpChild {
+        child,
+        to_chromium,
+        from_chromium,
+    })
+}
+
+/// Async-signal-safe helper run inside `CommandExt::pre_exec` to bind `src_read` to FD 3 and
+/// `src_write` to FD 4 (clearing `FD_CLOEXEC` on FDs 3 & 4 while keeping all temporary/source FDs
+/// `FD_CLOEXEC` so only FDs 3 and 4 survive `exec`).
+#[allow(unsafe_code)]
+fn wire_child_cdp_fds(mut src_read: RawFd, mut src_write: RawFd) -> std::io::Result<()> {
+    const SAFE_TEMP_FD_MIN: RawFd = 5;
+
+    let errno_to_io = |err: Errno| std::io::Error::from_raw_os_error(err as i32);
+
+    // Avoid clobbering either source FD if they happen to sit on target slots 3 or 4.
+    if src_write == CHROMIUM_CDP_READ_FD {
+        // SAFETY: `src_write` is a live inherited pipe FD owned by the parent until after spawn.
+        let borrowed = unsafe { BorrowedFd::borrow_raw(src_write) };
+        src_write = fcntl(borrowed, FcntlArg::F_DUPFD_CLOEXEC(SAFE_TEMP_FD_MIN))
+            .map_err(errno_to_io)?;
+    }
+    if src_read == CHROMIUM_CDP_WRITE_FD {
+        // SAFETY: `src_read` is a live inherited pipe FD owned by the parent until after spawn.
+        let borrowed = unsafe { BorrowedFd::borrow_raw(src_read) };
+        src_read = fcntl(borrowed, FcntlArg::F_DUPFD_CLOEXEC(SAFE_TEMP_FD_MIN))
+            .map_err(errno_to_io)?;
+    }
+
+    install_inherited_fd(src_read, CHROMIUM_CDP_READ_FD)?;
+    install_inherited_fd(src_write, CHROMIUM_CDP_WRITE_FD)?;
+    Ok(())
+}
+
+#[allow(unsafe_code)]
+fn install_inherited_fd(src: RawFd, dst: RawFd) -> std::io::Result<()> {
+    let errno_to_io = |err: Errno| std::io::Error::from_raw_os_error(err as i32);
+    // SAFETY: `src` is an open pipe FD in the child process after `fork`.
+    let borrowed = unsafe { BorrowedFd::borrow_raw(src) };
+    if src == dst {
+        fcntl(borrowed, FcntlArg::F_SETFD(FdFlag::empty())).map_err(errno_to_io)?;
+        return Ok(());
+    }
+    loop {
+        // SAFETY: `dst` is target FD 3 or 4 inside the forked child before `execve`; we convert
+        // the returned `OwnedFd` back into a raw FD so it is NOT closed on drop before `exec`.
+        match unsafe { dup2_raw(borrowed, dst) } {
+            Ok(owned) => {
+                let _ = owned.into_raw_fd();
+                return Ok(());
+            }
+            Err(Errno::EINTR) => continue,
+            Err(err) => return Err(errno_to_io(err)),
+        }
+    }
+}
+
+/// Number of classic BPF instructions in [`build_chromium_seccomp_bpf`].
+#[cfg(target_arch = "x86_64")]
+pub const CHROMIUM_SECCOMP_BPF_LEN: usize = 17;
+/// Number of classic BPF instructions in [`build_chromium_seccomp_bpf`].
+#[cfg(not(target_arch = "x86_64"))]
+pub const CHROMIUM_SECCOMP_BPF_LEN: usize = 16;
+
+/// Builds a classic BPF filter (`[libc::sock_filter; CHROMIUM_SECCOMP_BPF_LEN]`, stack-allocated
+/// for async-signal-safe `pre_exec`) for Chromium's child process that denies `socket(AF_VSOCK, ...)`,
+/// `io_uring_setup`, `io_uring_enter`, `io_uring_register`, `ptrace`, `process_vm_readv`,
+/// `process_vm_writev`, and (on `x86_64`) x32 ABI syscalls (`nr >= 0x4000_0000`) with
+/// `SECCOMP_RET_ERRNO | EPERM`.
+pub fn build_chromium_seccomp_bpf() -> [libc::sock_filter; CHROMIUM_SECCOMP_BPF_LEN] {
+    const BPF_LD: u16 = 0x00;
+    const BPF_W: u16 = 0x00;
+    const BPF_ABS: u16 = 0x20;
+    const BPF_JMP: u16 = 0x05;
+    const BPF_JEQ: u16 = 0x10;
+    #[cfg(target_arch = "x86_64")]
+    const BPF_JGE: u16 = 0x30;
+    const BPF_K: u16 = 0x00;
+    const BPF_RET: u16 = 0x06;
+
+    const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+    const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0000 | (libc::EPERM as u32);
+    #[cfg(target_arch = "x86_64")]
+    const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+
+    #[cfg(target_arch = "x86_64")]
+    const AUDIT_ARCH: u32 = 0xc000_003e;
+    #[cfg(target_arch = "aarch64")]
+    const AUDIT_ARCH: u32 = 0xc000_00b7;
+
+    let insn = |code: u16, jt: u8, jf: u8, k: u32| libc::sock_filter { code, jt, jf, k };
+
+    let sys_socket = libc::SYS_socket as u32;
+    let sys_ptrace = libc::SYS_ptrace as u32;
+    let sys_process_vm_readv = libc::SYS_process_vm_readv as u32;
+    let sys_process_vm_writev = libc::SYS_process_vm_writev as u32;
+    let sys_io_uring_setup = libc::SYS_io_uring_setup as u32;
+    let sys_io_uring_enter = libc::SYS_io_uring_enter as u32;
+    let sys_io_uring_register = libc::SYS_io_uring_register as u32;
+    let af_vsock = libc::AF_VSOCK as u32;
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        [
+            // 0: load seccomp_data.arch (offset 4)
+            insn(BPF_LD | BPF_W | BPF_ABS, 0, 0, 4),
+            // 1: verify expected arch; if match -> 3 (+1), else -> 2 (+0)
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 1, 0, AUDIT_ARCH),
+            // 2: deny mismatched arch
+            insn(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO_EPERM),
+            // 3: load seccomp_data.nr (offset 0)
+            insn(BPF_LD | BPF_W | BPF_ABS, 0, 0, 0),
+            // 4: reject x32 ABI syscalls (nr >= 0x4000_0000) -> 15 (4 + 1 + 10 = 15)
+            insn(BPF_JMP | BPF_JGE | BPF_K, 10, 0, X32_SYSCALL_BIT),
+            // 5: if nr == SYS_socket -> 13 (5 + 1 + 7 = 13)
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 7, 0, sys_socket),
+            // 6: if nr == SYS_ptrace -> 15 (6 + 1 + 8 = 15)
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 8, 0, sys_ptrace),
+            // 7: if nr == SYS_process_vm_readv -> 15 (7 + 1 + 7 = 15)
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 7, 0, sys_process_vm_readv),
+            // 8: if nr == SYS_process_vm_writev -> 15 (8 + 1 + 6 = 15)
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 6, 0, sys_process_vm_writev),
+            // 9: if nr == SYS_io_uring_setup -> 15 (9 + 1 + 5 = 15)
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 5, 0, sys_io_uring_setup),
+            // 10: if nr == SYS_io_uring_enter -> 15 (10 + 1 + 4 = 15)
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 4, 0, sys_io_uring_enter),
+            // 11: if nr == SYS_io_uring_register -> 15 (11 + 1 + 3 = 15)
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 3, 0, sys_io_uring_register),
+            // 12: allow all other syscalls
+            insn(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW),
+            // 13: socket() check — load args[0] low 32 bits (offset 16 = domain)
+            insn(BPF_LD | BPF_W | BPF_ABS, 0, 0, 16),
+            // 14: if domain == AF_VSOCK -> 15 (+0), else -> 16 (+1)
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, af_vsock),
+            // 15: deny
+            insn(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO_EPERM),
+            // 16: allow
+            insn(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW),
+        ]
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        [
+            // 0: load seccomp_data.arch (offset 4)
+            insn(BPF_LD | BPF_W | BPF_ABS, 0, 0, 4),
+            // 1: verify expected arch; if match -> 3 (+1), else -> 2 (+0)
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 1, 0, AUDIT_ARCH),
+            // 2: deny mismatched arch
+            insn(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO_EPERM),
+            // 3: load seccomp_data.nr (offset 0)
+            insn(BPF_LD | BPF_W | BPF_ABS, 0, 0, 0),
+            // 4: if nr == SYS_socket -> 12 (4 + 1 + 7 = 12)
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 7, 0, sys_socket),
+            // 5: if nr == SYS_ptrace -> 14 (5 + 1 + 8 = 14)
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 8, 0, sys_ptrace),
+            // 6: if nr == SYS_process_vm_readv -> 14 (6 + 1 + 7 = 14)
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 7, 0, sys_process_vm_readv),
+            // 7: if nr == SYS_process_vm_writev -> 14 (7 + 1 + 6 = 14)
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 6, 0, sys_process_vm_writev),
+            // 8: if nr == SYS_io_uring_setup -> 14 (8 + 1 + 5 = 14)
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 5, 0, sys_io_uring_setup),
+            // 9: if nr == SYS_io_uring_enter -> 14 (9 + 1 + 4 = 14)
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 4, 0, sys_io_uring_enter),
+            // 10: if nr == SYS_io_uring_register -> 14 (10 + 1 + 3 = 14)
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 3, 0, sys_io_uring_register),
+            // 11: allow all other syscalls
+            insn(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW),
+            // 12: socket() check — load args[0] low 32 bits (offset 16 = domain)
+            insn(BPF_LD | BPF_W | BPF_ABS, 0, 0, 16),
+            // 13: if domain == AF_VSOCK -> 14 (+0), else -> 15 (+1)
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 0, 1, af_vsock),
+            // 14: deny
+            insn(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ERRNO_EPERM),
+            // 15: allow
+            insn(BPF_RET | BPF_K, 0, 0, SECCOMP_RET_ALLOW),
+        ]
+    }
+}
+
+#[allow(unsafe_code)]
+pub fn install_chromium_seccomp_filter() -> std::io::Result<()> {
+    let mut filter = build_chromium_seccomp_bpf();
+    let prog = libc::sock_fprog {
+        len: filter.len() as u16,
+        filter: filter.as_mut_ptr(),
+    };
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if unsafe {
+        libc::prctl(
+            libc::PR_SET_SECCOMP,
+            libc::SECCOMP_MODE_FILTER,
+            &raw const prog,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Bridges an open host control/vsock stream bidirectionally to Chromium's `--remote-debugging-pipe`
+/// FDs 3 (`to_chromium`) and 4 (`from_chromium`).
+pub async fn bridge_stream_to_cdp_pipe<S>(
+    stream: S,
+    to_chromium: pipe::Sender,
+    from_chromium: pipe::Receiver,
+) -> Result<CdpBridgeOutcome, BrokerError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    bridge_stream_to_cdp_pipe_with_drain_timeout(
+        stream,
+        to_chromium,
+        from_chromium,
+        DEFAULT_CDP_BRIDGE_DRAIN_TIMEOUT,
+    )
+    .await
+}
+
+/// Same as [`bridge_stream_to_cdp_pipe`], with an explicit drain timeout after host-to-child EOF
+/// to flush any trailing bytes emitted by Chromium on FD 4.
+pub async fn bridge_stream_to_cdp_pipe_with_drain_timeout<S>(
+    stream: S,
+    mut to_chromium: pipe::Sender,
+    mut from_chromium: pipe::Receiver,
+    drain_timeout: Duration,
+) -> Result<CdpBridgeOutcome, BrokerError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (mut stream_read, mut stream_write) = tokio::io::split(stream);
+
+    let mut host_to_child = std::pin::pin!(async {
+        let res = copy(&mut stream_read, &mut to_chromium).await;
+        drop(to_chromium);
+        res
+    });
+
+    let mut child_to_host = std::pin::pin!(async {
+        let res = copy(&mut from_chromium, &mut stream_write).await;
+        let _ = stream_write.shutdown().await;
+        res
+    });
+
+    tokio::select! {
+        res = &mut child_to_host => {
+            match res {
+                Ok(_) => Ok(CdpBridgeOutcome::ChildPipeClosed),
+                Err(err) if is_benign_close(&err) => Ok(CdpBridgeOutcome::ControlStreamClosed),
+                Err(err) => Err(BrokerError::Io(err)),
+            }
+        }
+        res = &mut host_to_child => {
+            let outcome = match res {
+                Ok(_) => CdpBridgeOutcome::ControlStreamClosed,
+                Err(err) if err.kind() == ErrorKind::BrokenPipe => CdpBridgeOutcome::ChildPipeClosed,
+                Err(err) if is_benign_close(&err) => CdpBridgeOutcome::ControlStreamClosed,
+                Err(err) => return Err(BrokerError::Io(err)),
+            };
+            // Allow Chromium to emit any final response on FD 4 after seeing EOF on FD 3.
+            let _ = tokio::time::timeout(drain_timeout, &mut child_to_host).await;
+            Ok(outcome)
+        }
+    }
+}
+
+fn is_benign_close(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::BrokenPipe
+            | ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::UnexpectedEof
+    )
+}
+
+/// Sends `SIGTERM` to a running child process, waits up to `grace` for clean exit, and falls back
+/// to `SIGKILL` + reaping so no zombie Chromium processes remain.
+pub async fn terminate_child_gracefully(
+    child: &mut tokio::process::Child,
+    grace: Duration,
+) -> std::io::Result<ExitStatus> {
+    if let Some(status) = child.try_wait()? {
+        return Ok(status);
+    }
+
+    if let Some(raw_pid) = child.id()
+        && let Ok(pid) = i32::try_from(raw_pid)
+    {
+        let _ = kill(Pid::from_raw(pid), Signal::SIGTERM);
+    }
+
+    match tokio::time::timeout(grace, child.wait()).await {
+        Ok(res) => res,
+        Err(_) => {
+            let _ = child.kill().await;
+            child.wait().await
+        }
+    }
+}
+
+/// Builds a hardened `ChromiumLaunchSpec` enforcing:
+/// - Non-root UID/GID privilege drop (defaults to UID 1000 / GID 1000)
+/// - `--remote-debugging-pipe` (inherited FDs, zero loopback CDP listeners)
+/// - `--proxy-server=http://127.0.0.1:<port>` (loopback only)
+/// - `--disable-features=EncryptedClientHello`
+/// - Strictly NO `--ignore-certificate-errors` or `--remote-debugging-port`
+///
+/// # `--no-sandbox` security tradeoff
+/// Chromium is launched with `--no-sandbox` because the Kata microVM container runs with a
+/// `--read-only` rootfs, `PR_SET_NO_NEW_PRIVS`, and the pre-exec seccomp-BPF filter, where
+/// Chromium's SUID/user-namespace renderer sandbox helper cannot initialize. This disables
+/// Chromium's internal namespace sandbox; containment relies instead on the outer Kata microVM
+/// hardware virtualization boundary (zero guest NICs, vsock-only egress), non-root UID/GID 1000
+/// privilege drop with cleared supplementary groups, read-only rootfs, and the Chromium
+/// seccomp-BPF filter denying `AF_VSOCK`, `io_uring_*`, `ptrace`, and `process_vm_*`.
+pub fn build_chromium_launch_spec(
+    cfg: &ChromiumLaunchConfig,
+) -> Result<ChromiumLaunchSpec, BrokerError> {
+    if cfg.uid == 0 || cfg.gid == 0 {
+        return Err(BrokerError::GuestConfig(
+            "Chromium MUST drop privileges to a non-root UID and GID (refusing uid=0 or gid=0)"
+                .to_owned(),
+        ));
+    }
+    validate_loopback_proxy_addr(cfg.proxy_addr)?;
+    validate_target_url(&cfg.target_url)?;
+
+    if cfg.viewport_width == 0 || cfg.viewport_height == 0 {
+        return Err(BrokerError::GuestConfig(
+            "viewport dimensions must be non-zero".to_owned(),
+        ));
+    }
+
+    if let Some(display) = &cfg.x11_display {
+        validate_x11_display(display)?;
+    }
+
+    let mut args = vec![
+        "--remote-debugging-pipe".to_owned(),
+        format!("--proxy-server=http://{}", cfg.proxy_addr),
+        "--proxy-bypass-list=<-loopback>".to_owned(),
+        "--disable-features=EncryptedClientHello".to_owned(),
+    ];
+    if cfg.x11_display.is_some() {
+        args.push("--window-position=0,0".to_owned());
+    } else {
+        args.push("--headless=new".to_owned());
+    }
+    args.extend([
+        // Tradeoff: required inside the Kata microVM (read-only rootfs + PR_SET_NO_NEW_PRIVS);
+        // isolation relies on the Kata VM boundary, UID/GID 1000 drop, and Chromium seccomp-BPF.
+        "--no-sandbox".to_owned(),
+        "--disable-gpu".to_owned(),
+        "--no-first-run".to_owned(),
+        "--no-default-browser-check".to_owned(),
+        "--disable-background-networking".to_owned(),
+        "--disable-sync".to_owned(),
+        "--disable-extensions".to_owned(),
+        "--disable-component-update".to_owned(),
+        "--disable-dev-shm-usage".to_owned(),
+        format!("--user-data-dir={}", cfg.user_data_dir.display()),
+        format!("--window-size={},{}", cfg.viewport_width, cfg.viewport_height),
+        cfg.target_url.clone(),
+    ]);
+
+    Ok(ChromiumLaunchSpec {
+        program: cfg.chromium_binary.clone(),
+        args,
+        uid: cfg.uid,
+        gid: cfg.gid,
+        home_dir: cfg.user_data_dir.clone(),
+        x11_display: cfg.x11_display.clone(),
+    })
+}
+
+/// Validates an X11 display identifier such as `":99"` (strictly `:` followed by ASCII digits).
+pub fn validate_x11_display(display: &str) -> Result<(), BrokerError> {
+    let Some(num) = display.strip_prefix(':') else {
+        return Err(BrokerError::GuestConfig(format!(
+            "invalid X11 display '{display}': must start with ':'"
+        )));
+    };
+    if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(BrokerError::GuestConfig(format!(
+            "invalid X11 display '{display}': display number must be ASCII digits"
+        )));
+    }
+    Ok(())
+}
+
+/// Framed H.264 Annex-B Access Unit sent from `warpgate-rbi-guest` to the host over `vsock:3130`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestMediaAuFrame {
+    pub width: u16,
+    pub height: u16,
+    pub timestamp_ms: u32,
+    pub annex_b: Vec<u8>,
+}
+
+/// Writes one length-prefixed H.264 Access Unit frame onto the guest-to-host media stream:
+/// `[len: u32 BE][width: u16 BE][height: u16 BE][timestamp_ms: u32 BE][annex_b: len bytes]`.
+pub async fn write_media_au_frame<W>(
+    writer: &mut W,
+    frame: &GuestMediaAuFrame,
+) -> Result<(), BrokerError>
+where
+    W: AsyncWrite + Unpin,
+{
+    if frame.annex_b.is_empty() || frame.annex_b.len() > MAX_MEDIA_AU_BYTES {
+        return Err(BrokerError::Protocol(format!(
+            "media AU payload length {} out of bounds (1..={MAX_MEDIA_AU_BYTES})",
+            frame.annex_b.len()
+        )));
+    }
+    let len = u32::try_from(frame.annex_b.len())
+        .map_err(|_| BrokerError::Protocol("media AU length overflow".to_owned()))?;
+    let mut hdr = [0u8; 12];
+    hdr[0..4].copy_from_slice(&len.to_be_bytes());
+    hdr[4..6].copy_from_slice(&frame.width.to_be_bytes());
+    hdr[6..8].copy_from_slice(&frame.height.to_be_bytes());
+    hdr[8..12].copy_from_slice(&frame.timestamp_ms.to_be_bytes());
+    writer.write_all(&hdr).await?;
+    writer.write_all(&frame.annex_b).await?;
+    Ok(())
+}
+
+/// Reads one length-prefixed H.264 Access Unit frame from the guest-to-host media stream.
+///
+/// Returns `Ok(None)` on clean EOF before any header bytes were read.
+pub async fn read_media_au_frame<R>(
+    reader: &mut R,
+) -> Result<Option<GuestMediaAuFrame>, BrokerError>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut hdr = [0u8; 12];
+    let mut read = 0usize;
+    while read < hdr.len() {
+        let Some(slice) = hdr.get_mut(read..) else {
+            return Err(BrokerError::Protocol(
+                "internal media frame header buffer error".to_owned(),
+            ));
+        };
+        let n = reader.read(slice).await?;
+        if n == 0 {
+            if read == 0 {
+                return Ok(None);
+            }
+            return Err(BrokerError::Protocol(
+                "unexpected EOF while reading media AU header".to_owned(),
+            ));
+        }
+        read += n;
+    }
+
+    let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+    if len == 0 || len > MAX_MEDIA_AU_BYTES {
+        return Err(BrokerError::Protocol(format!(
+            "inbound media AU length {len} out of bounds (1..={MAX_MEDIA_AU_BYTES})"
+        )));
+    }
+    let width = u16::from_be_bytes([hdr[4], hdr[5]]);
+    let height = u16::from_be_bytes([hdr[6], hdr[7]]);
+    let timestamp_ms = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+
+    let mut annex_b = vec![0u8; len];
+    reader.read_exact(&mut annex_b).await?;
+    Ok(Some(GuestMediaAuFrame {
+        width,
+        height,
+        timestamp_ms,
+        annex_b,
+    }))
+}
+
+/// Incremental H.264 Annex-B byte-stream splitter that groups NAL units into complete Access Units
+/// (e.g., `[AUD][SPS][PPS][IDR]` as one keyframe AU, each non-IDR coded slice as a delta AU).
+#[derive(Debug, Clone)]
+pub struct AnnexBAccessUnitSplitter {
+    buf: Vec<u8>,
+    current_au: Vec<u8>,
+    has_vcl: bool,
+    max_buffer_bytes: usize,
+}
+
+impl Default for AnnexBAccessUnitSplitter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AnnexBAccessUnitSplitter {
+    pub fn new() -> Self {
+        Self::with_max_buffer_bytes(MAX_MEDIA_AU_BYTES)
+    }
+
+    pub fn with_max_buffer_bytes(max_buffer_bytes: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(64 * 1024),
+            current_au: Vec::with_capacity(64 * 1024),
+            has_vcl: false,
+            max_buffer_bytes: max_buffer_bytes.max(1024),
+        }
+    }
+
+    /// Appends raw Annex-B bytes from `ffmpeg` stdout and returns every complete Access Unit
+    /// delimited so far.
+    pub fn push(&mut self, chunk: &[u8]) -> Vec<Vec<u8>> {
+        let mut emitted = Vec::new();
+        if self.buf.len().saturating_add(chunk.len()) > self.max_buffer_bytes {
+            self.buf.clear();
+            self.current_au.clear();
+            self.has_vcl = false;
+            if chunk.len() > self.max_buffer_bytes {
+                return emitted;
+            }
+        }
+        self.buf.extend_from_slice(chunk);
+
+        // Discard any leading non-start-code bytes before the first Annex-B start code.
+        let Some((first_pos, first_sc_len)) = find_annex_b_start_code(&self.buf, 0) else {
+            // Keep at most the last 3 bytes in case a start code is split across chunks.
+            if self.buf.len() > 3 {
+                let keep_from = self.buf.len() - 3;
+                self.buf.drain(..keep_from);
+            }
+            return emitted;
+        };
+
+        let mut offset = first_pos;
+        let mut cur_sc_len = first_sc_len;
+        loop {
+            let search_from = offset + cur_sc_len;
+            let Some((next_pos, next_sc_len)) = find_annex_b_start_code(&self.buf, search_from)
+            else {
+                break;
+            };
+
+            // Wait until the NAL header byte following the next start code is also available
+            // so we immediately know whether the next NALU starts a new Access Unit.
+            let next_nal_header_pos = next_pos + next_sc_len;
+            if next_nal_header_pos >= self.buf.len() {
+                break;
+            }
+
+            // Complete current NALU: `self.buf[offset..next_pos]`.
+            Self::append_nalu_into(
+                &mut self.current_au,
+                &mut self.has_vcl,
+                self.max_buffer_bytes,
+                &self.buf[offset..next_pos],
+                &mut emitted,
+            );
+
+            // Peek at the next NALU header at `next_nal_header_pos`.
+            if let Some(&next_nal_byte) = self.buf.get(next_nal_header_pos)
+                && self.has_vcl
+                && is_au_boundary_nal(next_nal_byte)
+            {
+                Self::flush_au_into(&mut self.current_au, &mut self.has_vcl, &mut emitted);
+            }
+
+            offset = next_pos;
+            cur_sc_len = next_sc_len;
+        }
+
+        if offset > 0 {
+            self.buf.drain(..offset);
+        }
+
+        // Prevent unbounded memory growth on corrupt streams lacking start codes.
+        if self.buf.len() > self.max_buffer_bytes {
+            self.buf.clear();
+            self.current_au.clear();
+            self.has_vcl = false;
+        }
+
+        emitted
+    }
+
+    /// Flushes any final buffered NALU / Access Unit at EOF.
+    pub fn finish(&mut self) -> Option<Vec<u8>> {
+        let mut emitted = Vec::new();
+        if let Some((first_pos, first_sc_len)) = find_annex_b_start_code(&self.buf, 0)
+            && first_pos + first_sc_len < self.buf.len()
+        {
+            Self::append_nalu_into(
+                &mut self.current_au,
+                &mut self.has_vcl,
+                self.max_buffer_bytes,
+                &self.buf[first_pos..],
+                &mut emitted,
+            );
+        }
+        self.buf.clear();
+        Self::flush_au_into(&mut self.current_au, &mut self.has_vcl, &mut emitted);
+        emitted.into_iter().last()
+    }
+
+    fn append_nalu_into(
+        current_au: &mut Vec<u8>,
+        has_vcl: &mut bool,
+        max_buffer_bytes: usize,
+        nalu: &[u8],
+        emitted: &mut Vec<Vec<u8>>,
+    ) {
+        let Some((pos, sc_len)) = find_annex_b_start_code(nalu, 0) else {
+            return;
+        };
+        let Some(&nal_header) = nalu.get(pos + sc_len) else {
+            return;
+        };
+        if (nal_header & 0x80) != 0 {
+            return;
+        }
+        let nal_type = nal_header & 0x1F;
+
+        if *has_vcl && is_au_boundary_nal(nal_header) {
+            Self::flush_au_into(current_au, has_vcl, emitted);
+        }
+
+        if current_au.len().saturating_add(nalu.len()) > max_buffer_bytes {
+            current_au.clear();
+            *has_vcl = false;
+            return;
+        }
+
+        current_au.extend_from_slice(nalu);
+        if matches!(nal_type, 1..=5) {
+            *has_vcl = true;
+        }
+    }
+
+    fn flush_au_into(current_au: &mut Vec<u8>, has_vcl: &mut bool, emitted: &mut Vec<Vec<u8>>) {
+        if !current_au.is_empty() && *has_vcl {
+            emitted.push(std::mem::take(current_au));
+        } else {
+            current_au.clear();
+        }
+        *has_vcl = false;
+    }
+}
+
+/// Finds the earliest 4-byte (`00 00 00 01`) or 3-byte (`00 00 01`) Annex-B start code at or
+/// after `start`, returning `(offset, start_code_len)`.
+fn find_annex_b_start_code(data: &[u8], start: usize) -> Option<(usize, usize)> {
+    let mut i = start;
+    while i + 3 <= data.len() {
+        if data[i] == 0 && data[i + 1] == 0 {
+            if i + 4 <= data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
+                return Some((i, 4));
+            }
+            if data[i + 2] == 1 {
+                return Some((i, 3));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Returns `true` if a NALU with header `nal_header` begins a new Access Unit when a VCL slice
+/// has already been accumulated in the current Access Unit.
+const fn is_au_boundary_nal(nal_header: u8) -> bool {
+    if (nal_header & 0x80) != 0 {
+        return false;
+    }
+    let nal_type = nal_header & 0x1F;
+    // AUD (9), SPS (7), PPS (8), SEI (6), Prefix (14), Subset SPS (15),
+    // and primary coded VCL slices: non-IDR (1) or IDR (5).
+    matches!(nal_type, 1 | 5 | 6 | 7 | 8 | 9 | 14 | 15)
+}
+
+/// Configuration for optional in-guest `Xvfb + ffmpeg libx264` capture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct H264CaptureConfig {
+    pub xvfb_binary: PathBuf,
+    pub ffmpeg_binary: PathBuf,
+    pub display: String,
+    pub width: u16,
+    pub height: u16,
+    pub framerate: u8,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+impl H264CaptureConfig {
+    pub fn new(width: u16, height: u16) -> Self {
+        Self {
+            xvfb_binary: PathBuf::from("Xvfb"),
+            ffmpeg_binary: PathBuf::from("ffmpeg"),
+            display: DEFAULT_XVFB_DISPLAY.to_owned(),
+            width,
+            height,
+            framerate: DEFAULT_H264_FRAMERATE,
+            uid: DEFAULT_CHROMIUM_UID,
+            gid: DEFAULT_CHROMIUM_GID,
+        }
+    }
+}
+
+/// Locates an executable binary either at an explicit path or by scanning `$PATH`.
+pub fn find_binary_in_path(binary: &Path) -> Option<PathBuf> {
+    let is_exec_file = |p: &Path| {
+        fs::metadata(p)
+            .map(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+            .unwrap_or(false)
+    };
+    if binary.components().count() > 1 {
+        return is_exec_file(binary).then(|| binary.to_path_buf());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(binary);
+        if is_exec_file(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// Returns `true` iff both `Xvfb` and `ffmpeg` executables are present and runnable.
+pub fn is_h264_capture_available(xvfb_binary: &Path, ffmpeg_binary: &Path) -> bool {
+    find_binary_in_path(xvfb_binary).is_some() && find_binary_in_path(ffmpeg_binary).is_some()
+}
+
+/// Builds a privilege-dropped, seccomp-hardened `Xvfb` command (UID/GID 1000, `AF_VSOCK` blocked).
+pub fn build_xvfb_command(cfg: &H264CaptureConfig) -> Result<StdCommand, BrokerError> {
+    if cfg.uid == 0 || cfg.gid == 0 {
+        return Err(BrokerError::GuestConfig(
+            "Xvfb MUST drop privileges to a non-root UID and GID".to_owned(),
+        ));
+    }
+    if cfg.width == 0 || cfg.height == 0 {
+        return Err(BrokerError::GuestConfig(
+            "Xvfb viewport dimensions must be non-zero".to_owned(),
+        ));
+    }
+    validate_x11_display(&cfg.display)?;
+
+    let mut cmd = StdCommand::new(&cfg.xvfb_binary);
+    cmd.args([
+        cfg.display.as_str(),
+        "-screen",
+        "0",
+        &format!("{}x{}x24", cfg.width, cfg.height),
+        "-nolisten",
+        "tcp",
+        "-noreset",
+    ]);
+    cmd.uid(cfg.uid);
+    cmd.gid(cfg.gid);
+    cmd.groups(&[]);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::null());
+    cmd.stderr(Stdio::null());
+    #[allow(unsafe_code)]
+    unsafe {
+        cmd.pre_exec(|| install_chromium_seccomp_filter());
+    }
+    Ok(cmd)
+}
+
+/// Builds the `ffmpeg` libx264 x11grab argument list for zero-latency WRBI v2 H.264 streaming.
+pub fn build_ffmpeg_x11grab_args(cfg: &H264CaptureConfig) -> Result<Vec<String>, BrokerError> {
+    if cfg.width == 0 || cfg.height == 0 {
+        return Err(BrokerError::GuestConfig(
+            "ffmpeg capture dimensions must be non-zero".to_owned(),
+        ));
+    }
+    validate_x11_display(&cfg.display)?;
+    let fps = cfg.framerate.max(1);
+    Ok(vec![
+        "-hide_banner".to_owned(),
+        "-loglevel".to_owned(),
+        "error".to_owned(),
+        "-f".to_owned(),
+        "x11grab".to_owned(),
+        "-framerate".to_owned(),
+        fps.to_string(),
+        "-video_size".to_owned(),
+        format!("{}x{}", cfg.width, cfg.height),
+        "-i".to_owned(),
+        cfg.display.clone(),
+        "-c:v".to_owned(),
+        "libx264".to_owned(),
+        "-profile:v".to_owned(),
+        "baseline".to_owned(),
+        "-preset".to_owned(),
+        "ultrafast".to_owned(),
+        "-tune".to_owned(),
+        "zerolatency".to_owned(),
+        "-pix_fmt".to_owned(),
+        "yuv420p".to_owned(),
+        "-crf".to_owned(),
+        "28".to_owned(),
+        "-maxrate".to_owned(),
+        "2500k".to_owned(),
+        "-bufsize".to_owned(),
+        "5000k".to_owned(),
+        "-g".to_owned(),
+        "48".to_owned(),
+        "-x264-params".to_owned(),
+        "sliced-threads=0".to_owned(),
+        "-f".to_owned(),
+        "h264".to_owned(),
+        "pipe:1".to_owned(),
+    ])
+}
+
+/// Builds a privilege-dropped, seccomp-hardened `ffmpeg` command (UID/GID 1000, `AF_VSOCK` blocked)
+/// streaming raw Annex-B H.264 to `stdout`.
+pub fn build_ffmpeg_command(cfg: &H264CaptureConfig) -> Result<StdCommand, BrokerError> {
+    if cfg.uid == 0 || cfg.gid == 0 {
+        return Err(BrokerError::GuestConfig(
+            "ffmpeg MUST drop privileges to a non-root UID and GID".to_owned(),
+        ));
+    }
+    let args = build_ffmpeg_x11grab_args(cfg)?;
+    let mut cmd = StdCommand::new(&cfg.ffmpeg_binary);
+    cmd.args(args);
+    cmd.uid(cfg.uid);
+    cmd.gid(cfg.gid);
+    cmd.groups(&[]);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::null());
+    #[allow(unsafe_code)]
+    unsafe {
+        cmd.pre_exec(|| install_chromium_seccomp_filter());
+    }
+    Ok(cmd)
+}
+
+/// Accepts one host media connection on `AF_VSOCK` (`VMADDR_CID_ANY`, `port`, default `3130`),
+/// rejecting and dropping any peer whose CID is not `VMADDR_CID_HOST` (`2`).
+pub async fn accept_host_media_vsock(port: u32) -> Result<VsockStream, BrokerError> {
+    let listener = VsockListener::bind(VMADDR_CID_ANY, port)?;
+    let stream = accept_host_vsock_connection(|| listener.accept()).await?;
+    drop(listener);
+    Ok(stream)
+}
+
+/// Reads a raw H.264 Annex-B byte stream (e.g. from `ffmpeg` stdout), splits it into complete
+/// Access Units via [`AnnexBAccessUnitSplitter`], and writes framed [`GuestMediaAuFrame`] packets
+/// to `sink` until EOF or sink disconnect.
+pub async fn serve_h264_stream<R, W>(
+    mut h264_reader: R,
+    mut sink: W,
+    width: u16,
+    height: u16,
+) -> Result<u64, BrokerError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let started = Instant::now();
+    let mut splitter = AnnexBAccessUnitSplitter::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut frames_written = 0u64;
+
+    loop {
+        let n = h264_reader.read(&mut buf).await?;
+        if n == 0 {
+            if let Some(final_au) = splitter.finish() {
+                let ts = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+                let frame = GuestMediaAuFrame {
+                    width,
+                    height,
+                    timestamp_ms: ts,
+                    annex_b: final_au,
+                };
+                write_media_au_frame(&mut sink, &frame).await?;
+                frames_written = frames_written.saturating_add(1);
+            }
+            let _ = sink.flush().await;
+            break;
+        }
+        for au in splitter.push(&buf[..n]) {
+            let ts = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+            let frame = GuestMediaAuFrame {
+                width,
+                height,
+                timestamp_ms: ts,
+                annex_b: au,
+            };
+            if let Err(err) = write_media_au_frame(&mut sink, &frame).await {
+                if let BrokerError::Io(ref io_err) = err
+                    && is_benign_close(io_err)
+                {
+                    return Ok(frames_written);
+                }
+                return Err(err);
+            }
+            frames_written = frames_written.saturating_add(1);
+        }
+    }
+    Ok(frames_written)
+}
+
+fn ensure_dir_mode(dir: &Path, mode: u32) -> Result<(), BrokerError> {
+    fs::create_dir_all(dir)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+
+fn write_file_mode(path: &Path, contents: &[u8], mode: u32) -> Result<(), BrokerError> {
+    fs::write(path, contents)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+    const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0000 | (libc::EPERM as u32);
+
+    #[cfg(target_arch = "x86_64")]
+    const EXPECTED_ARCH: u32 = 0xc000_003e;
+    #[cfg(target_arch = "aarch64")]
+    const EXPECTED_ARCH: u32 = 0xc000_00b7;
+
+    /// Minimal classic-BPF interpreter over `seccomp_data` (`nr`, `arch`, `arg0`).
+    fn eval_seccomp_bpf(prog: &[libc::sock_filter], arch: u32, nr: u32, arg0: u32) -> u32 {
+        const BPF_LD_W_ABS: u16 = 0x00 | 0x00 | 0x20;
+        const BPF_JMP_JEQ_K: u16 = 0x05 | 0x10 | 0x00;
+        const BPF_JMP_JGE_K: u16 = 0x05 | 0x30 | 0x00;
+        const BPF_RET_K: u16 = 0x06 | 0x00;
+
+        let mut acc: u32 = 0;
+        let mut pc: usize = 0;
+        let mut steps: usize = 0;
+
+        while pc < prog.len() {
+            steps += 1;
+            assert!(steps <= prog.len(), "BPF program looped or exceeded bounds");
+            let insn = prog[pc];
+            match insn.code {
+                BPF_LD_W_ABS => {
+                    acc = match insn.k {
+                        0 => nr,
+                        4 => arch,
+                        16 => arg0,
+                        other => panic!("unexpected seccomp_data offset {other}"),
+                    };
+                    pc += 1;
+                }
+                BPF_JMP_JEQ_K => {
+                    let offset = if acc == insn.k { insn.jt } else { insn.jf };
+                    pc = pc + 1 + usize::from(offset);
+                }
+                BPF_JMP_JGE_K => {
+                    let offset = if acc >= insn.k { insn.jt } else { insn.jf };
+                    pc = pc + 1 + usize::from(offset);
+                }
+                BPF_RET_K => return insn.k,
+                other => panic!("unexpected BPF opcode {other:#x} at pc={pc}"),
+            }
+        }
+        panic!("BPF program fell off the end at pc={pc}");
+    }
+
+    #[test]
+    fn chromium_seccomp_bpf_jump_offsets_and_x32_rejection() {
+        let bpf = build_chromium_seccomp_bpf();
+        assert_eq!(bpf.len(), CHROMIUM_SECCOMP_BPF_LEN);
+
+        // Mismatched architecture must be rejected with EPERM.
+        assert_eq!(
+            eval_seccomp_bpf(&bpf, 0x4000_0003, libc::SYS_read as u32, 0),
+            SECCOMP_RET_ERRNO_EPERM
+        );
+
+        // Native denied syscalls must jump cleanly to SECCOMP_RET_ERRNO_EPERM.
+        for denied_nr in [
+            libc::SYS_ptrace,
+            libc::SYS_process_vm_readv,
+            libc::SYS_process_vm_writev,
+            libc::SYS_io_uring_setup,
+            libc::SYS_io_uring_enter,
+            libc::SYS_io_uring_register,
+        ] {
+            assert_eq!(
+                eval_seccomp_bpf(&bpf, EXPECTED_ARCH, denied_nr as u32, 0),
+                SECCOMP_RET_ERRNO_EPERM,
+                "expected native syscall {denied_nr} to be denied"
+            );
+        }
+
+        // socket(AF_VSOCK, ...) denied; socket(AF_INET/AF_UNIX, ...) allowed.
+        assert_eq!(
+            eval_seccomp_bpf(
+                &bpf,
+                EXPECTED_ARCH,
+                libc::SYS_socket as u32,
+                libc::AF_VSOCK as u32
+            ),
+            SECCOMP_RET_ERRNO_EPERM
+        );
+        assert_eq!(
+            eval_seccomp_bpf(
+                &bpf,
+                EXPECTED_ARCH,
+                libc::SYS_socket as u32,
+                libc::AF_INET as u32
+            ),
+            SECCOMP_RET_ALLOW
+        );
+        assert_eq!(
+            eval_seccomp_bpf(
+                &bpf,
+                EXPECTED_ARCH,
+                libc::SYS_socket as u32,
+                libc::AF_UNIX as u32
+            ),
+            SECCOMP_RET_ALLOW
+        );
+
+        // Ordinary native syscalls are allowed.
+        assert_eq!(
+            eval_seccomp_bpf(&bpf, EXPECTED_ARCH, libc::SYS_read as u32, 0),
+            SECCOMP_RET_ALLOW
+        );
+        assert_eq!(
+            eval_seccomp_bpf(&bpf, EXPECTED_ARCH, libc::SYS_getpid as u32, 0),
+            SECCOMP_RET_ALLOW
+        );
+
+        // On x86_64, every x32 ABI syscall (nr >= 0x4000_0000) must be rejected with EPERM.
+        #[cfg(target_arch = "x86_64")]
+        {
+            assert_eq!(
+                eval_seccomp_bpf(&bpf, EXPECTED_ARCH, 0x3fff_ffff, 0),
+                SECCOMP_RET_ALLOW
+            );
+            assert_eq!(
+                eval_seccomp_bpf(&bpf, EXPECTED_ARCH, 0x4000_0000, 0),
+                SECCOMP_RET_ERRNO_EPERM
+            );
+            assert_eq!(
+                eval_seccomp_bpf(&bpf, EXPECTED_ARCH, 0x4000_0000 | (libc::SYS_read as u32), 0),
+                SECCOMP_RET_ERRNO_EPERM
+            );
+            assert_eq!(
+                eval_seccomp_bpf(
+                    &bpf,
+                    EXPECTED_ARCH,
+                    0x4000_0000 | (libc::SYS_socket as u32),
+                    libc::AF_INET as u32
+                ),
+                SECCOMP_RET_ERRNO_EPERM
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn accept_host_vsock_connection_drops_non_host_cids_and_waits_for_host() {
+        struct TrackedStream {
+            cid: u32,
+            dropped: Arc<AtomicUsize>,
+        }
+
+        impl Drop for TrackedStream {
+            fn drop(&mut self) {
+                self.dropped.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let mut incoming: VecDeque<u32> = VecDeque::from([0, 1, 3, VMADDR_CID_ANY, VMADDR_CID_HOST]);
+
+        let accepted = accept_host_vsock_connection(|| {
+            let cid = incoming.pop_front().expect("unexpected extra accept call");
+            let dropped = Arc::clone(&dropped);
+            async move { Ok((TrackedStream { cid, dropped }, cid)) }
+        })
+        .await
+        .expect("should accept host CID connection");
+
+        assert_eq!(accepted.cid, VMADDR_CID_HOST);
+        assert_eq!(
+            dropped.load(Ordering::SeqCst),
+            4,
+            "all four non-host connections must be dropped before accepting VMADDR_CID_HOST"
+        );
+        assert!(incoming.is_empty());
+    }
+
+    #[test]
+    fn annex_b_splitter_groups_sps_pps_idr_and_splits_non_idr_slices() {
+        let sps = [0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xE0, 0x1F];
+        let pps = [0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80];
+        let idr = [0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21];
+        let p1 = [0x00, 0x00, 0x01, 0x41, 0x9A, 0x22, 0x33];
+        let p2 = [0x00, 0x00, 0x00, 0x01, 0x41, 0x9B, 0x44];
+        let aud = [0x00, 0x00, 0x00, 0x01, 0x09, 0x10];
+        let sei = [0x00, 0x00, 0x01, 0x06, 0x05, 0x01, 0xAA];
+        let idr2 = [0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0xFF];
+
+        let mut expected_au0 = Vec::new();
+        expected_au0.extend_from_slice(&sps);
+        expected_au0.extend_from_slice(&pps);
+        expected_au0.extend_from_slice(&idr);
+
+        let mut expected_au3 = Vec::new();
+        expected_au3.extend_from_slice(&aud);
+        expected_au3.extend_from_slice(&sei);
+        expected_au3.extend_from_slice(&sps);
+        expected_au3.extend_from_slice(&pps);
+        expected_au3.extend_from_slice(&idr2);
+
+        let mut full_stream = vec![0xDE, 0xAD]; // leading garbage before first start code
+        full_stream.extend_from_slice(&expected_au0);
+        full_stream.extend_from_slice(&p1);
+        full_stream.extend_from_slice(&p2);
+        full_stream.extend_from_slice(&expected_au3);
+
+        // Single-shot feed
+        let mut splitter = AnnexBAccessUnitSplitter::new();
+        let mut aus = splitter.push(&full_stream);
+        if let Some(last) = splitter.finish() {
+            aus.push(last);
+        }
+        assert_eq!(aus.len(), 4);
+        assert_eq!(aus[0], expected_au0);
+        assert_eq!(aus[1], p1);
+        assert_eq!(aus[2], p2);
+        assert_eq!(aus[3], expected_au3);
+
+        // Byte-by-byte streaming must yield the exact same Access Units
+        let mut byte_splitter = AnnexBAccessUnitSplitter::new();
+        let mut byte_aus = Vec::new();
+        for b in &full_stream {
+            byte_aus.extend(byte_splitter.push(&[*b]));
+        }
+        if let Some(last) = byte_splitter.finish() {
+            byte_aus.push(last);
+        }
+        assert_eq!(byte_aus, aus);
+    }
+
+    #[test]
+    fn annex_b_splitter_enforces_buffer_cap_and_ignores_non_vcl_only_eof() {
+        let mut splitter = AnnexBAccessUnitSplitter::with_max_buffer_bytes(1024);
+        // Only SPS + PPS with no VCL slice must not emit an incomplete AU on finish()
+        assert!(splitter.push(&[0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0xCE]).is_empty());
+        assert!(splitter.finish().is_none());
+
+        // Oversized garbage with a start code gets reset instead of growing unboundedly
+        let mut big = vec![0, 0, 0, 1, 0x65];
+        big.resize(2048, 0xAA);
+        assert!(splitter.push(&big).is_empty());
+        assert!(splitter.finish().is_none());
+    }
+
+    #[tokio::test]
+    async fn media_au_frame_roundtrip_and_serve_h264_stream() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x42, 0xE0, 0x1F]);
+        raw.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80]);
+        raw.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x84]);
+        raw.extend_from_slice(&[0, 0, 0, 1, 0x41, 0x9A, 0x01]);
+
+        let (mut tx, mut rx) = tokio::io::duplex(4096);
+        let writer = tokio::spawn(async move {
+            let count = serve_h264_stream(std::io::Cursor::new(raw), &mut tx, 1280, 720)
+                .await
+                .unwrap();
+            assert_eq!(count, 2);
+        });
+
+        let f1 = read_media_au_frame(&mut rx).await.unwrap().unwrap();
+        assert_eq!(f1.width, 1280);
+        assert_eq!(f1.height, 720);
+        assert_eq!(
+            f1.annex_b,
+            vec![
+                0, 0, 0, 1, 0x67, 0x42, 0xE0, 0x1F, 0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80, 0, 0, 0,
+                1, 0x65, 0x88, 0x84,
+            ]
+        );
+
+        let f2 = read_media_au_frame(&mut rx).await.unwrap().unwrap();
+        assert_eq!(f2.annex_b, vec![0, 0, 0, 1, 0x41, 0x9A, 0x01]);
+        assert!(read_media_au_frame(&mut rx).await.unwrap().is_none());
+        writer.await.unwrap();
+
+        // Reject zero-length and oversized frames
+        let mut bad_zero = std::io::Cursor::new([0u8; 12]);
+        assert!(read_media_au_frame(&mut bad_zero).await.is_err());
+
+        let mut bad_big = [0u8; 12];
+        bad_big[0..4].copy_from_slice(&((MAX_MEDIA_AU_BYTES as u32) + 1).to_be_bytes());
+        assert!(read_media_au_frame(&mut std::io::Cursor::new(bad_big)).await.is_err());
+    }
+
+    #[test]
+    fn h264_capture_command_builders_enforce_flags_and_non_root_uid() {
+        let cfg = H264CaptureConfig::new(1280, 720);
+        let args = build_ffmpeg_x11grab_args(&cfg).unwrap();
+        for required in [
+            "-f",
+            "x11grab",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-tune",
+            "zerolatency",
+            "-pix_fmt",
+            "yuv420p",
+            "-crf",
+            "28",
+            "-maxrate",
+            "2500k",
+            "-bufsize",
+            "5000k",
+            "-g",
+            "48",
+            "h264",
+            "pipe:1",
+        ] {
+            assert!(
+                args.iter().any(|a| a == required),
+                "missing expected ffmpeg arg {required} in {args:?}"
+            );
+        }
+        assert!(build_xvfb_command(&cfg).is_ok());
+        assert!(build_ffmpeg_command(&cfg).is_ok());
+
+        let mut root_cfg = cfg.clone();
+        root_cfg.uid = 0;
+        assert!(build_xvfb_command(&root_cfg).is_err());
+        assert!(build_ffmpeg_command(&root_cfg).is_err());
+
+        let mut bad_display = cfg;
+        bad_display.display = "tcp/evil:99".to_owned();
+        assert!(build_xvfb_command(&bad_display).is_err());
+        assert!(build_ffmpeg_x11grab_args(&bad_display).is_err());
+
+        let mut ch_cfg = ChromiumLaunchConfig::hardened("https://app.internal/");
+        ch_cfg.x11_display = Some(":99".to_owned());
+        let spec = build_chromium_launch_spec(&ch_cfg).unwrap();
+        assert_eq!(spec.x11_display.as_deref(), Some(":99"));
+        assert!(!spec.args.iter().any(|a| a == "--headless=new"));
+        assert!(spec.args.iter().any(|a| a == "--remote-debugging-pipe"));
+        assert!(spec.args.iter().any(|a| a == "--window-position=0,0"));
+    }
+}

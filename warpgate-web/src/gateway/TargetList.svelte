@@ -6,6 +6,7 @@
         faArrowRight,
         faDesktop,
         faEllipsisV,
+        faGlobe,
         faTerminal,
     } from '@fortawesome/free-solid-svg-icons'
     import {
@@ -58,7 +59,11 @@
         serverInfo,
         setOpenTargetsInNewTab,
     } from './lib/store'
-    import { openWebDesktopSession, openWebSshSession } from './lib/webSessions'
+    import {
+        openWebDesktopSession,
+        openWebRbiSession,
+        openWebSshSession,
+    } from './lib/webSessions'
 
     interface TargetListError {
         kind: 'session-expired' | 'sso-required' | 'pdp-unavailable'
@@ -159,6 +164,8 @@
             target.kind === TargetKind.Rdp
         ) {
             return `/@warpgate/#/web-desktop/start/${target.id}`
+        } else if (target.kind === TargetKind.RemoteBrowser) {
+            return `/@warpgate/#/web-rbi/start/${target.id}`
         }
     }
 
@@ -215,6 +222,15 @@
             } else {
                 return {
                     action: () => openWebDesktopSession(target.id),
+                    kind: 'open',
+                }
+            }
+        } else if (target.kind === TargetKind.RemoteBrowser) {
+            if (!webClientsEnabled) {
+                return instructions()
+            } else {
+                return {
+                    action: () => openWebRbiSession(target.id),
                     kind: 'open',
                 }
             }
@@ -315,6 +331,10 @@
                 <Fa icon={faDesktop} fw />
                 Open desktop
             {/if}
+            {#if target.kind === TargetKind.RemoteBrowser}
+                <Fa icon={faGlobe} fw />
+                Open remote browser
+            {/if}
         {/if}
     </div>
 {/snippet}
@@ -361,6 +381,17 @@
                     }}
                 >
                     Web desktop
+                </DropdownItem>
+            {/if}
+            {#if target.kind === TargetKind.RemoteBrowser && webClientsEnabled}
+                <DropdownItem
+                    onclick={e => {
+                        openWebRbiSession(target.id)
+                        e.preventDefault()
+                        e.stopPropagation()
+                    }}
+                >
+                    Open remote browser
                 </DropdownItem>
             {/if}
             <DropdownItem
@@ -558,6 +589,17 @@
             >
                 <Fa icon={faTerminal} />
                 Web terminal
+            </Button>
+        {/if}
+        {#if instructionsTarget?.kind === TargetKind.RemoteBrowser && webClientsEnabled}
+            {@const rbiTarget = instructionsTarget}
+            <Button
+                color="primary"
+                class="d-flex align-items-center justify-content-center gap-2 modal-button"
+                onclick={() => openWebRbiSession(rbiTarget.id)}
+            >
+                <Fa icon={faGlobe} />
+                Open remote browser
             </Button>
         {/if}
         <Button

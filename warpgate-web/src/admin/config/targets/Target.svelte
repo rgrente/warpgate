@@ -39,6 +39,7 @@
     import { serverInfo } from 'gateway/lib/store'
     import {
         openWebDesktopSession,
+        openWebRbiSession,
         openWebSshSession,
     } from 'gateway/lib/webSessions'
     import { replace } from 'svelte-spa-router'
@@ -47,6 +48,7 @@
     import TargetKubernetesOptions from './kubernetes/Options.svelte'
     import ProtocolDocs from './ProtocolDocs.svelte'
     import TargetRdpOptions from './rdp/Options.svelte'
+    import TargetRemoteBrowserOptions from './remote_browser/Options.svelte'
     import TargetSshOptions from './ssh/Options.svelte'
     import TargetVncOptions from './vnc/Options.svelte'
 
@@ -121,6 +123,8 @@
         try {
             if (target.options.kind === 'Ssh') {
                 await openWebSshSession(target.id)
+            } else if (target.options.kind === 'RemoteBrowser') {
+                await openWebRbiSession(target.id)
             } else {
                 await openWebDesktopSession(target.id)
             }
@@ -229,6 +233,9 @@
                             {/if}
                             {#if target.options.kind === 'Kubernetes'}
                                 Kubernetes target
+                            {/if}
+                            {#if target.options.kind === 'RemoteBrowser'}
+                                Remote browser target
                             {/if}
                         </div>
                         <ManagedObjectStatus
@@ -457,6 +464,14 @@
 
                         {#if target.options.kind === 'Kubernetes'}
                             <TargetKubernetesOptions
+                                id={target.id}
+                                name={target.name}
+                                bind:options={target.options}
+                            />
+                        {/if}
+
+                        {#if target.options.kind === 'RemoteBrowser'}
+                            <TargetRemoteBrowserOptions
                                 id={target.id}
                                 name={target.name}
                                 bind:options={target.options}
@@ -731,7 +746,8 @@
             target &&
             (target.options.kind === 'Ssh' ||
                 target.options.kind === 'Rdp' ||
-                target.options.kind === 'Vnc')}
+                target.options.kind === 'Vnc' ||
+                target.options.kind === 'RemoteBrowser')}
             <AsyncButton color="secondary" click={connect}>
                 Connect
             </AsyncButton>

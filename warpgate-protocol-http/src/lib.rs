@@ -45,6 +45,8 @@ use warpgate_common_http::{
 };
 use warpgate_core::{ProtocolServer, Services};
 use warpgate_db_entities::Parameters::RecordingsStorageConfig;
+use warpgate_rbi::RbiClientManager;
+use warpgate_rbi::api::ws_handler as rbi_web_client_ws_handler;
 use warpgate_tls::TlsCertificateAndPrivateKey;
 use warpgate_web::Assets;
 use warpgate_web_desktop::WebDesktopClientManager;
@@ -74,6 +76,221 @@ impl HTTPProtocolServer {
             services: services.clone(),
         }
     }
+
+    /// Builds the full Poem HTTP application router wired to `services` and an explicit
+    /// [`RbiClientManager`], sharing the exact route and middleware stack used by
+    /// [`ProtocolServer::bind`].
+    pub async fn build_app_with_rbi_manager(
+        services: &Services,
+        web_rbi_manager: Arc<RbiClientManager>,
+    ) -> impl Endpoint<Output = poem::Response> + use<> {
+        let session_storage = SharedSessionStorage::new(services.db.clone());
+        let session_store = SessionStore::new();
+        let cookie_max_age = {
+            let config = services.config.lock().await;
+            config.store.http.cookie_max_age
+        };
+        build_http_app_inner(
+            services.clone(),
+            web_rbi_manager,
+            session_storage,
+            session_store,
+            None,
+            cookie_max_age,
+        )
+        .await
+    }
+}
+
+async fn build_http_app_inner(
+    services: Services,
+    web_rbi_manager: Arc<RbiClientManager>,
+    session_storage: SharedSessionStorage,
+    session_store: Arc<Mutex<SessionStore>>,
+    base_cookie_domain: Option<String>,
+    cookie_max_age: std::time::Duration,
+) -> impl Endpoint<Output = poem::Response> + use<> {
+    let http_client_cache = HttpClientCache::new(std::time::Duration::MAX);
+
+    let cache_bust = || {
+        SetHeader::new().overriding(
+            http::header::CACHE_CONTROL,
+            HeaderValue::from_static("must-revalidate,no-cache,no-store"),
+        )
+    };
+
+    let cache_static = || {
+        SetHeader::new().overriding(
+            http::header::CACHE_CONTROL,
+            HeaderValue::from_static("max-age=86400"),
+        )
+    };
+
+    // /@warpgate/ routes
+    let web_ssh_manager = Arc::new(WebSshClientManager::new());
+    let web_desktop_manager = Arc::new(WebDesktopClientManager::new());
+    let at_warpgate_endpoints = || {
+        let services = services.clone();
+        let web_ssh_manager = web_ssh_manager.clone();
+        let web_desktop_manager = web_desktop_manager.clone();
+        let web_rbi_manager = web_rbi_manager.clone();
+        let api_service = {
+            OpenApiService::new(crate::api::get(), "Warpgate user API", warpgate_version())
+                .server("/@warpgate/api")
+        };
+        let openapi_ui_route = api_service.stoplight_elements();
+        let openapi_spec_route = api_service.spec_endpoint();
+        let admin_api_app = admin_api_app().into_endpoint();
+
+        Route::new()
+            .nest(
+                "/api/playground",
+                openapi_ui_route.with(SetHeader::new().overriding(
+                    http::header::CONTENT_SECURITY_POLICY,
+                    WARPGATE_PLAYGROUND_CSP,
+                )),
+            )
+            .nest("/api", api_service.with(cache_bust()))
+            .nest("/api/openapi.json", openapi_spec_route)
+            .nest_no_strip(
+                "/assets",
+                EmbeddedFilesEndpoint::<Assets>::new().with(cache_static()),
+            )
+            .nest(
+                ADMIN_API_MOUNT,
+                endpoint_auth(admin_api_app).with(cache_bust()),
+            )
+            .at(
+                // Served unauthenticated like the gateway shell: the admin API is
+                // auth-gated, and the SPA redirects to login client-side so the login
+                // `next` can include its hash route (a server redirect can't see it).
+                "/admin",
+                EmbeddedFileEndpoint::<Assets>::new("src/admin/index.html")
+                    .with(cache_bust())
+                    .around(move |ep, req| async move {
+                        // The recording player fetches S3-backed recordings directly
+                        // via presigned URLs, so the bucket origin must be allow-listed
+                        // in this document's CSP.
+                        let origin = match Data::<&UnauthenticatedRequestContext>::from_request_without_body(&req).await {
+                            Ok(ctx) => recordings_storage_browser_origin(ctx.0).await,
+                            Err(_) => None,
+                        };
+                        let mut resp = ep.call(req).await?.into_response();
+                        let csp = warpgate_csp_with_connect_src(origin.as_deref());
+                        if let Ok(value) = HeaderValue::from_str(&csp) {
+                            resp.headers_mut()
+                                .insert(http::header::CONTENT_SECURITY_POLICY, value);
+                        }
+                        Ok(resp)
+                    }),
+            )
+            .at("/api/logo", poem::get(api::logo::api_get_logo))
+            .at(
+                api::gitops_webhook::PATH,
+                poem::post(api::gitops_webhook::api_post_gitops_webhook),
+            )
+            .at(
+                "/api/auth/web-auth-requests/stream",
+                endpoint_auth(api::auth::api_get_web_auth_requests_stream),
+            )
+            .at(
+                "/api/web-ssh/sessions/:session_id/stream",
+                endpoint_auth(forward_ws_to_session_owner(ssh_web_client_ws_handler)),
+            )
+            .at(
+                "/api/web-desktop/sessions/:session_id/stream",
+                endpoint_auth(forward_ws_to_session_owner(desktop_web_client_ws_handler)),
+            )
+            .at(
+                "/api/web-rbi/sessions/:session_id/stream",
+                endpoint_auth(forward_ws_to_session_owner(rbi_web_client_ws_handler)),
+            )
+            .at(
+                "",
+                EmbeddedFileEndpoint::<Assets>::new("src/gateway/index.html")
+                    .with(cache_bust())
+                    // #/authorize-terminal hands its token to a client
+                    // listening on the loopback address.
+                    .with(SetHeader::new().overriding(
+                        http::header::CONTENT_SECURITY_POLICY,
+                        warpgate_csp_with_connect_src(Some("http://127.0.0.1:*")),
+                    )),
+            )
+            .around(limit_request_body)
+            .around({
+                let services = services;
+                move |ep, req| {
+                    let services = services.clone();
+                    async move {
+                        let method = req.method().clone();
+                        let url = req.original_uri().clone();
+                        let client_ip = get_client_ip(&req, &services).await;
+
+                        let response = ep.call(req).await.inspect_err(|e| {
+                            log_request_error(&method, &url, client_ip.as_deref(), e);
+                        })?;
+
+                        log_request_result(
+                            &method,
+                            &url,
+                            client_ip.as_deref(),
+                            response.status(),
+                        );
+                        Ok(response)
+                    }
+                }
+            })
+            .data(web_ssh_manager)
+            .data(web_desktop_manager)
+            .data(web_rbi_manager)
+            .with(SecurityHeadersMiddleware)
+    };
+
+    Route::new()
+        .nest("/@warpgate", at_warpgate_endpoints())
+        .nest("/_warpgate", at_warpgate_endpoints())
+        .nest_no_strip(
+            "/",
+            page_auth(catchall::catchall_endpoint).around(render_errors),
+        )
+        .around(inject_request_authorization)
+        .around(move |ep, req| async move {
+            let ctx = Data::<&UnauthenticatedRequestContext>::from_request_without_body(&req)
+                .await?
+                .clone();
+            let sm = Data::<&Arc<Mutex<SessionStore>>>::from_request_without_body(&req)
+                .await?
+                .clone();
+
+            let req = { sm.lock().await.process_request(req).await? };
+            // The user joins in `inject_request_authorization`, which can
+            // still reject the cookie
+            let session_id = <&Session>::from_request_without_body(&req)
+                .await?
+                .get_session_id();
+            let span = span_for_request(&req, ctx.services(), session_id, None).await;
+
+            ep.call(req).instrument(span).await
+        })
+        .with(
+            SetHeader::new()
+                .overriding(http::header::STRICT_TRANSPORT_SECURITY, "max-age=31536000"),
+        )
+        .with(TicketMiddleware::new())
+        .with(ServerSession::new(
+            crate::common::session_cookie_config().max_age(cookie_max_age),
+            session_storage.clone(),
+        ))
+        .with(CookieHostMiddleware::new(base_cookie_domain))
+        .with(cluster_peer_extension())
+        .with(tls_connection_info_extension())
+        .data(UnauthenticatedRequestContext::new(services).await)
+        .data(http_client_cache)
+        .data(session_store)
+        .data(session_storage)
+        // Outermost on purpose: session loading and header parsing run
+        // before routing and fail the same way a handler does.
+        .around(render_errors)
 }
 
 /// The object storage origin to allow-list in the admin document CSP, or `None` when
@@ -118,21 +335,6 @@ impl ProtocolServer for HTTPProtocolServer {
 
         let session_storage = SharedSessionStorage::new(self.services.db.clone());
         let session_store = SessionStore::new();
-        let http_client_cache = HttpClientCache::new(std::time::Duration::MAX);
-
-        let cache_bust = || {
-            SetHeader::new().overriding(
-                http::header::CACHE_CONTROL,
-                HeaderValue::from_static("must-revalidate,no-cache,no-store"),
-            )
-        };
-
-        let cache_static = || {
-            SetHeader::new().overriding(
-                http::header::CACHE_CONTROL,
-                HeaderValue::from_static("max-age=86400"),
-            )
-        };
 
         let (cookie_max_age, session_max_age) = {
             let config = self.services.config.lock().await;
@@ -184,165 +386,16 @@ impl ProtocolServer for HTTPProtocolServer {
             }
         };
 
-        // /@warpgate/ routes
-        let web_ssh_manager = Arc::new(WebSshClientManager::new());
-        let web_desktop_manager = Arc::new(WebDesktopClientManager::new());
-        let at_warpgate_endpoints = || {
-            let services = self.services.clone();
-            let web_ssh_manager = web_ssh_manager.clone();
-            let web_desktop_manager = web_desktop_manager.clone();
-            let api_service = {
-                OpenApiService::new(crate::api::get(), "Warpgate user API", warpgate_version())
-                    .server("/@warpgate/api")
-            };
-            let openapi_ui_route = api_service.stoplight_elements();
-            let openapi_spec_route = api_service.spec_endpoint();
-            let admin_api_app = admin_api_app().into_endpoint();
-
-            Route::new()
-                .nest(
-                    "/api/playground",
-                    openapi_ui_route.with(SetHeader::new().overriding(
-                        http::header::CONTENT_SECURITY_POLICY,
-                        WARPGATE_PLAYGROUND_CSP,
-                    )),
-                )
-                .nest("/api", api_service.with(cache_bust()))
-                .nest("/api/openapi.json", openapi_spec_route)
-                .nest_no_strip(
-                    "/assets",
-                    EmbeddedFilesEndpoint::<Assets>::new().with(cache_static()),
-                )
-                .nest(
-                    ADMIN_API_MOUNT,
-                    endpoint_auth(admin_api_app).with(cache_bust()),
-                )
-                .at(
-                    // Served unauthenticated like the gateway shell: the admin API is
-                    // auth-gated, and the SPA redirects to login client-side so the login
-                    // `next` can include its hash route (a server redirect can't see it).
-                    "/admin",
-                    EmbeddedFileEndpoint::<Assets>::new("src/admin/index.html")
-                        .with(cache_bust())
-                        .around(move |ep, req| async move {
-                            // The recording player fetches S3-backed recordings directly
-                            // via presigned URLs, so the bucket origin must be allow-listed
-                            // in this document's CSP.
-                            let origin = match Data::<&UnauthenticatedRequestContext>::from_request_without_body(&req).await {
-                                Ok(ctx) => recordings_storage_browser_origin(ctx.0).await,
-                                Err(_) => None,
-                            };
-                            let mut resp = ep.call(req).await?.into_response();
-                            let csp = warpgate_csp_with_connect_src(origin.as_deref());
-                            if let Ok(value) = HeaderValue::from_str(&csp) {
-                                resp.headers_mut()
-                                    .insert(http::header::CONTENT_SECURITY_POLICY, value);
-                            }
-                            Ok(resp)
-                        }),
-                )
-                .at("/api/logo", poem::get(api::logo::api_get_logo))
-                .at(
-                    api::gitops_webhook::PATH,
-                    poem::post(api::gitops_webhook::api_post_gitops_webhook),
-                )
-                .at(
-                    "/api/auth/web-auth-requests/stream",
-                    endpoint_auth(api::auth::api_get_web_auth_requests_stream),
-                )
-                .at(
-                    "/api/web-ssh/sessions/:session_id/stream",
-                    endpoint_auth(forward_ws_to_session_owner(ssh_web_client_ws_handler)),
-                )
-                .at(
-                    "/api/web-desktop/sessions/:session_id/stream",
-                    endpoint_auth(forward_ws_to_session_owner(desktop_web_client_ws_handler)),
-                )
-                .at(
-                    "",
-                    EmbeddedFileEndpoint::<Assets>::new("src/gateway/index.html")
-                        .with(cache_bust())
-                        // #/authorize-terminal hands its token to a client
-                        // listening on the loopback address.
-                        .with(SetHeader::new().overriding(
-                            http::header::CONTENT_SECURITY_POLICY,
-                            warpgate_csp_with_connect_src(Some("http://127.0.0.1:*")),
-                        )),
-                )
-                .around(limit_request_body)
-                .around({
-                    let services = services;
-                    move |ep, req| {
-                        let services = services.clone();
-                        async move {
-                            let method = req.method().clone();
-                            let url = req.original_uri().clone();
-                            let client_ip = get_client_ip(&req, &services).await;
-
-                            let response = ep.call(req).await.inspect_err(|e| {
-                                log_request_error(&method, &url, client_ip.as_deref(), e);
-                            })?;
-
-                            log_request_result(
-                                &method,
-                                &url,
-                                client_ip.as_deref(),
-                                response.status(),
-                            );
-                            Ok(response)
-                        }
-                    }
-                })
-                .data(web_ssh_manager)
-                .data(web_desktop_manager)
-                .with(SecurityHeadersMiddleware)
-        };
-
-        let app = Route::new()
-            .nest("/@warpgate", at_warpgate_endpoints())
-            .nest("/_warpgate", at_warpgate_endpoints())
-            .nest_no_strip(
-                "/",
-                page_auth(catchall::catchall_endpoint).around(render_errors),
-            )
-            .around(inject_request_authorization)
-            .around(move |ep, req| async move {
-                let ctx = Data::<&UnauthenticatedRequestContext>::from_request_without_body(&req)
-                    .await?
-                    .clone();
-                let sm = Data::<&Arc<Mutex<SessionStore>>>::from_request_without_body(&req)
-                    .await?
-                    .clone();
-
-                let req = { sm.lock().await.process_request(req).await? };
-                // The user joins in `inject_request_authorization`, which can
-                // still reject the cookie
-                let session_id = <&Session>::from_request_without_body(&req)
-                    .await?
-                    .get_session_id();
-                let span = span_for_request(&req, ctx.services(), session_id, None).await;
-
-                ep.call(req).instrument(span).await
-            })
-            .with(
-                SetHeader::new()
-                    .overriding(http::header::STRICT_TRANSPORT_SECURITY, "max-age=31536000"),
-            )
-            .with(TicketMiddleware::new())
-            .with(ServerSession::new(
-                crate::common::session_cookie_config().max_age(cookie_max_age),
-                session_storage.clone(),
-            ))
-            .with(CookieHostMiddleware::new(base_cookie_domain))
-            .with(cluster_peer_extension())
-            .with(tls_connection_info_extension())
-            .data(UnauthenticatedRequestContext::new(self.services.clone()).await)
-            .data(http_client_cache.clone())
-            .data(session_store.clone())
-            .data(session_storage.clone())
-            // Outermost on purpose: session loading and header parsing run
-            // before routing and fail the same way a handler does.
-            .around(render_errors);
+        let web_rbi_manager = Arc::new(RbiClientManager::from_env());
+        let app = build_http_app_inner(
+            self.services.clone(),
+            web_rbi_manager,
+            session_storage.clone(),
+            session_store.clone(),
+            base_cookie_domain,
+            cookie_max_age,
+        )
+        .await;
 
         tokio::spawn(async move {
             loop {

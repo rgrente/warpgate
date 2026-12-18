@@ -29,6 +29,7 @@ const ADDRESS: { [K in TargetKindName]: (_: OptionsOf<K>) => string } = {
     Kubernetes: o => o.clusterUrl,
     Rdp: hostPort,
     Vnc: hostPort,
+    RemoteBrowser: o => o.url,
 }
 
 export function targetAddress(options: TargetOptions): string {

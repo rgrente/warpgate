@@ -11,7 +11,7 @@ use warpgate_common::{ProviderId, Target, TargetOptions};
 use crate::TargetGroup;
 
 #[derive(Debug, PartialEq, Eq, Serialize, Clone, Copy, Enum, EnumIter, DeriveActiveEnum)]
-#[sea_orm(rs_type = "String", db_type = "String(StringLen::N(16))")]
+#[sea_orm(rs_type = "String", db_type = "String(StringLen::N(32))")]
 pub enum TargetKind {
     #[sea_orm(string_value = "http")]
     Http,
@@ -27,6 +27,8 @@ pub enum TargetKind {
     Vnc,
     #[sea_orm(string_value = "rdp")]
     Rdp,
+    #[sea_orm(string_value = "remote_browser")]
+    RemoteBrowser,
 }
 
 impl From<&TargetOptions> for TargetKind {
@@ -39,6 +41,7 @@ impl From<&TargetOptions> for TargetKind {
             TargetOptions::Ssh(_) => Self::Ssh,
             TargetOptions::Vnc(_) => Self::Vnc,
             TargetOptions::Rdp(_) => Self::Rdp,
+            TargetOptions::RemoteBrowser(_) => Self::RemoteBrowser,
         }
     }
 }

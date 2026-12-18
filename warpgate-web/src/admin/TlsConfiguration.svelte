@@ -18,15 +18,18 @@
         // The target protocol. Only for target connections, which honour
         // Tls.cryptoLevel and Tls.ca
         protocol?: PostQuantumTargetProtocol
+        allowCustomCa?: boolean
     }
 
     let {
         value = $bindable(),
         class: className = '',
         protocol,
+        allowCustomCa,
     }: Props = $props()
 
     let caModalOpen = $state(false)
+    let customCaEnabled = $derived(allowCustomCa ?? Boolean(protocol))
 </script>
 
 <div class="wrapper-container">
@@ -73,7 +76,7 @@
                 {/if}
             {/snippet}
             <Button
-                class="d-flex align-items-center justify-content-center gap-2 mb-3 {protocol &&
+                class="d-flex align-items-center justify-content-center gap-2 mb-3 {customCaEnabled &&
                 value.verify
                     ? ''
                     : 'invisible'}"
@@ -100,8 +103,10 @@
     </div>
 </div>
 
-{#if protocol}
+{#if customCaEnabled}
     <TlsCaModal bind:isOpen={caModalOpen} bind:value={value.ca} />
+{/if}
+{#if protocol}
     <PostQuantumOverride {protocol} />
 {/if}
 

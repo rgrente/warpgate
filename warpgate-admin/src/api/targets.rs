@@ -96,6 +96,15 @@ impl ListApi {
             Err(err @ ResourceError::InvalidTlsCa(_)) => Ok(CreateTargetResponse::BadRequest(
                 invalid_field("options.tls.ca", &err.to_string()),
             )),
+            Err(err @ ResourceError::InvalidTargetUrl(_)) => Ok(CreateTargetResponse::BadRequest(
+                invalid_field("options.url", &err.to_string()),
+            )),
+            Err(err @ ResourceError::InvalidAllowedOrigin(_)) => {
+                Ok(CreateTargetResponse::BadRequest(invalid_field(
+                    "options.allowed_origins",
+                    &err.to_string(),
+                )))
+            }
             Err(err) => Err(err.into()),
         }
     }
@@ -212,6 +221,18 @@ impl DetailApi {
                     &err.to_string(),
                 )));
             }
+            Err(err @ ResourceError::InvalidTargetUrl(_)) => {
+                return Ok(UpdateTargetResponse::BadRequest(invalid_field(
+                    "options.url",
+                    &err.to_string(),
+                )));
+            }
+            Err(err @ ResourceError::InvalidAllowedOrigin(_)) => {
+                return Ok(UpdateTargetResponse::BadRequest(invalid_field(
+                    "options.allowed_origins",
+                    &err.to_string(),
+                )));
+            }
             Err(ResourceError::NotFound) => return Ok(UpdateTargetResponse::NotFound),
             Err(err @ ResourceError::OwnedBy(_)) => {
                 return Ok(UpdateTargetResponse::Conflict(Json(err.to_string())));
@@ -224,6 +245,10 @@ impl DetailApi {
             &services.state,
         )
         .await?;
+
+        if target.kind == Target::TargetKind::RemoteBrowser {
+            services.close_sessions_for_target(target.id).await?;
+        }
 
         Ok(UpdateTargetResponse::Ok(Json(
             target.try_into().map_err(WarpgateError::from)?,
@@ -245,8 +270,12 @@ impl DetailApi {
         let services = admin.services();
         match store::delete(&services.db, Actor::Admin, id.0).await {
             Ok((target, admitted)) => {
-                audited(&admin, target).await;
+                let target = audited(&admin, target).await;
                 services.close_admitted_sessions(admitted).await?;
+                if target.kind == Target::TargetKind::RemoteBrowser {
+                    services.close_sessions_for_target(target.id).await?;
+                }
+                services.close_sessions_without_role_access().await?;
                 Ok(DeleteTargetResponse::Deleted)
             }
             Err(ResourceError::NotFound) => Ok(DeleteTargetResponse::NotFound),
@@ -396,6 +425,10 @@ impl RolesApi {
         match store::remove_role(&admin.services().db, Actor::Admin, id.0, role_id.0).await {
             Ok(change) => {
                 change.audit(admin.changed_by());
+                admin
+                    .services()
+                    .close_sessions_without_role_access()
+                    .await?;
                 Ok(DeleteTargetRoleResponse::Deleted)
             }
             Err(ResourceError::NotFound) => Ok(DeleteTargetRoleResponse::NotFound),

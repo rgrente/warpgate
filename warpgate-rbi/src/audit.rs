@@ -1,0 +1,239 @@
+use crate::policy::SessionMetadata;
+use crate::protocol::TransferChannel;
+
+const MAX_LOGGED_HOST_LEN: usize = 255;
+
+/// Machine-readable reason why an active RBI session was revoked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionRevokeReason {
+    AdminRevoked,
+    TargetChangedOrDeleted,
+    MaxDurationExceeded,
+    IdleTimeoutExceeded,
+}
+
+impl SessionRevokeReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AdminRevoked => "admin_revoked",
+            Self::TargetChangedOrDeleted => "target_changed_or_deleted",
+            Self::MaxDurationExceeded => "max_duration_exceeded",
+            Self::IdleTimeoutExceeded => "idle_timeout_exceeded",
+        }
+    }
+}
+
+/// Machine-readable reason why an RBI session closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionCloseReason {
+    UserDisconnected,
+    Revoked,
+    MaxDurationExceeded,
+    IdleTimeoutExceeded,
+    BackendClosed,
+    Error,
+}
+
+impl SessionCloseReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UserDisconnected => "user_disconnected",
+            Self::Revoked => "revoked",
+            Self::MaxDurationExceeded => "max_duration_exceeded",
+            Self::IdleTimeoutExceeded => "idle_timeout_exceeded",
+            Self::BackendClosed => "backend_closed",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Machine-readable reason why an RBI egress request was blocked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EgressBlockReason {
+    OriginNotAllowed,
+    InvalidRequest,
+    DnsResolutionFailed,
+    ForbiddenIpLoopback,
+    ForbiddenIpLinkLocal,
+    ForbiddenIpUnspecified,
+    ForbiddenIpNat64,
+    ForbiddenIpMulticast,
+    ForbiddenIpHostManagement,
+    PrivateEgressDisabled,
+    TlsNotDetected,
+    TlsSniMissing,
+    TlsSniMismatch,
+    TlsEncryptedClientHelloForbidden,
+    TlsPeekTimeout,
+    TlsClientHelloTooLarge,
+}
+
+impl EgressBlockReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OriginNotAllowed => "origin_not_allowed",
+            Self::InvalidRequest => "invalid_request",
+            Self::DnsResolutionFailed => "dns_resolution_failed",
+            Self::ForbiddenIpLoopback => "forbidden_ip_loopback",
+            Self::ForbiddenIpLinkLocal => "forbidden_ip_link_local",
+            Self::ForbiddenIpUnspecified => "forbidden_ip_unspecified",
+            Self::ForbiddenIpNat64 => "forbidden_ip_nat64",
+            Self::ForbiddenIpMulticast => "forbidden_ip_multicast",
+            Self::ForbiddenIpHostManagement => "forbidden_ip_host_management",
+            Self::PrivateEgressDisabled => "private_egress_disabled",
+            Self::TlsNotDetected => "tls_not_detected",
+            Self::TlsSniMissing => "tls_sni_missing",
+            Self::TlsSniMismatch => "tls_sni_mismatch",
+            Self::TlsEncryptedClientHelloForbidden => "tls_ech_forbidden",
+            Self::TlsPeekTimeout => "tls_peek_timeout",
+            Self::TlsClientHelloTooLarge => "tls_client_hello_too_large",
+        }
+    }
+}
+
+/// Sanitizes an arbitrary host/URL-like string into a secret-free destination host label.
+///
+/// Strips scheme, userinfo (`user:pass@`), path, query string, fragment, and control/whitespace
+/// characters so credentials, tokens, cookies, and URL parameters are never written to audit logs.
+pub fn sanitize_destination_host(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "<unknown>".to_owned();
+    }
+
+    // Strip any scheme prefix.
+    let without_scheme = trimmed
+        .split_once("://")
+        .map_or(trimmed, |(_, rest)| rest);
+
+    // Strip path, query, and fragment first.
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+
+    // Strip any userinfo (`user:pass@`).
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, after)| after);
+
+    // Strip port while preserving bracketed IPv6 literals.
+    let host_only = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or_default()
+    } else if host_port.matches(':').count() == 1 {
+        host_port.split(':').next().unwrap_or_default()
+    } else {
+        host_port
+    };
+
+    let sanitized: String = host_only
+        .chars()
+        .filter(|c| c.is_ascii_graphic() && !matches!(c, '@' | '/' | '?' | '#' | '\\'))
+        .take(MAX_LOGGED_HOST_LEN)
+        .collect();
+
+    if sanitized.is_empty() {
+        "<invalid>".to_owned()
+    } else {
+        sanitized.to_ascii_lowercase()
+    }
+}
+
+/// Emits a secret-free structured audit event when an RBI egress connection/request is blocked.
+///
+/// Strictly excludes URL paths, query strings, credentials, cookies, and payloads.
+pub fn emit_egress_blocked(
+    session: &SessionMetadata,
+    destination_host: &str,
+    reason: EgressBlockReason,
+) {
+    let safe_host = sanitize_destination_host(destination_host);
+    tracing::info!(
+        target: "audit",
+        _type = "rbi_egress_blocked",
+        event = "rbi_egress_blocked",
+        session_id = %session.session_id,
+        user_id = %session.user_id,
+        target_id = %session.target_id,
+        target_name = %session.target_name,
+        destination_host = %safe_host,
+        reason = reason.as_str(),
+        "RBI egress request blocked"
+    );
+}
+
+/// Emits a secret-free structured audit event when an RBI data transfer attempt is blocked.
+///
+/// Strictly excludes filenames, file contents, clipboard text, URLs, queries, and cookies.
+pub fn emit_transfer_blocked(
+    session: &SessionMetadata,
+    channel: TransferChannel,
+    reason: &'static str,
+) {
+    tracing::info!(
+        target: "audit",
+        _type = "rbi_transfer_blocked",
+        event = "rbi_transfer_blocked",
+        session_id = %session.session_id,
+        user_id = %session.user_id,
+        target_id = %session.target_id,
+        target_name = %session.target_name,
+        channel = channel.as_str(),
+        reason = reason,
+        "RBI transfer blocked by policy"
+    );
+}
+
+/// Emits a secret-free structured audit event when an RBI session is admitted.
+///
+/// Sanitizes `target_url` down to a destination host label only (stripping credentials, paths,
+/// query strings, and fragments).
+pub fn emit_session_admitted(session: &SessionMetadata, target_url: &str) {
+    let safe_host = sanitize_destination_host(target_url);
+    tracing::info!(
+        target: "audit",
+        _type = "rbi_session_admitted",
+        event = "rbi_session_admitted",
+        session_id = %session.session_id,
+        user_id = %session.user_id,
+        target_id = %session.target_id,
+        target_name = %session.target_name,
+        destination_host = %safe_host,
+        "RBI session admitted"
+    );
+}
+
+/// Emits a secret-free structured audit event when an active RBI session is revoked or expires.
+pub fn emit_session_revoked(session: &SessionMetadata, reason: SessionRevokeReason) {
+    tracing::info!(
+        target: "audit",
+        _type = "rbi_session_revoked",
+        event = "rbi_session_revoked",
+        session_id = %session.session_id,
+        user_id = %session.user_id,
+        target_id = %session.target_id,
+        target_name = %session.target_name,
+        reason = reason.as_str(),
+        "RBI session revoked"
+    );
+}
+
+/// Emits a secret-free structured audit event when an RBI session closes.
+pub fn emit_session_closed(
+    session: &SessionMetadata,
+    reason: SessionCloseReason,
+    duration_seconds: u64,
+) {
+    tracing::info!(
+        target: "audit",
+        _type = "rbi_session_closed",
+        event = "rbi_session_closed",
+        session_id = %session.session_id,
+        user_id = %session.user_id,
+        target_id = %session.target_id,
+        target_name = %session.target_name,
+        reason = reason.as_str(),
+        duration_seconds = duration_seconds,
+        "RBI session closed"
+    );
+}

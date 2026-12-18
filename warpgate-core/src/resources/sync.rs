@@ -15,7 +15,9 @@ use time::OffsetDateTime;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 use uuid::Uuid;
-use warpgate_common::{PostQuantumService, ProviderId, SecretResolver, UserId, WarpgateError};
+use warpgate_common::{
+    PostQuantumService, ProviderId, SecretResolver, TargetId, UserId, WarpgateError,
+};
 use warpgate_db_entities::Parameters::{self, GitopsSource};
 use warpgate_db_entities::ProviderSync::{self, SyncPlan, SyncStatus, SyncTrigger};
 use warpgate_gitops::format_text;
@@ -235,15 +237,32 @@ impl Outcome {
     }
 }
 
+/// Sessions and targets whose live sessions must be closed after a sync commits
+struct PostSyncRevocations {
+    admitted: AdmittedSessions,
+    remote_browser_targets: Vec<TargetId>,
+    role_access_changed: bool,
+}
+
+impl PostSyncRevocations {
+    const fn empty() -> Self {
+        Self {
+            admitted: AdmittedSessions(vec![]),
+            remote_browser_targets: vec![],
+            role_access_changed: false,
+        }
+    }
+}
+
 /// Syncs once. The caller holds [`RUNNING`]. `files`, when given, is the full
 /// desired state. The caller records the returned outcome and closes the
-/// returned sessions of deleted targets.
+/// returned sessions of deleted targets and updated/deleted RemoteBrowser targets.
 async fn sync_locked(
     db: &DatabaseConnection,
     secrets: &dyn SecretResolver,
     request: SyncRequest,
     files: Option<String>,
-) -> Result<(Outcome, AdmittedSessions), SyncError> {
+) -> Result<(Outcome, PostSyncRevocations), SyncError> {
     // The history shows when a sync began, and the fetch can take minutes
     let started_at = OffsetDateTime::now_utc();
     let (input, prune) = current_config(db, request, files, true).await?;
@@ -253,13 +272,13 @@ async fn sync_locked(
         reached: Reached::default(),
     };
     let result = attempt_sync(db, secrets, &input, prune, &mut attempt).await;
-    let (status, error, admitted) = match result {
-        Ok(Some(admitted)) => (SyncStatus::Applied, None, admitted),
-        Ok(None) => (SyncStatus::Unchanged, None, AdmittedSessions(vec![])),
+    let (status, error, revocations) = match result {
+        Ok(Some(revocations)) => (SyncStatus::Applied, None, revocations),
+        Ok(None) => (SyncStatus::Unchanged, None, PostSyncRevocations::empty()),
         Err(error) => (
             SyncStatus::Failed,
             Some(error.chars().take(MAX_ERROR_CHARS).collect()),
-            AdmittedSessions(vec![]),
+            PostSyncRevocations::empty(),
         ),
     };
     let row = ProviderSync::Model {
@@ -284,7 +303,7 @@ async fn sync_locked(
         row,
         admin: attempt.admin,
     };
-    Ok((outcome, admitted))
+    Ok((outcome, revocations))
 }
 
 fn audit_sync(row: &ProviderSync::Model, admin: Option<UserId>) {
@@ -339,14 +358,14 @@ pub async fn record_cli_apply(
     Ok(())
 }
 
-/// `Some` when it applied changes, with the sessions deleted targets admitted
+/// `Some` when it applied changes, with the sessions and RemoteBrowser targets to revoke
 async fn attempt_sync(
     db: &DatabaseConnection,
     secrets: &dyn SecretResolver,
     input: &Input,
     prune: Prune,
     attempt: &mut Attempt,
-) -> Result<Option<AdmittedSessions>, String> {
+) -> Result<Option<PostSyncRevocations>, String> {
     let (resources, plan) = fetch_and_plan(db, secrets, input, prune, &mut attempt.reached).await?;
     if !plan.has_pending() {
         return Ok(None);
@@ -358,7 +377,16 @@ async fn attempt_sync(
         return Ok(None);
     }
     audit_changes(attempt.id, attempt.admin, &applied);
-    Ok(Some(applied.admitted))
+    let role_access_changed = !applied.role_assignments.is_empty()
+        || plan
+            .changes
+            .iter()
+            .any(|c| c.kind() == super::ResourceKind::Role && c.action().is_pending());
+    Ok(Some(PostSyncRevocations {
+        admitted: applied.admitted,
+        remote_browser_targets: applied.revoked_remote_browser_targets,
+        role_access_changed,
+    }))
 }
 
 /// Fetches and validates the files, and plans them against the database. A
@@ -544,11 +572,24 @@ impl Services {
         request: SyncRequest,
         files: Option<String>,
     ) -> Result<ProviderSync::Model, SyncError> {
-        let (outcome, admitted) =
+        let (outcome, revocations) =
             sync_locked(&self.db, &*self.secret_backends, request, files).await?;
-        // The deletes are committed, so the sessions are closed even if the
+        // The deletes and updates are committed, so the sessions are closed even if the
         // history write fails
-        let closed = self.close_admitted_sessions(admitted).await;
+        let mut closed = self.close_admitted_sessions(revocations.admitted).await;
+        for target_id in revocations.remote_browser_targets {
+            if let Err(err) = self.close_sessions_for_target(target_id).await
+                && closed.is_ok()
+            {
+                closed = Err(err);
+            }
+        }
+        if revocations.role_access_changed
+            && let Err(err) = self.close_sessions_without_role_access().await
+            && closed.is_ok()
+        {
+            closed = Err(err);
+        }
         let row = outcome.record(&self.db).await?;
         closed?;
         Ok(row)
@@ -867,5 +908,143 @@ mod tests {
         let forced = sync(&db, force, None).await.unwrap();
         assert_eq!(forced.status, SyncStatus::Applied);
         assert_eq!(Role::Entity::find().count(&db).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn gitops_sync_closes_sessions_for_updated_and_deleted_remote_browser_targets() {
+        use warpgate_common::Protocol;
+        use warpgate_db_entities::{Target, TargetSession};
+
+        let db = db().await;
+        let dir = tempfile::tempdir().unwrap();
+        let initial = "\
+            apiVersion: warpgate/v1\n\
+            kind: Target\n\
+            metadata: {name: rbi}\n\
+            spec: {options: {remote_browser: {url: 'https://app.example.com'}}}\n\
+            ---\n\
+            apiVersion: warpgate/v1\n\
+            kind: Target\n\
+            metadata: {name: box}\n\
+            spec: {options: {ssh: {host: h}}}\n";
+        fs::write(dir.path().join("targets.yaml"), initial).unwrap();
+        configure(&db, dir.path(), true).await;
+
+        let services = crate::services::tests::test_services(&db).await;
+        let node_id = services.cluster.node_id;
+
+        let created = services
+            .sync_gitops_locked(SyncRequest::Interval, None)
+            .await
+            .unwrap();
+        assert_eq!(created.status, SyncStatus::Applied);
+
+        let rbi = Target::Entity::find()
+            .filter(Target::Column::Name.eq("rbi"))
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+        let ssh_box = Target::Entity::find()
+            .filter(Target::Column::Name.eq("box"))
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let (_, rbi_session_1) = crate::services::tests::insert_open_target_session(
+            &db,
+            rbi.id,
+            node_id,
+            Protocol::RemoteBrowser,
+        )
+        .await;
+        let (_, box_session) = crate::services::tests::insert_open_target_session(
+            &db,
+            ssh_box.id,
+            node_id,
+            Protocol::Ssh,
+        )
+        .await;
+
+        let updated = "\
+            apiVersion: warpgate/v1\n\
+            kind: Target\n\
+            metadata: {name: rbi}\n\
+            spec: {options: {remote_browser: {url: 'https://app.example.com', allow_private_egress: true}}}\n\
+            ---\n\
+            apiVersion: warpgate/v1\n\
+            kind: Target\n\
+            metadata: {name: box}\n\
+            spec: {options: {ssh: {host: h2}}}\n";
+        fs::write(dir.path().join("targets.yaml"), updated).unwrap();
+        let sync_update = services
+            .sync_gitops_locked(SyncRequest::Interval, None)
+            .await
+            .unwrap();
+        assert_eq!(sync_update.status, SyncStatus::Applied);
+
+        assert!(
+            TargetSession::Entity::find_by_id(rbi_session_1)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .ended
+                .is_some(),
+            "updating a RemoteBrowser target via GitOps should end its open sessions"
+        );
+        assert!(
+            TargetSession::Entity::find_by_id(box_session)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .ended
+                .is_none(),
+            "unrelated SSH target session should remain open"
+        );
+
+        let (_, rbi_session_2) = crate::services::tests::insert_open_target_session(
+            &db,
+            rbi.id,
+            node_id,
+            Protocol::RemoteBrowser,
+        )
+        .await;
+
+        let box_only = "\
+            apiVersion: warpgate/v1\n\
+            kind: Target\n\
+            metadata: {name: box}\n\
+            spec: {options: {ssh: {host: h2}}}\n";
+        fs::write(dir.path().join("targets.yaml"), box_only).unwrap();
+        let force = SyncRequest::Admin {
+            user_id: UserId(Uuid::nil()),
+            force_prune: true,
+        };
+        let sync_delete = services.sync_gitops_locked(force, None).await.unwrap();
+        assert_eq!(sync_delete.status, SyncStatus::Applied);
+
+        assert!(
+            TargetSession::Entity::find_by_id(rbi_session_2)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .ended
+                .is_some(),
+            "deleting a RemoteBrowser target via GitOps should end its open sessions"
+        );
+        assert!(
+            TargetSession::Entity::find_by_id(box_session)
+                .one(&db)
+                .await
+                .unwrap()
+                .unwrap()
+                .ended
+                .is_none(),
+            "unrelated SSH target session should still remain open"
+        );
     }
 }

@@ -1,0 +1,91 @@
+# syntax=docker/dockerfile:1.7
+#
+# Warpgate RBI Guest Image — Immutable Read-Only Rootfs
+#
+# Packages hardened Chromium + `warpgate-rbi-guest` with ZERO host bind mounts.
+# At runtime, containerd/Kata mounts the root filesystem read-only (`--read-only`)
+# and provides writable tmpfs mounts strictly for:
+#   - /etc/chromium/policies/managed  (UID-0-only tmpfs, mode 0755; policy written 0644)
+#   - /run/warpgate-rbi-guest         (UID-0-only tmpfs, mode 0700, for single-shot control/egress sockets)
+#   - /tmp                            (256 MiB ephemeral tmpfs for UID 1000 Chromium profile / HOME)
+#
+# `/etc/ssl/certs` is intentionally NOT overlaid with tmpfs so system root CAs on the
+# read-only rootfs remain intact; optional session custom CAs are injected via Chromium's
+# `CACertificates` enterprise policy inside `/etc/chromium/policies/managed/rbi.json`.
+
+# --- Stage 1: Build warpgate-rbi-guest ---
+# Reconciled on Debian 13 (Trixie) to match the runtime stage glibc/ABI and live Kata 4.4.0 E2E image.
+# Workspace root `Cargo.toml` enables `cargo-features = ["profile-rustflags"]` and pins a
+# nightly Rust toolchain in `rust-toolchain.toml`; install the pinned nightly toolchain via `rustup`.
+# Multi-arch OCI index digest for `docker.io/library/rust:trixie` (reconciled 2026-12-18).
+FROM rust:trixie@sha256:197e079cca950a0a98a9f397bc58ba4a2f5880904437a92cd43c02bf42245401 AS builder
+
+ARG DEBIAN_FRONTEND=noninteractive
+
+RUN command -v cmake >/dev/null 2>&1 || ( \
+    apt-get update \
+    && apt-get install -y --no-install-recommends cmake \
+    && rm -rf /var/lib/apt/lists/* \
+)
+
+WORKDIR /src
+COPY rust-toolchain.toml ./
+RUN rustup show active-toolchain
+COPY . .
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/src/target \
+    cargo build --release --locked -p warpgate-rbi-broker --bin warpgate-rbi-guest \
+    && install -D -m 0755 /src/target/release/warpgate-rbi-guest /out/warpgate-rbi-guest \
+    && strip /out/warpgate-rbi-guest
+
+# --- Stage 2: Immutable hardened guest runtime ---
+# Reconciled from `bookworm-slim` to `debian:trixie-slim` (Debian 13 stable) to align with the
+# verified Kata 4.4.0 guest stack (Chromium 143+/156+, WRBI v2 `xvfb` + `ffmpeg`/libx264, glibc 2.41).
+# Multi-arch OCI index digest for `docker.io/library/debian:trixie-slim` (reconciled 2026-12-18).
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime
+
+ARG DEBIAN_FRONTEND=noninteractive
+ARG VCS_REF="unknown"
+ARG BUILD_DATE="unknown"
+
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        chromium \
+        ffmpeg \
+        fonts-liberation \
+        fonts-noto-color-emoji \
+        libnss3 \
+        xvfb \
+    && apt-get purge -y --auto-remove \
+    && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /tmp/* /var/tmp/*
+
+# Create unprivileged UID/GID 1000 user for Chromium execution.
+RUN groupadd --gid 1000 chromium \
+    && useradd --uid 1000 --gid 1000 --create-home --home-dir /home/chromium --shell /usr/sbin/nologin chromium
+
+# Prepare immutable mount points (zero host bind mounts, zero VOLUME directives).
+RUN install -d -o root -g root -m 0755 /etc/chromium/policies/managed \
+    && install -d -o root -g root -m 0700 /run/warpgate-rbi-guest \
+    && install -d -o chromium -g chromium -m 0700 /tmp/chromium-profile
+
+COPY --from=builder /out/warpgate-rbi-guest /usr/local/bin/warpgate-rbi-guest
+COPY warpgate-rbi-broker/deploy/seccomp-chromium.json /etc/warpgate-rbi/seccomp-chromium.json
+RUN chmod 0755 /usr/local/bin/warpgate-rbi-guest && chmod 0644 /etc/warpgate-rbi/seccomp-chromium.json
+
+# Supervisor starts as UID 0 to complete the single-shot control handshake on UID-0-only tmpfs
+# and bind 127.0.0.1:3128, then drops Chromium to UID/GID 1000 with seccomp-BPF denying AF_VSOCK.
+USER 0:0
+
+LABEL org.opencontainers.image.title="warpgate-rbi-guest" \
+      org.opencontainers.image.description="Immutable read-only Kata guest image for Warpgate Remote Browser Isolation" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.base.name="docker.io/library/debian:trixie-slim" \
+      org.opencontainers.image.base.digest="sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0" \
+      org.opencontainers.image.revision="${VCS_REF}" \
+      org.opencontainers.image.created="${BUILD_DATE}"
+
+ENTRYPOINT ["/usr/local/bin/warpgate-rbi-guest", "--control-socket", "vsock:3127", "--egress-socket", "vsock:3129", "--media-socket", "vsock:3130"]

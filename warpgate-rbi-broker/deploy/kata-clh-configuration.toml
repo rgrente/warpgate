@@ -1,0 +1,65 @@
+# Warpgate RBI — Hardened Kata Containers Configuration (Cloud Hypervisor, vsock-only)
+#
+# Owned exclusively by the privileged host `warpgate-rbi-broker` process.
+# Passed to containerd via `--runtime /opt/kata/runtime-rs/bin/containerd-shim-kata-v2 --runtime-config-path`.
+#
+# Confinement notes for `rootless = true`:
+# - Runs the Cloud Hypervisor VMM process unprivileged inside a dedicated user/mount namespace
+#   rather than as host UID 0, shrinking host kernel and daemon escape blast radius.
+# - Requires a host kernel >= 5.15 with unprivileged user namespaces enabled, a delegated
+#   cgroup v2 subtree (`Delegate=yes` in the broker systemd unit), and `/dev/kvm` plus
+#   `/dev/vhost-vsock` access granted strictly via ACL/group (e.g. `kvm` / dedicated udev rule)
+#   to the rootless hypervisor UID.
+# - `use_vsock = true` (kernel `vhost-vsock`) is REQUIRED when `rootless = true`: Kata
+#   `hybrid-vsock` (`use_vsock = false` / `ch-vm.sock`) restricts `SO_PEERCRED` to UID 0 and
+#   `broker_uid`, so a rootless VMM UID cannot authenticate over the hybrid-vsock UDS datapath.
+# - Because `internetworking_model = "none"`, Cloud Hypervisor needs NO `CAP_NET_ADMIN`, NO TAP
+#   devices, and NO vhost-net fd. Pair with a hardened broker systemd unit (`NoNewPrivileges=yes`,
+#   `ProtectSystem=strict`, `ProtectHome=yes`, `RestrictAddressFamilies=AF_UNIX AF_VSOCK`).
+
+[hypervisor.clh]
+path = "/opt/kata/bin/cloud-hypervisor"
+kernel = "/opt/kata/share/kata-containers/vmlinux.container"
+image = "/opt/kata/share/kata-containers/kata-containers.img"
+rootfs_type = "erofs"
+vm_rootfs_driver = "virtio-blk-pci"
+valid_hypervisor_paths = ["/opt/kata/bin/cloud-hypervisor"]
+kernel_params = "cgroup_no_v1=all systemd.unified_cgroup_hierarchy=1"
+
+# Run Cloud Hypervisor in rootless mode (see confinement notes above).
+rootless = true
+
+default_vcpus = 2
+default_maxvcpus = 2
+default_memory = 1536
+default_maxmemory = 4096
+memory_slots = 10
+entropy_source = "/dev/urandom"
+
+# Disable virtio-fs host directory sharing so Cloud Hypervisor runs without a per-VM
+# `virtiofsd` host process, relying on `devmapper` + `virtio-blk-pci` for the guest rootfs.
+shared_fs = "none"
+virtio_fs_daemon = ""
+
+queue_size = 128
+# Kernel `vhost-vsock` (`/dev/vhost-vsock`) is the supported datapath in rootless mode.
+use_vsock = true
+disable_block_device_use = false
+enable_debug = false
+disable_guest_seccomp = false
+
+[agent.kata]
+enable_debug = false
+debug_console_enabled = false
+
+[runtime]
+name = "virt_container"
+hypervisor_name = "clh"
+agent_name = "kata"
+static_sandbox_resource_mgmt = true
+internetworking_model = "none"
+sandbox_cgroup_only = true
+disable_new_netns = true
+enable_debug = false
+disable_guest_empty_dir = false
+experimental_force_guest_pull = false
