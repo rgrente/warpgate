@@ -355,6 +355,7 @@ impl E2eHarness {
             peer_auth: PeerAuthPolicy::allow_uids(vec![uid]),
             vsock_dir,
             max_lease_ttl,
+            heartbeat_ttl: Duration::from_secs(90),
             reconcile_interval: Duration::from_secs(60),
             max_sessions: 16,
             warm_pool_size: 0,
