@@ -264,7 +264,7 @@ impl AdmissionHold {
 
 /// Start a target session, evaluating AuthZEN before holding for approval or
 /// registering a target session, and re-evaluating after delayed admin approval.
-pub async fn admit_desktop_session<O: Send + Sync>(
+pub async fn admit_desktop_session<O: FromTargetOptions + Send + Sync>(
     services: &Services,
     server_handle: &Arc<Mutex<WarpgateServerHandle>>,
     authorization: TargetAuthorizationDecision<O>,
@@ -453,6 +453,7 @@ mod tests {
                 compression: Default::default(),
                 interactive_logon: false,
                 tls_security: Default::default(),
+                crypto_level: Default::default(),
             }),
             rate_limit_bytes_per_second: None,
             group_id: None,
@@ -463,16 +464,15 @@ mod tests {
             ticket_max_uses: None,
             provider: None,
         };
-        let auth = TargetAuthorization::for_ticket_session(
+        let auth = TargetAuthorization::new(
             AuthStateUserInfo {
                 id: user_id,
                 username: "alice".into(),
             },
             target,
-            None,
             Protocol::Rdp,
+            None,
         )
-        .unwrap()
         .narrow::<TargetRdpOptions>()
         .unwrap();
         (TargetAuthorizationDecision::Authorized(auth), user_id, target_id)

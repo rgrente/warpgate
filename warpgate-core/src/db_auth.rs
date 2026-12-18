@@ -496,13 +496,14 @@ mod tests {
             ticket_max_uses: None,
             provider: None,
         };
-        let auth = TargetAuthorization::for_test(
+        let auth = TargetAuthorization::new(
             AuthStateUserInfo {
                 id: user_id,
                 username: "alice".into(),
             },
             target,
             Protocol::Postgres,
+            None,
         );
         (TargetAuthorizationDecision::Authorized(auth), user_id, target_id)
     }

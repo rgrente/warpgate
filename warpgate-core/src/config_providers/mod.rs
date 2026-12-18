@@ -514,7 +514,7 @@ async fn authorize_for_target_with_mode<C: ConfigProvider + ?Sized>(
         return Ok(TargetAuthorizationDecision::PendingExternal(
             PendingExternalAuthorization {
                 user_info: identity.user_info.clone(),
-                target: SpecificTarget::any(target),
+                target: SpecificTarget::new(target),
                 protocol: identity.protocol,
             },
         ));
@@ -526,7 +526,7 @@ async fn authorize_for_target_with_mode<C: ConfigProvider + ?Sized>(
     Ok(if locally_allowed {
         TargetAuthorizationDecision::Authorized(TargetAuthorization {
             user_info: identity.user_info.clone(),
-            target: SpecificTarget::any(target),
+            target: SpecificTarget::new(target),
             protocol: identity.protocol,
             ticket_id: None,
         })
@@ -1084,7 +1084,7 @@ mod tests {
                 id: user_id,
                 username: "alice".into(),
             },
-            target: SpecificTarget::any(target.clone()),
+            target: SpecificTarget::new(target.clone()),
             protocol: Protocol::Http,
         };
 
@@ -1098,7 +1098,7 @@ mod tests {
                     id: user_id,
                     username: "alice".into(),
                 },
-                target: SpecificTarget::any(target.clone()),
+                target: SpecificTarget::new(target.clone()),
                 protocol: Protocol::Http,
             })
         };

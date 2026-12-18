@@ -233,15 +233,15 @@ async fn get_target_for_request(
         }
 
         return Ok(is_http_authorization(
-            TargetAuthorizationDecision::Authorized(TargetAuthorization::for_ticket_session(
+            TargetAuthorizationDecision::Authorized(TargetAuthorization::new(
                 AuthStateUserInfo {
                     id: *user_id,
                     username: username.clone(),
                 },
                 target,
-                *ticket_id,
                 crate::common::PROTOCOL_NAME,
-            )?),
+                *ticket_id,
+            )),
         )
         .map(|authorization| RequestTarget {
             authorization,

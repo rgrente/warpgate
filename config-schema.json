@@ -3,6 +3,16 @@
   "title": "WarpgateConfigStore",
   "type": "object",
   "properties": {
+    "authorization": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/AuthorizationConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "database_url": {
       "description": "For SQLite, `sqlite:<directory>`: the database is\n`<directory>/db.sqlite3`, relative to the config file's directory.\nAs in any URL, write `%`, `?` and `#` in the path as `%25`, `%3F` and\n`%23`.",
       "type": "string",
@@ -133,6 +143,139 @@
     }
   },
   "$defs": {
+    "AuthorizationConfig": {
+      "type": "object",
+      "properties": {
+        "authzen": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AuthzenYamlConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mode": {
+          "$ref": "#/$defs/AuthorizationMode",
+          "default": "local"
+        }
+      }
+    },
+    "AuthorizationMode": {
+      "type": "string",
+      "enum": [
+        "local",
+        "hybrid",
+        "external"
+      ]
+    },
+    "AuthzenAuthScheme": {
+      "type": "string",
+      "enum": [
+        "bearer",
+        "basic"
+      ]
+    },
+    "AuthzenForwardClaim": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "default": true,
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "name"
+          ]
+        }
+      ]
+    },
+    "AuthzenYamlConfig": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "type": "string",
+          "default": "connect"
+        },
+        "allow_insecure_http": {
+          "type": "boolean",
+          "default": false
+        },
+        "auth_scheme": {
+          "$ref": "#/$defs/AuthzenAuthScheme",
+          "default": "bearer"
+        },
+        "bearer_token": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "bearer_token_env": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "deny_uncovered_protocols": {
+          "type": "boolean",
+          "default": true
+        },
+        "evaluation_endpoint": {
+          "type": "string"
+        },
+        "evaluations_endpoint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "forward_claims": {
+          "description": "Explicit allowlist of additional verified OIDC ID-token claim names\n(e.g. `[\"roles\", \"department\"]` or `[{ name: \"role\", default: \"\" }]`)\nto project into `subject.properties` alongside `issuer` and `groups`.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AuthzenForwardClaim"
+          }
+        },
+        "model_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model_id_header": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "native_approval_ttl_seconds": {
+          "type": "integer",
+          "format": "uint64",
+          "default": 600,
+          "minimum": 0
+        },
+        "resource_search_endpoint": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "resource_type": {
+          "type": "string",
+          "default": "target"
+        }
+      },
+      "required": [
+        "evaluation_endpoint"
+      ]
+    },
     "HttpConfig": {
       "type": "object",
       "properties": {

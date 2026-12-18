@@ -361,7 +361,10 @@ mod tests {
         .await
         .unwrap();
 
-        let req = Request::builder().finish();
+        let mut req = Request::builder().finish();
+        req.set_data(crate::session_storage::SharedSessionStorage::new(
+            db.clone(),
+        ));
         let session = Session::default();
 
         // With HTTP AuthZEN active: fails closed (403), does NOT spend ticket, does NOT mutate session.
@@ -390,20 +393,40 @@ mod tests {
         assert_eq!(row.uses_left, Some(1), "one-use ticket must not be spent");
 
         // With HTTP AuthZEN inactive: the unspent ticket still works and is spent once.
-        let rotation = authenticate_ticket_request(
-            &req,
-            &session,
-            false,
-            Secret::new("one-use-ticket".into()),
-            &db,
-            &login_protection,
-            None,
-            &pq_policy,
-            false,
-        )
-        .await
-        .unwrap();
-        assert!(rotation.is_some());
+        let session_for_ep = session.clone();
+        let db_for_ep = db.clone();
+        let login_protection = std::sync::Arc::new(login_protection);
+        let rotated = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let rotated_flag = rotated.clone();
+        let ep = poem::EndpointExt::with(
+            poem::endpoint::make(move |req: Request| {
+                let session_for_ep = session_for_ep.clone();
+                let db_for_ep = db_for_ep.clone();
+                let login_protection = login_protection.clone();
+                let pq_policy = pq_policy.clone();
+                let rotated_flag = rotated_flag.clone();
+                async move {
+                    let rotation = authenticate_ticket_request(
+                        &req,
+                        &session_for_ep,
+                        false,
+                        Secret::new("one-use-ticket".into()),
+                        &db_for_ep,
+                        login_protection.as_ref(),
+                        None,
+                        &pq_policy,
+                        false,
+                    )
+                    .await?;
+                    rotated_flag.store(rotation.is_some(), std::sync::atomic::Ordering::SeqCst);
+                    Ok::<_, poem::Error>("ok")
+                }
+            }),
+            poem::middleware::CookieJarManager::new(),
+        );
+        let resp = ep.call(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(rotated.load(std::sync::atomic::Ordering::SeqCst));
         assert!(matches!(
             session.get_auth(),
             Some(SessionAuthorization::Ticket {

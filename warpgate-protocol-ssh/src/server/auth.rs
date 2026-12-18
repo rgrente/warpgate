@@ -815,10 +815,10 @@ mod tests {
         use tokio::sync::broadcast;
         use warpgate_common::auth::{CredentialPolicy, CredentialPolicyResponse};
         use warpgate_common::{
-            AuthorizationConfig, AuthorizationMode, Protocol, RoleId, TargetId, TargetOptions,
-            UserId,
+            AuthorizationConfig, AuthorizationMode, PostQuantumPolicy, Protocol, RoleId, TargetId,
+            TargetOptions, UserId,
         };
-        use warpgate_core::{DatabaseConfigProvider, ExternalAuthorizationProof};
+        use warpgate_core::{CachedParameter, DatabaseConfigProvider, ExternalAuthorizationProof};
         use warpgate_db_entities::Parameters::{
             ConfigMigrationValues, set_config_migration_values,
         };
@@ -932,9 +932,13 @@ mod tests {
             "prod-ssh".into(),
             Box::new(AlwaysAllowPolicy),
             tx,
+            None,
         );
         let identity = AuthorizedIdentity::from_auth_state(&auth_state).unwrap();
-        let provider = DatabaseConfigProvider::new(&db);
+        let pq_cache = Arc::new(CachedParameter::new(db.clone(), |_| {
+            Box::pin(async { Ok(PostQuantumPolicy::default()) })
+        }));
+        let provider = DatabaseConfigProvider::new(&db, pq_cache);
 
         // Hybrid / local mode: authorize_for_target_by_name yields `Authorized`.
         warpgate_common::authzen::set_runtime_authorization_config(Some(AuthorizationConfig {
