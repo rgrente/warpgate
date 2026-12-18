@@ -76,8 +76,8 @@ fn rewrite_session_cookie(cookie: &mut Cookie<'_>, action: &DomainChange, is_htt
     }
     if is_https {
         cookie.set_secure(true);
-        if *action != DomainChange::Keep {
-            // disable SameSite when cookie is shared between domains
+        if matches!(action, DomainChange::Set(_)) {
+            // disable SameSite only when cookie is shared across subdomains
             cookie.set_same_site(cookie::SameSite::None);
         }
     }
@@ -211,7 +211,7 @@ mod tests {
     }
 
     #[test]
-    fn localhost_drops_domain() {
+    fn localhost_drops_domain_and_keeps_default_same_site() {
         let mut c = Cookie::new(SESSION_COOKIE_NAME, "v");
         c.set_domain(".example.com");
         rewrite_session_cookie(
@@ -220,5 +220,7 @@ mod tests {
             true,
         );
         assert_eq!(c.domain(), None);
+        assert_eq!(c.same_site(), None);
+        assert_eq!(c.secure(), Some(true));
     }
 }

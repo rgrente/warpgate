@@ -41,6 +41,8 @@ pub const PROTOCOL_NAME: Protocol = Protocol::Http;
 static TARGET_SESSION_KEY: &str = "target_name";
 static AUTH_SESSION_KEY: &str = "auth";
 static AUTH_SSO_LOGIN_STATE: &str = "auth_sso_login_state";
+static WEB_CLIENT_SESSIONS_KEY: &str = "web_client_sessions";
+const MAX_TRACKED_WEB_CLIENT_SESSIONS: usize = 256;
 pub static SESSION_COOKIE_NAME: &str = "warpgate-http-session";
 
 /// The session cookie's shape — name and (absence of) signing — defined once:
@@ -242,6 +244,9 @@ pub trait SessionExt {
     fn get_sso_login_state(&self) -> Option<SsoLoginState>;
     fn set_sso_login_state(&self, token: SsoLoginState);
     fn clear_sso_login_state(&self);
+
+    fn record_web_client_session(&self, session_id: UserSessionId);
+    fn web_client_session_ids(&self) -> Vec<UserSessionId>;
 }
 
 impl SessionExt for Session {
@@ -278,6 +283,31 @@ impl SessionExt for Session {
     fn clear_sso_login_state(&self) {
         self.remove(AUTH_SSO_LOGIN_STATE);
     }
+
+    fn record_web_client_session(&self, session_id: UserSessionId) {
+        let mut ids = self.web_client_session_ids();
+        if !ids.contains(&session_id) {
+            ids.push(session_id);
+            if ids.len() > MAX_TRACKED_WEB_CLIENT_SESSIONS {
+                let overflow = ids.len() - MAX_TRACKED_WEB_CLIENT_SESSIONS;
+                ids.drain(..overflow);
+            }
+            self.set(WEB_CLIENT_SESSIONS_KEY, ids);
+        }
+    }
+
+    fn web_client_session_ids(&self) -> Vec<UserSessionId> {
+        self.get::<Vec<UserSessionId>>(WEB_CLIENT_SESSIONS_KEY)
+            .unwrap_or_default()
+    }
+}
+
+pub fn web_client_session_ids_from_session_data(data_json: &str) -> Vec<UserSessionId> {
+    serde_json::from_str::<BTreeMap<String, serde_json::Value>>(data_json)
+        .ok()
+        .and_then(|entries| entries.get(WEB_CLIENT_SESSIONS_KEY).cloned())
+        .and_then(|value| serde_json::from_value::<Vec<UserSessionId>>(value).ok())
+        .unwrap_or_default()
 }
 
 pub async fn is_user_admin(ctx: &AuthenticatedRequestContext) -> poem::Result<bool> {

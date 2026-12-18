@@ -123,6 +123,9 @@ fn make_redirect_url(err: &str) -> String {
 /// carry the user to another site with a freshly authenticated session — the
 /// origin is decided by the SSO return URL, never by the caller.
 fn is_safe_redirect_target(next: &str) -> bool {
+    if next.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
     let Some(rest) = next.strip_prefix('/') else {
         return false;
     };
@@ -478,7 +481,7 @@ impl Api {
         )?;
         let logout_url = client.logout(state.token, return_url).await?;
 
-        logout(session, &mut *session_middleware.lock().await);
+        logout(session, &session_middleware, ctx.services()).await;
 
         Ok(StartSloResponse::Ok(Json(StartSloResponseParams {
             url: logout_url.to_string(),
@@ -554,6 +557,8 @@ mod tests {
         // return URL, never from the caller.
         assert!(!is_safe_redirect_target("https://evil.com/path"));
         assert!(!is_safe_redirect_target("http://evil.com"));
+        assert!(!is_safe_redirect_target("/\t/evil.com"));
+        assert!(!is_safe_redirect_target("/foo\r\nLocation: https://evil.com"));
     }
 
     #[test]

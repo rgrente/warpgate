@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use poem::session::Session;
 use poem::web::websocket::WebSocket;
 use poem::{Endpoint, EndpointExt, FromRequest, IntoResponse, Response};
@@ -5,7 +7,8 @@ use sea_orm::{
     ColumnTrait, Condition, DatabaseConnection, EntityTrait, PaginatorTrait, QueryFilter,
 };
 use time::OffsetDateTime;
-use tracing::info;
+use tokio::sync::Mutex;
+use tracing::{info, warn};
 use uuid::Uuid;
 use warpgate_admin::api::cluster_proxy::{Owner, forward_websocket};
 use warpgate_common::{
@@ -16,7 +19,9 @@ use warpgate_common_http::auth::{
 };
 use warpgate_common_http::{RequestAuthorization, SessionAuthorization};
 use warpgate_core::logging::{AuditEvent, CredentialChange, CredentialChangedVia};
-use warpgate_core::{ConfigProvider, TargetAuthorization, authorize_for_target};
+use warpgate_core::{
+    ConfigProvider, Services, SessionsFilter, TargetAuthorization, authorize_for_target,
+};
 use warpgate_db_entities as entities;
 use warpgate_web_clients_common::PostApprovalCheck;
 
@@ -70,9 +75,30 @@ pub fn local_logout_disabled(session: &Session, config: &WarpgateConfig) -> bool
     })
 }
 
-pub fn logout(session: &Session, session_middleware: &mut SessionStore) {
-    session_middleware.remove_session(session);
+pub async fn logout(
+    session: &Session,
+    session_middleware: &Arc<Mutex<SessionStore>>,
+    services: &Services,
+) {
+    let mut ids = session.web_client_session_ids();
+    if let Some(http_session_id) = session.get_session_id()
+        && !ids.contains(&http_session_id)
+    {
+        ids.push(http_session_id);
+    }
+
+    {
+        session_middleware.lock().await.remove_session(session);
+    }
     session.clear();
+
+    if !ids.is_empty()
+        && let Err(error) = services
+            .close_sessions(SessionsFilter::Sessions { ids })
+            .await
+    {
+        warn!(%error, "Failed to close associated sessions on logout");
+    }
     info!("Logged out");
 }
 
