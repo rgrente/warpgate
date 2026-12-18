@@ -1,5 +1,5 @@
 import { mount } from 'svelte'
-import '../theme'
+import '../theme/gateway'
 import Root from './Root.svelte'
 
 mount(Root, {

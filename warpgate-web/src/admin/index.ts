@@ -1,5 +1,5 @@
 import { mount } from 'svelte'
-import '../theme'
+import '../theme/admin'
 import 'common/modifiedLinkClicks'
 import App from './App.svelte'
 

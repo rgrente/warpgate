@@ -32,6 +32,8 @@
         "@otplib/plugin-base32-enc-dec": "^12.0.1",
         "@otplib/plugin-crypto-js": "^12.0.1",
         "@otplib/preset-browser": "^12.0.1",
+        "@ouds/web-common": "^1.6.0",
+        "@ouds/web-orange": "^1.6.0",
         "@sveltejs/vite-plugin-svelte": "^7.3.1",
         "@sveltestrap/sveltestrap": "^7",
         "@tsconfig/svelte": "^5.0.9",

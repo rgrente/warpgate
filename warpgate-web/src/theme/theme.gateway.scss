@@ -1,0 +1,580 @@
+@use "sass:map";
+
+// Suppress outbound CDN font requests to assets.orange.com (self-hosted gateway).
+$custom-font-cdn-urls: ();
+
+// Use OUDS Web Orange with Bootstrap 5 compatibility enabled so Sveltestrap
+// components and Bootstrap utilities work alongside OUDS Orange tokens.
+@import "@ouds/web-orange/scss/ouds-web-bootstrap";
+
+// Suppress OUDS's outbound pixel tracker on :root::after (self-hosted gateway).
+#{$ouds-root-selector}::after {
+    content: none;
+    background-image: none;
+}
+
+// Expose shared Warpgate & list-group custom properties backed by OUDS tokens.
+// Because OUDS updates --bs-color-* automatically for [data-bs-theme="light"]
+// and [data-bs-theme="dark"], these stay reactive across light/dark switches.
+#{$ouds-root-selector},
+[data-bs-theme] {
+    --bs-list-group-color: var(--bs-color-content-default);
+    --bs-list-group-bg: transparent;
+    --bs-list-group-border-color: var(--bs-color-border-muted);
+    --bs-list-group-border-width: 1px;
+    --bs-list-group-border-radius: var(--bs-border-radius);
+    --bs-list-group-item-padding-x: 1rem;
+    --bs-list-group-item-padding-y: 0.75rem;
+    --bs-list-group-action-color: var(--bs-color-content-default);
+    --bs-list-group-action-hover-color: var(--bs-color-content-default);
+    --bs-list-group-action-hover-bg: var(--bs-color-action-support-hover);
+    --bs-list-group-action-active-color: var(--bs-color-content-default);
+    --bs-list-group-action-active-bg: var(--bs-color-action-support-pressed);
+    --bs-list-group-disabled-color: var(--bs-color-content-disabled);
+    --bs-list-group-disabled-bg: transparent;
+    --bs-list-group-active-color: var(--bs-color-content-on-brand-primary);
+    --bs-list-group-active-bg: var(--bs-color-surface-brand-primary);
+    --bs-list-group-active-border-color: var(--bs-color-border-brand-primary);
+
+    --wg-link-underline-color: var(--bs-color-border-emphasized);
+    --wg-link-hover-underline-color: var(--bs-color-content-brand-primary);
+}
+
+#app {
+    display: block;
+    -webkit-font-smoothing: antialiased;
+}
+
+.page-summary-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    margin: 0.25rem 0 1.5rem;
+    gap: 1rem;
+
+    h1 {
+        font-weight: 700;
+        font-size: clamp(1.75rem, 1.25rem + 2vw, 2.5rem);
+        line-height: 1.15;
+        margin: 0;
+        overflow-wrap: anywhere;
+    }
+
+    .counter {
+        display: inline-block;
+        padding: 0 10px;
+        background: var(--bs-color-surface-brand-primary);
+        color: var(--bs-color-content-on-brand-primary);
+        border-radius: var(--bs-border-radius-sm);
+    }
+}
+
+footer {
+    display: flex;
+    align-items: center;
+    padding: 0.5rem 0;
+    margin: 2rem 0 1rem;
+    border-top: 1px solid var(--bs-color-border-muted);
+}
+
+input:-webkit-autofill {
+    -webkit-background-clip: text;
+    -webkit-box-shadow: 0 0 0 50px var(--bs-color-bg-primary) inset;
+    -webkit-text-fill-color: var(--bs-color-content-default);
+}
+
+input:-webkit-autofill:focus {
+    -webkit-background-clip: text;
+    -webkit-box-shadow: 0 0 0 50px var(--bs-color-bg-primary) inset;
+    -webkit-text-fill-color: var(--bs-color-content-default);
+}
+
+// Bootstrap / Sveltestrap button compatibility on top of OUDS buttons
+.btn-sm {
+    @extend .btn-small;
+}
+
+.btn-link {
+    @extend .btn-minimal;
+    --bs-btn-min-width: auto;
+    --bs-btn-padding-start: 0.5rem;
+    --bs-btn-padding-end: 0.5rem;
+    text-decoration: none;
+}
+
+.btn.w-100 {
+    max-width: 100%;
+}
+
+// Bootstrap / Sveltestrap Alert compatibility: OUDS requires .alert-message for
+// surface fill, border and padding, while Sveltestrap renders `.alert.alert-*`.
+.alert:not(.alert-message) {
+    display: block;
+    padding: 0.75rem 1rem;
+    margin-bottom: 1rem;
+    background-color: var(--bs-alert-bg);
+    border: 1px solid var(--bs-alert-border-color);
+}
+
+// Bootstrap / Sveltestrap text Badge compatibility: OUDS .badge defaults to a
+// fixed-height dot/counter badge.
+.badge[class*="text-bg-"] {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: auto;
+    min-height: var(--bs-badge-size);
+    padding: 0.25rem 0.625rem;
+    line-height: 1.2;
+}
+
+// Bootstrap List Group compatibility (omitted in OUDS Web)
+.list-group {
+    display: flex;
+    flex-direction: column;
+    padding-left: 0;
+    margin-bottom: 0;
+    border-radius: var(--bs-list-group-border-radius);
+}
+
+.list-group-item {
+    position: relative;
+    display: block;
+    padding: var(--bs-list-group-item-padding-y)
+        var(--bs-list-group-item-padding-x);
+    color: var(--bs-list-group-color);
+    text-decoration: none;
+    background-color: var(--bs-list-group-bg);
+    border: var(--bs-list-group-border-width) solid
+        var(--bs-list-group-border-color);
+
+    &:first-child {
+        border-top-left-radius: inherit;
+        border-top-right-radius: inherit;
+    }
+
+    &:last-child {
+        border-bottom-right-radius: inherit;
+        border-bottom-left-radius: inherit;
+    }
+
+    &.disabled,
+    &:disabled {
+        color: var(--bs-list-group-disabled-color);
+        pointer-events: none;
+        background-color: var(--bs-list-group-disabled-bg);
+    }
+
+    &.active {
+        z-index: 2;
+        color: var(--bs-list-group-active-color);
+        background-color: var(--bs-list-group-active-bg);
+        border-color: var(--bs-list-group-active-border-color);
+    }
+
+    & + .list-group-item {
+        border-top-width: 0;
+
+        &.active {
+            margin-top: calc(-1 * var(--bs-list-group-border-width));
+            border-top-width: var(--bs-list-group-border-width);
+        }
+    }
+}
+
+.list-group-item-action {
+    width: 100%;
+    color: var(--bs-list-group-action-color);
+    text-align: inherit;
+    transition: 0.125s ease-out background-color;
+
+    &:not(.active) {
+        &:hover,
+        &:focus {
+            z-index: 1;
+            color: var(--bs-list-group-action-hover-color);
+            text-decoration: none;
+            background-color: var(--bs-list-group-action-hover-bg);
+        }
+
+        &:active {
+            color: var(--bs-list-group-action-active-color);
+            background-color: var(--bs-list-group-action-active-bg);
+        }
+    }
+}
+
+.list-group-flush {
+    border-radius: 0;
+
+    > .list-group-item {
+        border-width: 0 0 var(--bs-list-group-border-width);
+
+        &:last-child {
+            border-bottom-width: 0;
+        }
+    }
+}
+
+// Bootstrap floating label compatibility (omitted in OUDS Web)
+.form-floating {
+    position: relative;
+
+    > .form-control,
+    > .form-control-plaintext,
+    > .form-select {
+        height: calc(3.5rem + 2px);
+        min-height: calc(3.5rem + 2px);
+        line-height: 1.25;
+    }
+
+    > textarea.form-control {
+        height: auto;
+        min-height: calc(3.5rem + 2px);
+    }
+
+    > label {
+        position: absolute;
+        top: 0;
+        left: 0;
+        z-index: 2;
+        max-width: 100%;
+        height: 100%;
+        padding: 1rem 0.75rem;
+        overflow: hidden;
+        color: var(--bs-color-content-muted);
+        text-align: start;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        pointer-events: none;
+        border: 1px solid transparent;
+        transform-origin: 0 0;
+        transition:
+            opacity 0.1s ease-in-out,
+            transform 0.1s ease-in-out;
+    }
+
+    > .form-control,
+    > .form-control-plaintext {
+        padding: 1rem 0.75rem;
+
+        &::placeholder {
+            color: revert;
+        }
+
+        &:not(:focus)::placeholder {
+            color: transparent;
+        }
+
+        &:focus,
+        &:not(:placeholder-shown) {
+            padding-top: 1.625rem;
+            padding-bottom: 0.625rem;
+        }
+
+        &:-webkit-autofill {
+            padding-top: 1.625rem;
+            padding-bottom: 0.625rem;
+        }
+    }
+
+    > .form-select {
+        padding-top: 1.625rem;
+        padding-bottom: 0.625rem;
+        padding-left: 0.75rem;
+    }
+
+    > .form-control-plaintext,
+    > .form-select {
+        ~ label {
+            color: var(--bs-color-content-muted);
+            transform: scale(0.85) translateY(-0.5rem) translateX(0.15rem);
+        }
+    }
+
+    > :disabled ~ label {
+        color: var(--bs-color-content-disabled);
+    }
+
+    > .form-control:focus,
+    > .form-control:not(:placeholder-shown) {
+        ~ label {
+            color: var(--bs-color-content-muted);
+            transform: scale(0.85) translateY(-0.5rem) translateX(0.15rem);
+        }
+    }
+
+    > .form-control:-webkit-autofill ~ label {
+        color: var(--bs-color-content-muted);
+        transform: scale(0.85) translateY(-0.5rem) translateX(0.15rem);
+    }
+
+    > textarea:focus,
+    > textarea:not(:placeholder-shown) {
+        ~ label::after {
+            position: absolute;
+            inset: 1rem 0.375rem;
+            z-index: -1;
+            height: 1.5em;
+            content: "";
+            background-color: var(--bs-color-bg-primary);
+            border-radius: var(--bs-border-radius-sm);
+        }
+    }
+
+    > .form-control:disabled ~ label {
+        color: var(--bs-color-content-disabled);
+    }
+}
+
+.input-group .form-floating + .form-select {
+    border-width: 1px;
+}
+
+// Bootstrap / Sveltestrap Modal compatibility: OUDS 1.6 targets native
+// <dialog class="modal-base modal-dialog">, whereas Sveltestrap renders
+// <div class="modal"><div class="modal-dialog"><div class="modal-content">.
+.modal {
+    --bs-modal-zindex: #{$zindex-modal};
+    --bs-modal-padding: 1.25rem;
+    --bs-modal-color: var(--bs-color-content-default);
+    --bs-modal-bg: var(--bs-color-overlay-modal-sheet);
+    --bs-modal-border-color: var(--bs-color-border-muted);
+    --bs-modal-border-width: 1px;
+    --bs-modal-box-shadow: #{$ouds-elevation-emphasized};
+
+    position: fixed;
+    top: 0;
+    left: 0;
+    z-index: var(--bs-modal-zindex);
+    display: none;
+    width: 100%;
+    height: 100%;
+    overflow-x: hidden;
+    overflow-y: auto;
+    outline: 0;
+
+    &.show {
+        display: block;
+    }
+
+    .modal-content {
+        position: relative;
+        display: flex;
+        flex-direction: column;
+        width: 100%;
+        color: var(--bs-modal-color);
+        pointer-events: auto;
+        background-color: var(--bs-modal-bg);
+        background-clip: padding-box;
+        border: var(--bs-modal-border-width) solid var(--bs-modal-border-color);
+        border-radius: var(--bs-modal-border-radius);
+        box-shadow: var(--bs-modal-box-shadow);
+        outline: 0;
+    }
+
+    .modal-header {
+        display: flex;
+        flex-shrink: 0;
+        flex-direction: row;
+        align-items: center;
+        padding: var(--bs-modal-padding) var(--bs-modal-padding) 0;
+        background-color: transparent;
+
+        h5,
+        .modal-title {
+            margin: auto;
+            text-align: center;
+        }
+
+        .btn-close {
+            position: static;
+            margin-left: auto;
+        }
+    }
+
+    .modal-body {
+        position: relative;
+        flex: 1 1 auto;
+        padding: var(--bs-modal-padding);
+    }
+
+    .modal-footer {
+        display: flex;
+        flex-shrink: 0;
+        flex-direction: row;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 0.5rem;
+        width: auto;
+        padding: 0 var(--bs-modal-padding) var(--bs-modal-padding);
+        border: none;
+        background-color: transparent;
+
+        .modal-button {
+            display: inline-flex;
+            flex: 1 0 0;
+            max-width: none;
+        }
+
+        @media (max-width: 576px) {
+            flex-direction: column;
+            align-items: stretch;
+
+            .modal-button {
+                flex: auto;
+                width: 100%;
+            }
+        }
+    }
+
+    > .modal-dialog {
+        --bs-modal-width: 500px;
+        --bs-modal-margin: 1.75rem;
+
+        position: relative;
+        width: auto;
+        max-width: var(--bs-modal-width);
+        height: auto;
+        max-height: none;
+        margin: var(--bs-modal-margin) auto;
+        padding: 0 0.75rem;
+        pointer-events: none;
+        opacity: 1;
+        transform: none;
+        box-shadow: none;
+        background: transparent;
+
+        &.modal-sm {
+            --bs-modal-width: 300px;
+        }
+
+        &.modal-lg {
+            --bs-modal-width: 800px;
+        }
+
+        &.modal-xl {
+            --bs-modal-width: 1140px;
+        }
+
+        &.modal-dialog-centered {
+            display: flex;
+            align-items: center;
+            min-height: calc(100% - var(--bs-modal-margin) * 2);
+        }
+
+        &.modal-dialog-scrollable {
+            height: calc(100% - var(--bs-modal-margin) * 2);
+
+            .modal-content {
+                max-height: 100%;
+                overflow: hidden;
+            }
+
+            .modal-body {
+                overflow-y: auto;
+            }
+        }
+    }
+}
+
+.modal-backdrop {
+    --bs-backdrop-zindex: #{$zindex-modal-backdrop};
+    --bs-backdrop-bg: var(--bs-color-overlay-backdrop);
+    --bs-backdrop-opacity: 1;
+
+    position: fixed;
+    top: 0;
+    left: 0;
+    z-index: var(--bs-backdrop-zindex);
+    width: 100vw;
+    height: 100vh;
+    background-color: var(--bs-backdrop-bg);
+    backdrop-filter: blur(#{$ouds-effect-blur-backdrop});
+
+    &.fade {
+        opacity: 0;
+    }
+
+    &.show {
+        opacity: var(--bs-backdrop-opacity);
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    // #1271: sveltestrap modals are broken when `prefers-reduced-motion` is on
+    .modal.fade {
+        opacity: 1 !important;
+    }
+
+    .modal-backdrop.fade {
+        opacity: var(--bs-backdrop-opacity) !important;
+    }
+}
+
+@include media-breakpoint-up(md) {
+    .narrow-page {
+        max-width: map.get($grid-breakpoints, "md");
+    }
+}
+
+.container-max-sm {
+    max-width: 540px;
+}
+
+.container-max-md {
+    max-width: 720px;
+}
+
+.container-max-lg {
+    max-width: 960px;
+}
+
+.abbreviate {
+    display: inline-block;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.dropdown-item {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+}
+
+ul.pagination {
+    display: flex;
+    align-items: center;
+}
+
+.page-item.active .page-link {
+    text-decoration: underline;
+}
+
+.nav-pills {
+    background: var(--bs-color-bg-primary);
+
+    .nav-link {
+        color: var(--bs-color-content-default);
+
+        &:active,
+        &.active {
+            background: var(--bs-color-surface-brand-primary);
+            color: var(--bs-color-content-on-brand-primary);
+
+            .title {
+                color: var(--bs-color-content-on-brand-primary);
+            }
+        }
+    }
+}
+
+code {
+    background: var(--bs-color-surface-secondary);
+    color: var(--bs-color-content-default);
+    padding: 0.2rem 0.4rem;
+    border-radius: var(--bs-border-radius-sm);
+}
