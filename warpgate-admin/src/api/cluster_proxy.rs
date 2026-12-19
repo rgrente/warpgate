@@ -160,6 +160,61 @@ where
     }
 }
 
+/// Serve a streaming request with `serve_local`, or if the resource is owned by another
+/// node, stream `body` directly to that peer without buffering it in memory.
+pub async fn proxy_or_serve_body<F, Fut>(
+    ctx: &AuthenticatedRequestContext,
+    req: &Request,
+    body: Body,
+    owner: Owner,
+    serve_local: F,
+) -> poem::Result<Response>
+where
+    F: FnOnce(Body) -> Fut,
+    Fut: Future<Output = poem::Result<Response>>,
+{
+    match owner {
+        Owner::Remote(remote) => {
+            reject_second_hop(req)?;
+            let mut headers = poem::http::HeaderMap::new();
+            for (name, value) in req.headers() {
+                if should_forward(name) {
+                    headers.insert(name.clone(), value.clone());
+                }
+            }
+            let mut request = ctx
+                .services()
+                .cluster
+                .peer_request(&remote, req.method().clone(), &path_and_query(req))
+                .await?
+                .headers(headers);
+            for (name, value) in request_authorization_as_forwarded_identity_headers(&ctx.auth) {
+                request = request.header(name, value);
+            }
+            if let Some(client_ip) = get_client_ip(req, ctx.services()).await {
+                request = request.header(X_WARPGATE_CLUSTER_CLIENT_IP.clone(), client_ip);
+            }
+            let streamed = reqwest::Body::wrap_stream(body.into_bytes_stream());
+            let response = request
+                .body(streamed)
+                .send()
+                .await
+                .map_err(poem::error::BadGateway)?;
+
+            let mut builder = Response::builder().status(response.status());
+            for (name, value) in response.headers() {
+                if should_forward(name) {
+                    builder = builder.header(name, value);
+                }
+            }
+            Ok(builder.body(Body::from_bytes_stream(
+                response.bytes_stream().map_err(std::io::Error::other),
+            )))
+        }
+        Owner::Local => serve_local(body).await,
+    }
+}
+
 pub async fn proxy_or_serve_websocket<F, Fut>(
     ctx: &AuthenticatedRequestContext,
     req: &Request,

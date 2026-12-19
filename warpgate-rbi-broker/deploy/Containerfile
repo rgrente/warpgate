@@ -6,7 +6,8 @@
 # At runtime, containerd/Kata mounts the root filesystem read-only (`--read-only`)
 # and provides writable tmpfs mounts strictly for:
 #   - /etc/chromium/policies/managed  (UID-0-only tmpfs, mode 0755; policy written 0644)
-#   - /run/warpgate-rbi-guest         (UID-0-only tmpfs, mode 0700, for single-shot control/egress sockets)
+#   - /run/warpgate-rbi-guest         (UID-0-only tmpfs, mode 0711 traverse-only for control/egress sockets)
+#   - /run/warpgate-rbi-guest/sas     (256 MiB bounded noexec tmpfs for controlled file-transfer staging)
 #   - /tmp                            (256 MiB ephemeral tmpfs for UID 1000 Chromium profile / HOME)
 #
 # `/etc/ssl/certs` is intentionally NOT overlaid with tmpfs so system root CAs on the
@@ -69,7 +70,10 @@ RUN groupadd --gid 1000 chromium \
 
 # Prepare immutable mount points (zero host bind mounts, zero VOLUME directives).
 RUN install -d -o root -g root -m 0755 /etc/chromium/policies/managed \
-    && install -d -o root -g root -m 0700 /run/warpgate-rbi-guest \
+    && install -d -o root -g root -m 0711 /run/warpgate-rbi-guest \
+    && install -d -o root -g root -m 0755 /run/warpgate-rbi-guest/sas \
+    && install -d -o root -g root -m 0755 /run/warpgate-rbi-guest/sas/in \
+    && install -d -o root -g chromium -m 0770 /run/warpgate-rbi-guest/sas/out \
     && install -d -o chromium -g chromium -m 0700 /tmp/chromium-profile
 
 COPY --from=builder /out/warpgate-rbi-guest /usr/local/bin/warpgate-rbi-guest
@@ -88,4 +92,4 @@ LABEL org.opencontainers.image.title="warpgate-rbi-guest" \
       org.opencontainers.image.revision="${VCS_REF}" \
       org.opencontainers.image.created="${BUILD_DATE}"
 
-ENTRYPOINT ["/usr/local/bin/warpgate-rbi-guest", "--control-socket", "vsock:3127", "--egress-socket", "vsock:3129", "--media-socket", "vsock:3130"]
+ENTRYPOINT ["/usr/local/bin/warpgate-rbi-guest", "--control-socket", "vsock:3127", "--egress-socket", "vsock:3129", "--media-socket", "vsock:3130", "--file-transfer-socket", "vsock:3131"]

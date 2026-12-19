@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::ops::Deref;
@@ -17,7 +18,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, info, info_span, warn};
 use uuid::Uuid;
 use warpgate_common::{
-    Protocol, RemoteBrowserClipboardMode, TargetRemoteBrowserOptions, UserSessionId, WarpgateError,
+    IcapScannerConfig, Protocol, RemoteBrowserClipboardMode, TargetRemoteBrowserOptions,
+    UserSessionId, WarpgateError,
 };
 use warpgate_core::authorization::AuthorizationProofSource;
 use warpgate_core::recordings::{
@@ -44,6 +46,8 @@ use crate::cdp::{
     CdpDriver, CdpDriverEvent, CdpTransport, InputDispatchOutcome, NulDelimitedCdpTransport,
 };
 use crate::error::RbiError;
+use crate::file_transfer::{DEFAULT_SAS_ROOT_DIR, ENV_SAS_ROOT_DIR, SessionFileSas, sweep_orphan_sas_dirs};
+use crate::icap::{IcapScanner, Rfc3507IcapClient};
 use crate::ip_filter::merge_host_management_ips;
 use crate::media::{
     AdaptiveMediaConfig, AdaptiveMediaController, DEFAULT_MAX_BUFFERED_FRAME_BYTES,
@@ -59,7 +63,11 @@ use crate::proxy::{EgressProxy, UdsEgressListener};
 use crate::remote_broker::{
     BrokerPool, BrokerPoolWorker, BrokerTransport, DEFAULT_HEARTBEAT_INTERVAL,
 };
-use crate::session::{INPUT_CHANNEL_CAPACITY, RbiSession, RbiSessionTimers, run_limit_timers};
+use crate::session::{
+    GuestFileTransferConnector, INPUT_CHANNEL_CAPACITY, LocalUdsFileTransferConnector,
+    RbiFileTransferHandle, RbiSession, RbiSessionTimers, RemoteQuicFileTransferConnector,
+    run_limit_timers,
+};
 
 /// Default maximum concurrent RBI sessions per user.
 pub const DEFAULT_MAX_SESSIONS_PER_USER: usize = 4;
@@ -130,6 +138,10 @@ pub struct RbiManagerConfig {
     /// Requests optional guest `Xvfb + ffmpeg` H.264 capture (falls back to WRBI v1 automatically
     /// if the client lacks WebCodecs H.264 or if the guest image lacks `Xvfb`/`ffmpeg`).
     pub enable_h264_capture: bool,
+    /// Directory for session-scoped disk-backed RBI file-transfer staging dirs (`0700`/`0600`).
+    pub sas_root_dir: PathBuf,
+    /// Operator-managed named ICAP scanner profiles copied from server configuration.
+    pub icap_scanners: BTreeMap<String, IcapScannerConfig>,
     /// Optional override for `max_duration` / `idle_timeout` timers (primarily for tests).
     pub timer_override: Option<RbiSessionTimers>,
 }
@@ -148,6 +160,8 @@ impl Default for RbiManagerConfig {
             max_buffered_frame_bytes: DEFAULT_MAX_BUFFERED_FRAME_BYTES,
             frame_format: FrameFormat::Jpeg,
             enable_h264_capture: true,
+            sas_root_dir: PathBuf::from(DEFAULT_SAS_ROOT_DIR),
+            icap_scanners: BTreeMap::new(),
             timer_override: None,
         }
     }
@@ -187,6 +201,11 @@ impl RbiManagerConfig {
                     }
                 }
             }
+        }
+        if let Ok(path) = std::env::var(ENV_SAS_ROOT_DIR)
+            && !path.trim().is_empty()
+        {
+            cfg.sas_root_dir = PathBuf::from(path);
         }
         if let Ok(raw) = std::env::var(ENV_ENABLE_H264_CAPTURE) {
             let trimmed = raw.trim().to_ascii_lowercase();
@@ -269,6 +288,7 @@ pub fn build_guest_session_config(
             upload: options.transfer_policy.upload,
             download: options.transfer_policy.download,
             print: options.transfer_policy.print,
+            max_file_size_bytes: Some(options.transfer_policy.file_transfer.max_file_size_bytes),
         },
         custom_ca_pem,
         viewport_width: Some(viewport.0),
@@ -293,6 +313,8 @@ pub struct RbiSandboxInstance {
     pub media_uds_path: Option<PathBuf>,
     /// Optional pre-wired H.264 Access Unit receiver (used for remote QUIC `0x04` media tunnels).
     pub media_rx: Option<mpsc::Receiver<GuestMediaAuFrame>>,
+    /// Optional host-initiated guest file-transfer connector (`vsock:3131` or remote QUIC `0x05`).
+    pub file_transfer_connector: Option<Arc<dyn GuestFileTransferConnector>>,
     pub launch_timings: Option<SandboxLaunchTimings>,
     teardown: Option<Box<dyn FnOnce() -> BoxFuture<'static, ()> + Send>>,
 }
@@ -306,6 +328,7 @@ impl RbiSandboxInstance {
             cdp_transport,
             media_uds_path: None,
             media_rx: None,
+            file_transfer_connector: None,
             launch_timings: None,
             teardown: Some(Box::new(teardown)),
         }
@@ -316,6 +339,7 @@ impl RbiSandboxInstance {
             cdp_transport,
             media_uds_path: None,
             media_rx: None,
+            file_transfer_connector: None,
             launch_timings: None,
             teardown: None,
         }
@@ -330,6 +354,15 @@ impl RbiSandboxInstance {
     #[must_use]
     pub fn with_media_rx(mut self, media_rx: Option<mpsc::Receiver<GuestMediaAuFrame>>) -> Self {
         self.media_rx = media_rx;
+        self
+    }
+
+    #[must_use]
+    pub fn with_file_transfer_connector(
+        mut self,
+        connector: Option<Arc<dyn GuestFileTransferConnector>>,
+    ) -> Self {
+        self.file_transfer_connector = connector;
         self
     }
 
@@ -641,6 +674,10 @@ impl RbiSandboxLauncher for BrokerSandboxLauncher {
                 let transport: Arc<dyn CdpTransport> =
                     Arc::new(NulDelimitedCdpTransport::from_stream(cdp_stream));
 
+                let file_transfer_connector: Option<Arc<dyn GuestFileTransferConnector>> = spawned
+                    .file_transfer_uds_path
+                    .map(|p| Arc::new(LocalUdsFileTransferConnector::new(p)) as Arc<dyn GuestFileTransferConnector>);
+
                 Ok(RbiSandboxInstance::new(transport, move || {
                     Box::pin(async move {
                         if let Err(err) = broker.destroy_session(session_id).await {
@@ -654,6 +691,7 @@ impl RbiSandboxLauncher for BrokerSandboxLauncher {
                     })
                 })
                 .with_media_uds_path(spawned.media_uds_path)
+                .with_file_transfer_connector(file_transfer_connector)
                 .with_launch_timings(SandboxLaunchTimings {
                     spawn_ms,
                     handshake_ms,
@@ -746,6 +784,12 @@ impl RbiSandboxLauncher for BrokerSandboxLauncher {
                 let transport: Arc<dyn CdpTransport> =
                     Arc::new(NulDelimitedCdpTransport::from_stream(cdp_stream));
 
+                let file_transfer_connector: Arc<dyn GuestFileTransferConnector> =
+                    Arc::new(RemoteQuicFileTransferConnector::new(
+                        Arc::clone(&client),
+                        session_id,
+                    ));
+
                 Ok(RbiSandboxInstance::new(transport, move || {
                     Box::pin(async move {
                         drop(heartbeat_guard);
@@ -761,6 +805,7 @@ impl RbiSandboxLauncher for BrokerSandboxLauncher {
                     })
                 })
                 .with_media_rx(Some(media_rx))
+                .with_file_transfer_connector(Some(file_transfer_connector))
                 .with_launch_timings(SandboxLaunchTimings {
                     spawn_ms,
                     handshake_ms,
@@ -927,6 +972,33 @@ impl RbiClientManager {
 
     pub fn from_env() -> Self {
         Self::with_config(RbiManagerConfig::from_env())
+    }
+
+    /// Builds an [`RbiClientManager`] from [`Services`] configuration, copying the global ICAP
+    /// scanner registry and sweeping any leftover orphan staging directories at startup.
+    pub async fn from_services(services: &Services) -> Self {
+        let mut cfg = RbiManagerConfig::from_env();
+        if std::env::var(ENV_SAS_ROOT_DIR)
+            .ok()
+            .filter(|p| !p.trim().is_empty())
+            .is_none()
+        {
+            cfg.sas_root_dir = services.global_params.paths_relative_to().join("rbi-sas");
+        }
+        {
+            let wg_cfg = services.config.lock().await;
+            if let Some(rbi) = wg_cfg.store.rbi.as_ref() {
+                cfg.icap_scanners = rbi.icap_scanners.clone();
+            }
+        }
+        if let Err(err) = sweep_orphan_sas_dirs(&cfg.sas_root_dir) {
+            warn!(
+                path = %cfg.sas_root_dir.display(),
+                error = %err,
+                "Failed sweeping orphan RBI file-transfer staging dirs at startup"
+            );
+        }
+        Self::with_config(cfg)
     }
 
     /// Constructs an [`RbiClientManager`] from `config`, returning any initialization error when
@@ -1202,6 +1274,12 @@ async fn drive_admitted_session(
             }
         }
     };
+    let policy_event_sink_for_ft = recorder.as_ref().map(|rec| {
+        let rec = Arc::clone(rec);
+        PolicyEventSink::new(move |event, detail| {
+            rec.record_policy_event(event, detail);
+        })
+    });
     let policy_event_sink = recorder.as_ref().map(|rec| {
         let rec = Arc::clone(rec);
         PolicyEventSink::new(move |event, detail| {
@@ -1316,9 +1394,64 @@ async fn drive_admitted_session(
         .unwrap_or_else(|| RbiSessionTimers::from_limits(&options.session_limits));
     let timer_handle = tokio::spawn(run_limit_timers(Arc::clone(session), timers));
 
-    let driver = CdpDriver::new(Arc::clone(&sandbox.cdp_transport));
+    let driver = Arc::new(CdpDriver::new(Arc::clone(&sandbox.cdp_transport)));
     let (input_tx, mut input_rx) = mpsc::channel::<RbiClientMessage>(INPUT_CHANNEL_CAPACITY);
     session.bind_input(input_tx);
+
+    let file_transfer_handle: Option<Arc<RbiFileTransferHandle>> =
+        if options.transfer_policy.upload || options.transfer_policy.download {
+            let icap_scanner: Option<Arc<dyn IcapScanner>> = options
+                .transfer_policy
+                .file_transfer
+                .icap_profile
+                .as_deref()
+                .and_then(|profile_name| {
+                    let scanner_cfg = config.icap_scanners.get(profile_name)?;
+                    match Rfc3507IcapClient::new(profile_name, scanner_cfg) {
+                        Ok(client) => Some(Arc::new(client) as Arc<dyn IcapScanner>),
+                        Err(err) => {
+                            warn!(
+                                session_id = %target_session_id,
+                                profile = profile_name,
+                                error = %err,
+                                "Failed initializing ICAP scanner client; transfers will fail closed"
+                            );
+                            None
+                        }
+                    }
+                });
+            match SessionFileSas::new(
+                &config.sas_root_dir,
+                options.transfer_policy.file_transfer.clone(),
+                metadata.clone(),
+                icap_scanner,
+            ) {
+                Ok(sas) => {
+                    let handle = Arc::new(RbiFileTransferHandle::new(
+                        Arc::new(sas),
+                        options.transfer_policy.clone(),
+                        metadata.clone(),
+                        Arc::clone(&driver),
+                        sandbox.file_transfer_connector.take(),
+                        policy_event_sink_for_ft,
+                        cancel.clone(),
+                        Arc::clone(session),
+                    ));
+                    session.bind_file_transfer(Arc::clone(&handle)).await;
+                    Some(handle)
+                }
+                Err(err) => {
+                    warn!(
+                        session_id = %target_session_id,
+                        error = %err,
+                        "Failed creating session file-transfer staging directory; file transfers will fail closed"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
 
     let mut media = AdaptiveMediaController::new(
         AdaptiveMediaConfig::default(),
@@ -1517,6 +1650,16 @@ async fn drive_admitted_session(
                         }
                         RbiClientMessage::RequestKeyframe => {
                             gop_shedder.request_keyframe();
+                        }
+                        RbiClientMessage::CancelFileChooser { request_id } => {
+                            if let Some(ft) = &file_transfer_handle {
+                                ft.cancel_file_chooser(request_id).await;
+                            }
+                        }
+                        RbiClientMessage::DismissDownload { transfer_id } => {
+                            if let Some(ft) = &file_transfer_handle {
+                                let _ = ft.dismiss_download(transfer_id).await;
+                            }
                         }
                         RbiClientMessage::Navigate { url } => {
                             match validate_navigation_url(&url, &egress_policy) {
@@ -1750,6 +1893,46 @@ async fn drive_admitted_session(
                             }
                         }
                         CdpDriverEvent::ChildTargetAttached { is_primary_page: false, .. } => {}
+                        CdpDriverEvent::FileChooserOpened {
+                            cdp_session_id,
+                            backend_node_id,
+                            multiple,
+                        } => {
+                            if let Some(ft) = &file_transfer_handle {
+                                ft.register_file_chooser(cdp_session_id, backend_node_id, multiple)
+                                    .await;
+                            }
+                        }
+                        CdpDriverEvent::DownloadWillBegin {
+                            guid,
+                            suggested_filename,
+                        } => {
+                            if let Some(ft) = &file_transfer_handle {
+                                ft.record_download_begin(guid, suggested_filename).await;
+                            }
+                        }
+                        CdpDriverEvent::DownloadProgress {
+                            guid,
+                            state,
+                            total_bytes,
+                            received_bytes,
+                        } => {
+                            if let Some(ft) = &file_transfer_handle
+                                && let Some(filename) = ft
+                                    .handle_download_progress(
+                                        &guid,
+                                        &state,
+                                        total_bytes,
+                                        received_bytes,
+                                    )
+                                    .await
+                            {
+                                let ft_clone = Arc::clone(ft);
+                                tokio::spawn(async move {
+                                    ft_clone.pull_and_inspect_download(guid, filename).await;
+                                });
+                            }
+                        }
                     }
                 }
 
@@ -1887,6 +2070,7 @@ async fn drive_admitted_session(
 
     timer_handle.abort();
     let _ = driver.stop_screencast().await;
+    session.clear_file_transfer().await;
     sandbox.shutdown().await;
 
     let close_reason = if let Some(revoke_reason) = session.revoke_reason().await {

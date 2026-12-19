@@ -48,6 +48,8 @@ pub enum ResourceError {
     InvalidAllowedOrigin(String),
     #[error("invalid egress authentication: {0}")]
     InvalidEgressAuth(String),
+    #[error("invalid file transfer policy: {0}")]
+    InvalidFileTransferPolicy(String),
 
     #[error(transparent)]
     Other(#[from] WarpgateError),

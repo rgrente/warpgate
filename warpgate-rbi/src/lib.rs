@@ -14,6 +14,8 @@ pub mod audit;
 pub mod cdp;
 pub mod dns;
 pub mod error;
+pub mod file_transfer;
+pub mod icap;
 pub mod ip_filter;
 pub mod manager;
 pub mod media;
@@ -28,10 +30,12 @@ pub mod tls_sni;
 
 pub use api::{encode_server_ws_message, ws_handler};
 pub use audit::{
-    EgressAuthFailureReason, EgressBlockReason, SessionCloseReason, SessionRevokeReason,
+    EgressAuthFailureReason, EgressBlockReason, FileTransferAuditDetails, FileTransferBlockReason,
+    FileTransferDirection, IcapAuditStatus, SessionCloseReason, SessionRevokeReason,
     emit_egress_auth_configured, emit_egress_auth_failed, emit_egress_blocked,
-    emit_session_admitted, emit_session_closed, emit_session_revoked, emit_transfer_blocked,
-    sanitize_destination_host,
+    emit_file_transfer_allowed, emit_file_transfer_blocked, emit_session_admitted,
+    emit_session_closed, emit_session_revoked, emit_transfer_blocked, sanitize_destination_host,
+    sanitize_filename_for_audit, sanitize_icap_threat,
 };
 pub use cdp::{
     CURSOR_BINDING_NAME, CURSOR_EXECUTION_WORLD_NAME, CdpDriver, CdpDriverEvent, CdpTransport,
@@ -40,6 +44,12 @@ pub use cdp::{
 };
 pub use dns::{DEFAULT_DNS_TIMEOUT, DnsResolver, TokioDnsResolver, resolve_and_pin};
 pub use error::{EgressProxyError, RbiError};
+pub use file_transfer::{
+    ConsumedDownload, DEFAULT_SAS_ROOT_DIR, ENV_SAS_ROOT_DIR, FileTransferRejection,
+    SessionFileSas, StagedDownload, VerifiedTransfer, detect_mime_from_file,
+    rfc6266_content_disposition, sanitize_transfer_filename, sweep_orphan_sas_dirs,
+};
+pub use icap::{IcapScanner, IcapVerdict, Rfc3507IcapClient};
 pub use ip_filter::{
     IpBlockReason, PRIVATE_NETS, UNCONDITIONALLY_FORBIDDEN_NETS, check_ip,
     merge_host_management_ips, validate_all_ips,
@@ -78,7 +88,12 @@ pub use remote_broker::{
     RemoteBrokerEndpointConfig, RemoteHeartbeatGuard, RemoteQuicBrokerClient, WorkerCandidate,
     select_least_loaded_worker,
 };
-pub use session::{INPUT_CHANNEL_CAPACITY, RbiSession, RbiSessionTimers, run_limit_timers};
+pub use session::{
+    FileUploadError, FileUploadSuccess, GUEST_UPLOAD_CLEANUP_DELAY, GuestFileTransferConnector,
+    INPUT_CHANNEL_CAPACITY, LocalUdsFileTransferConnector, MAX_IN_FLIGHT_DOWNLOADS,
+    PENDING_FILE_CHOOSER_TTL, PendingFileChooser, RbiFileTransferHandle, RbiSession,
+    RbiSessionTimers, RemoteQuicFileTransferConnector, run_limit_timers,
+};
 pub use tls_ca::{SessionTlsCa, build_upstream_client_config};
 pub use tls_sni::{
     DEFAULT_MAX_CLIENT_HELLO_BYTES, DEFAULT_TLS_PEEK_TIMEOUT, PeekedClientHello, TlsPeekError,

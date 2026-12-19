@@ -3,10 +3,12 @@
         faArrowLeft,
         faArrowRight,
         faCompress,
+        faDownload,
         faExpand,
         faRotateRight,
         faShieldHalved,
         faTimes,
+        faUpload,
         faWarning,
     } from '@fortawesome/free-solid-svg-icons'
     import { Alert, Button } from '@sveltestrap/sveltestrap'
@@ -50,7 +52,45 @@
               can_go_forward: boolean
           }
         | { type: 'cursor_changed'; cursor: string }
+        | {
+              type: 'file_chooser_requested'
+              request_id: string
+              multiple: boolean
+              accept: string[]
+              max_file_size_bytes: number
+              allowed_mime_types: string[]
+          }
+        | {
+              type: 'download_ready'
+              transfer_id: string
+              filename: string
+              size_bytes: number
+              mime_type: string
+              sha256: string
+          }
+        | {
+              type: 'file_transfer_error'
+              channel: TransferChannel
+              reason: string
+              filename?: string | null
+          }
         | { type: 'error'; message: string }
+
+    interface FileChooserRequest {
+        request_id: string
+        multiple: boolean
+        accept: string[]
+        max_file_size_bytes: number
+        allowed_mime_types: string[]
+    }
+
+    interface ReadyDownload {
+        transfer_id: string
+        filename: string
+        size_bytes: number
+        mime_type: string
+        sha256: string
+    }
 
     interface TransferToast {
         id: number
@@ -91,6 +131,12 @@
     let toastTimer: ReturnType<typeof setTimeout> | null = null
     let errorToast: ErrorToast | null = $state(null)
     let errorToastTimer: ReturnType<typeof setTimeout> | null = null
+    let activeFileChooser: FileChooserRequest | null = $state(null)
+    let uploadInProgress = $state(false)
+    let uploadError: string | null = $state(null)
+    let uploadFileInput: HTMLInputElement | undefined = $state()
+    let readyDownloads: ReadyDownload[] = $state([])
+    let downloadTrayOpen = $state(false)
     let nextToastId = 1
     const suppressedKeys = new Set<string>()
 
@@ -196,6 +242,103 @@
             errorToastTimer = null
         }
         errorToast = null
+    }
+
+    function formatBytes(bytes: number): string {
+        if (bytes < 1024) return `${bytes} B`
+        if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`
+        if (bytes < 1024 * 1024 * 1024)
+            return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`
+        return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`
+    }
+
+    function cancelFileChooser() {
+        if (activeFileChooser) {
+            send({
+                type: 'cancel_file_chooser',
+                request_id: activeFileChooser.request_id,
+            })
+        }
+        activeFileChooser = null
+        uploadError = null
+        uploadInProgress = false
+        canvas?.focus()
+    }
+
+    async function handleUploadSelected() {
+        if (
+            !activeFileChooser ||
+            !sessionId ||
+            !uploadFileInput?.files?.length
+        ) {
+            return
+        }
+        const file = uploadFileInput.files[0]
+        if (!file) {
+            return
+        }
+        if (file.size > activeFileChooser.max_file_size_bytes) {
+            uploadError = `File exceeds maximum allowed size (${formatBytes(activeFileChooser.max_file_size_bytes)}).`
+            return
+        }
+        uploadInProgress = true
+        uploadError = null
+        try {
+            const url = `/@warpgate/api/web-rbi/sessions/${encodeURIComponent(sessionId)}/transfers/upload?request_id=${encodeURIComponent(activeFileChooser.request_id)}`
+            const resp = await fetch(url, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/octet-stream',
+                    'X-Filename': file.name,
+                },
+                body: file,
+                credentials: 'same-origin',
+            })
+            if (!resp.ok) {
+                let message = `Upload failed (HTTP ${resp.status})`
+                try {
+                    const body = (await resp.json()) as {
+                        message?: string
+                        reason?: string
+                    }
+                    if (body.message) {
+                        message = body.message
+                    } else if (body.reason) {
+                        message = `Upload rejected: ${body.reason}`
+                    }
+                } catch {
+                    // keep fallback status message
+                }
+                uploadError = message
+                return
+            }
+            activeFileChooser = null
+            uploadError = null
+            canvas?.focus()
+        } catch (err) {
+            uploadError =
+                err instanceof Error ? err.message : 'Upload request failed'
+        } finally {
+            uploadInProgress = false
+        }
+    }
+
+    function downloadTransferUrl(transferId: string): string {
+        return `/@warpgate/api/web-rbi/sessions/${encodeURIComponent(sessionId ?? '')}/transfers/${encodeURIComponent(transferId)}`
+    }
+
+    function markDownloadConsumed(transferId: string) {
+        readyDownloads = readyDownloads.filter(
+            d => d.transfer_id !== transferId,
+        )
+        if (readyDownloads.length === 0) {
+            downloadTrayOpen = false
+        }
+    }
+
+    function dismissDownload(transferId: string) {
+        send({ type: 'dismiss_download', transfer_id: transferId })
+        markDownloadConsumed(transferId)
     }
 
     function viewportSize(): { width: number; height: number } | null {
@@ -531,6 +674,9 @@
                 if (msg.phase === 'closed') {
                     pendingPointer = null
                     pendingWheel = null
+                    activeFileChooser = null
+                    readyDownloads = []
+                    downloadTrayOpen = false
                     closeVideoDecoder()
                     ws.close()
                 }
@@ -571,6 +717,38 @@
             case 'cursor_changed':
                 remoteCursor = msg.cursor || 'default'
                 break
+            case 'file_chooser_requested':
+                activeFileChooser = {
+                    request_id: msg.request_id,
+                    multiple: msg.multiple,
+                    accept: msg.accept ?? [],
+                    max_file_size_bytes: msg.max_file_size_bytes,
+                    allowed_mime_types: msg.allowed_mime_types ?? [],
+                }
+                uploadError = null
+                uploadInProgress = false
+                break
+            case 'download_ready':
+                readyDownloads = [
+                    {
+                        transfer_id: msg.transfer_id,
+                        filename: msg.filename,
+                        size_bytes: msg.size_bytes,
+                        mime_type: msg.mime_type,
+                        sha256: msg.sha256,
+                    },
+                    ...readyDownloads.filter(
+                        d => d.transfer_id !== msg.transfer_id,
+                    ),
+                ]
+                downloadTrayOpen = true
+                break
+            case 'file_transfer_error': {
+                const prefix = msg.channel === 'upload' ? 'Upload' : 'Download'
+                const target = msg.filename ? ` (${msg.filename})` : ''
+                showErrorToast(`${prefix} blocked${target}: ${msg.reason}`)
+                break
+            }
             case 'error':
                 showErrorToast(msg.message)
                 break
@@ -763,6 +941,7 @@
 
     function isLocalControlFocused(target: EventTarget | null): boolean {
         return (
+            activeFileChooser !== null ||
             isLocalControlElement(target) ||
             isLocalControlElement(document.activeElement)
         )
@@ -822,9 +1001,10 @@
             }
         }
         e.preventDefault()
-        const text = down && e.key.length === 1 && !e.ctrlKey && !e.metaKey
-            ? e.key
-            : undefined
+        const text =
+            down && e.key.length === 1 && !e.ctrlKey && !e.metaKey
+                ? e.key
+                : undefined
         send({
             type: 'key',
             event_type: down ? 'key_down' : 'key_up',
@@ -895,8 +1075,10 @@
             canvas.width = viewportWidth
             canvas.height = viewportHeight
             ctx =
-                canvas.getContext('2d', { alpha: false, desynchronized: true }) ??
-                canvas.getContext('2d')
+                canvas.getContext('2d', {
+                    alpha: false,
+                    desynchronized: true,
+                }) ?? canvas.getContext('2d')
         }
         if (viewportArea) {
             resizeObserver = new ResizeObserver(() => {
@@ -1053,6 +1235,18 @@
                 />
             </div>
         {/if}
+        {#if readyDownloads.length > 0}
+            <button
+                type="button"
+                class="btn btn-sm btn-outline-info d-flex align-items-center gap-1"
+                title="Verified downloads ready"
+                aria-label="Toggle downloads tray"
+                onclick={() => (downloadTrayOpen = !downloadTrayOpen)}
+            >
+                <Fa icon={faDownload} fw />
+                <span>{readyDownloads.length}</span>
+            </button>
+        {/if}
         <button
             type="button"
             class="btn btn-link"
@@ -1106,6 +1300,160 @@
                     </Alert>
                 </div>
             {/if}
+        </div>
+    {/if}
+
+    {#if downloadTrayOpen && readyDownloads.length > 0}
+        <div class="download-tray shadow p-3 rounded">
+            <div class="d-flex align-items-center justify-content-between mb-2">
+                <strong class="small d-flex align-items-center gap-2">
+                    <Fa icon={faDownload} fw />
+                    Verified downloads
+                </strong>
+                <button
+                    type="button"
+                    class="btn btn-sm btn-link text-reset p-0"
+                    aria-label="Close downloads tray"
+                    onclick={() => (downloadTrayOpen = false)}
+                >
+                    <Fa icon={faTimes} fw />
+                </button>
+            </div>
+            <div class="d-flex flex-column gap-2">
+                {#each readyDownloads as item (item.transfer_id)}
+                    <div class="download-item p-2 rounded">
+                        <div
+                            class="small fw-semibold text-truncate"
+                            title={item.filename}
+                        >
+                            {item.filename}
+                        </div>
+                        <div class="text-muted xsmall">
+                            {formatBytes(item.size_bytes)} · {item.mime_type}
+                        </div>
+                        <div
+                            class="text-muted xsmall font-monospace text-truncate"
+                            title={item.sha256}
+                        >
+                            SHA-256: {item.sha256}
+                        </div>
+                        <div class="d-flex gap-2 mt-2">
+                            <a
+                                class="btn btn-sm btn-primary flex-grow-1"
+                                href={downloadTransferUrl(item.transfer_id)}
+                                download={item.filename}
+                                onclick={() => {
+                                    setTimeout(
+                                        () =>
+                                            markDownloadConsumed(
+                                                item.transfer_id,
+                                            ),
+                                        250,
+                                    )
+                                }}
+                            >
+                                Download
+                            </a>
+                            <button
+                                type="button"
+                                class="btn btn-sm btn-outline-secondary"
+                                onclick={() =>
+                                    dismissDownload(item.transfer_id)}
+                            >
+                                Dismiss
+                            </button>
+                        </div>
+                    </div>
+                {/each}
+            </div>
+        </div>
+    {/if}
+
+    {#if activeFileChooser}
+        <div
+            class="file-chooser-backdrop d-flex align-items-center justify-content-center"
+        >
+            <div
+                class="file-chooser-modal p-4 rounded shadow"
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="rbi-upload-title"
+            >
+                <div
+                    class="d-flex align-items-center justify-content-between mb-3"
+                >
+                    <h6
+                        id="rbi-upload-title"
+                        class="mb-0 d-flex align-items-center gap-2"
+                    >
+                        <Fa icon={faUpload} fw />
+                        Upload file to isolated browser
+                    </h6>
+                    <button
+                        type="button"
+                        class="btn btn-sm btn-link text-reset p-0"
+                        aria-label="Cancel upload"
+                        disabled={uploadInProgress}
+                        onclick={cancelFileChooser}
+                    >
+                        <Fa icon={faTimes} fw />
+                    </button>
+                </div>
+                <p class="small text-muted mb-2">
+                    Max size:
+                    <strong
+                        >{formatBytes(
+                            activeFileChooser.max_file_size_bytes,
+                        )}</strong
+                    >
+                </p>
+                {#if activeFileChooser.allowed_mime_types.length > 0}
+                    <div class="small text-muted mb-3">
+                        Allowed types:
+                        <span class="font-monospace">
+                            {activeFileChooser.allowed_mime_types.join(', ')}
+                        </span>
+                    </div>
+                {:else}
+                    <Alert color="warning" class="small py-2">
+                        No MIME types are allowlisted for this target; uploads
+                        will be rejected.
+                    </Alert>
+                {/if}
+                <input
+                    bind:this={uploadFileInput}
+                    type="file"
+                    class="form-control form-control-sm mb-3"
+                    disabled={uploadInProgress}
+                    accept={activeFileChooser.allowed_mime_types.join(',')}
+                >
+                {#if uploadError}
+                    <Alert color="danger" class="small py-2 mb-3">
+                        {uploadError}
+                    </Alert>
+                {/if}
+                <div class="d-flex justify-content-end gap-2">
+                    <Button
+                        color="secondary"
+                        size="sm"
+                        disabled={uploadInProgress}
+                        onclick={cancelFileChooser}
+                    >
+                        Cancel
+                    </Button>
+                    <Button
+                        color="primary"
+                        size="sm"
+                        disabled={uploadInProgress ||
+                            activeFileChooser.allowed_mime_types.length === 0}
+                        onclick={() => void handleUploadSelected()}
+                    >
+                        {uploadInProgress
+                            ? 'Inspecting & uploading...'
+                            : 'Upload'}
+                    </Button>
+                </div>
+            </div>
         </div>
     {/if}
 
@@ -1205,6 +1553,42 @@
         right: 20px;
         z-index: 1050;
         max-width: 420px;
+    }
+
+    .download-tray {
+        position: fixed;
+        top: 68px;
+        right: 20px;
+        z-index: 1060;
+        width: 340px;
+        max-height: 60vh;
+        overflow-y: auto;
+        background: #1b1f23;
+        color: #f8f9fa;
+        border: 1px solid rgba(255, 255, 255, 0.14);
+    }
+
+    .download-item {
+        background: rgba(255, 255, 255, 0.05);
+        border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+
+    .xsmall {
+        font-size: 0.72rem;
+    }
+
+    .file-chooser-backdrop {
+        position: fixed;
+        inset: 0;
+        z-index: 1080;
+        background: rgba(0, 0, 0, 0.65);
+    }
+
+    .file-chooser-modal {
+        width: min(92vw, 480px);
+        background: #1b1f23;
+        color: #f8f9fa;
+        border: 1px solid rgba(255, 255, 255, 0.16);
     }
 
     .viewport-area {

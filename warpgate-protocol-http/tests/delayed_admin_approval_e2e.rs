@@ -1250,6 +1250,7 @@ async fn da_06_target_options_hardened_during_approval_wait_is_denied_cleanly() 
                 upload: true,
                 download: true,
                 print: true,
+                ..Default::default()
             },
             session_limits: RemoteBrowserSessionLimits::default(),
             egress_auth: Default::default(),

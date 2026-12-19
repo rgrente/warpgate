@@ -111,6 +111,12 @@ impl ListApi {
                     &err.to_string(),
                 )))
             }
+            Err(err @ ResourceError::InvalidFileTransferPolicy(_)) => {
+                Ok(CreateTargetResponse::BadRequest(invalid_field(
+                    "options.transfer_policy.file_transfer",
+                    &err.to_string(),
+                )))
+            }
             Err(err) => Err(err.into()),
         }
     }
@@ -242,6 +248,12 @@ impl DetailApi {
             Err(err @ ResourceError::InvalidEgressAuth(_)) => {
                 return Ok(UpdateTargetResponse::BadRequest(invalid_field(
                     "options.egress_auth",
+                    &err.to_string(),
+                )));
+            }
+            Err(err @ ResourceError::InvalidFileTransferPolicy(_)) => {
+                return Ok(UpdateTargetResponse::BadRequest(invalid_field(
+                    "options.transfer_policy.file_transfer",
                     &err.to_string(),
                 )));
             }

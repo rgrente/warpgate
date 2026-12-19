@@ -15,8 +15,8 @@ use uuid::Uuid;
 use warpgate_rbi_broker::{
     BrokerCapacity, BrokerClient, BrokerError, BrokerRequest, BrokerResponse, ErrorCode,
     GuestMediaAuFrame, QuicBiStream, REMOTE_BROKER_ALPN, REMOTE_CONTROL_READ_TIMEOUT,
-    RemoteStreamKind, STREAM_KIND_CDP_PIPE, STREAM_KIND_CONTROL, SessionInfo, SessionProfile,
-    read_frame, read_media_au_frame, write_frame,
+    RemoteStreamKind, STREAM_KIND_CDP_PIPE, STREAM_KIND_CONTROL, STREAM_KIND_FILE_TRANSFER_TUNNEL,
+    SessionInfo, SessionProfile, read_frame, read_media_au_frame, write_frame,
 };
 
 use crate::ip_filter::merge_host_management_ips;
@@ -488,6 +488,30 @@ impl RemoteQuicBrokerClient {
         Ok(QuicBiStream::new(send, recv))
     }
 
+    /// Opens a host-initiated `0x05` File Transfer RPC bidirectional stream for `session_id`.
+    pub async fn open_file_transfer_stream(
+        &self,
+        session_id: Uuid,
+    ) -> Result<QuicBiStream, BrokerError> {
+        let conn = self.connect().await?;
+        let (mut send, recv) = conn.open_bi().await.map_err(|err| {
+            BrokerError::Transport(format!(
+                "failed to open 0x05 file-transfer QUIC stream: {err}"
+            ))
+        })?;
+        let mut header = [0u8; 17];
+        if let Some((first, rest)) = header.split_first_mut() {
+            *first = STREAM_KIND_FILE_TRANSFER_TUNNEL;
+            rest.copy_from_slice(session_id.as_bytes());
+        }
+        send.write_all(&header).await.map_err(|err| {
+            BrokerError::Transport(format!(
+                "failed to write 0x05 file-transfer stream header: {err}"
+            ))
+        })?;
+        Ok(QuicBiStream::new(send, recv))
+    }
+
     /// Spawns a periodic `HeartbeatLease` renewal task (default 30s) wrapped in an `AbortOnDrop`
     /// [`RemoteHeartbeatGuard`].
     pub fn spawn_heartbeat_task(
@@ -729,7 +753,9 @@ async fn handle_incoming_tunnel_stream(
                 }
             }
         }
-        RemoteStreamKind::Control | RemoteStreamKind::CdpPipe => {
+        RemoteStreamKind::Control
+        | RemoteStreamKind::CdpPipe
+        | RemoteStreamKind::FileTransferTunnel => {
             warn!(
                 worker = %worker_name,
                 ?kind,

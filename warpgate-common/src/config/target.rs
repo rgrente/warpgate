@@ -293,6 +293,117 @@ pub enum RemoteBrowserClipboardMode {
     Bidirectional,
 }
 
+pub const DEFAULT_RBI_MAX_FILE_SIZE_BYTES: u64 = 25 * 1024 * 1024;
+pub const MAX_RBI_FILE_SIZE_BYTES: u64 = 256 * 1024 * 1024;
+pub const DEFAULT_RBI_MAX_SESSION_TOTAL_BYTES: u64 = 100 * 1024 * 1024;
+pub const MAX_RBI_SESSION_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+pub const DEFAULT_RBI_MAX_FILES_PER_SESSION: u32 = 20;
+pub const MAX_RBI_FILES_PER_SESSION: u32 = 200;
+pub const MAX_RBI_ALLOWED_MIME_TYPES: usize = 64;
+pub const MAX_RBI_MIME_TYPE_LEN: usize = 127;
+pub const MAX_RBI_ICAP_PROFILE_NAME_LEN: usize = 64;
+
+const fn _default_rbi_max_file_size_bytes() -> u64 {
+    DEFAULT_RBI_MAX_FILE_SIZE_BYTES
+}
+
+const fn _default_rbi_max_session_total_bytes() -> u64 {
+    DEFAULT_RBI_MAX_SESSION_TOTAL_BYTES
+}
+
+const fn _default_rbi_max_files_per_session() -> u32 {
+    DEFAULT_RBI_MAX_FILES_PER_SESSION
+}
+
+pub fn is_valid_canonical_mime_type(mime: &str) -> bool {
+    if mime.is_empty() || mime.len() > MAX_RBI_MIME_TYPE_LEN {
+        return false;
+    }
+    if mime.contains('*') || mime.contains(';') || mime.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some((top, sub)) = mime.split_once('/') else {
+        return false;
+    };
+    if sub.contains('/') || top.is_empty() || sub.is_empty() {
+        return false;
+    }
+    let valid_part = |part: &str| {
+        let mut bytes = part.bytes();
+        let Some(first) = bytes.next() else {
+            return false;
+        };
+        if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+            return false;
+        }
+        bytes.all(|b| {
+            b.is_ascii_lowercase()
+                || b.is_ascii_digit()
+                || matches!(b, b'.' | b'+' | b'-' | b'_')
+        })
+    };
+    valid_part(top) && valid_part(sub)
+}
+
+pub fn is_valid_icap_profile_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_RBI_ICAP_PROFILE_NAME_LEN
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Object, JsonSchema)]
+#[serde(default)]
+pub struct RemoteBrowserFileTransferPolicy {
+    /// Maximum size of a single uploaded or downloaded file in bytes (default: 25 MiB, max: 256 MiB).
+    #[oai(
+        default = "_default_rbi_max_file_size_bytes",
+        validator(minimum(value = "1"), maximum(value = "268435456"))
+    )]
+    #[schemars(range(min = 1, max = 268_435_456))]
+    pub max_file_size_bytes: u64,
+
+    /// Cumulative byte budget across all uploads and downloads in one session (default: 100 MiB, max: 1 GiB).
+    #[oai(
+        default = "_default_rbi_max_session_total_bytes",
+        validator(minimum(value = "1"), maximum(value = "1073741824"))
+    )]
+    #[schemars(range(min = 1, max = 1_073_741_824))]
+    pub max_session_total_bytes: u64,
+
+    /// Maximum number of file transfers per session (default: 20, max: 200).
+    #[oai(
+        default = "_default_rbi_max_files_per_session",
+        validator(minimum(value = "1"), maximum(value = "200"))
+    )]
+    #[schemars(range(min = 1, max = 200))]
+    pub max_files_per_session: u32,
+
+    /// Explicit canonical MIME type allowlist (e.g. "application/pdf", "image/png", "text/plain").
+    /// Wildcards (any entry containing '*') are rejected. Empty list fails closed when upload/download is enabled.
+    #[oai(default)]
+    pub allowed_mime_types: Vec<String>,
+
+    /// Optional reference to an operator-configured global ICAP scanner profile name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[oai(validator(min_length = 1, max_length = 64, pattern = r"^[A-Za-z0-9._-]+$"))]
+    #[schemars(length(min = 1, max = 64), pattern(r"^[A-Za-z0-9._-]+$"))]
+    pub icap_profile: Option<String>,
+}
+
+impl Default for RemoteBrowserFileTransferPolicy {
+    fn default() -> Self {
+        Self {
+            max_file_size_bytes: DEFAULT_RBI_MAX_FILE_SIZE_BYTES,
+            max_session_total_bytes: DEFAULT_RBI_MAX_SESSION_TOTAL_BYTES,
+            max_files_per_session: DEFAULT_RBI_MAX_FILES_PER_SESSION,
+            allowed_mime_types: Vec::new(),
+            icap_profile: None,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Default, Object, JsonSchema)]
 #[serde(default)]
 pub struct RemoteBrowserTransferPolicy {
@@ -305,6 +416,8 @@ pub struct RemoteBrowserTransferPolicy {
     pub download: bool,
     #[oai(default)]
     pub print: bool,
+    #[oai(default)]
+    pub file_transfer: RemoteBrowserFileTransferPolicy,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Object, JsonSchema)]
@@ -1389,6 +1502,58 @@ impl TargetRemoteBrowserOptions {
 
         Ok(())
     }
+
+    pub fn validate_file_transfer_policy(&self) -> Result<(), String> {
+        let policy = &self.transfer_policy.file_transfer;
+        if policy.max_file_size_bytes == 0 || policy.max_file_size_bytes > MAX_RBI_FILE_SIZE_BYTES {
+            return Err(format!(
+                "max_file_size_bytes must be between 1 and {MAX_RBI_FILE_SIZE_BYTES}"
+            ));
+        }
+        if policy.max_session_total_bytes == 0
+            || policy.max_session_total_bytes > MAX_RBI_SESSION_TOTAL_BYTES
+        {
+            return Err(format!(
+                "max_session_total_bytes must be between 1 and {MAX_RBI_SESSION_TOTAL_BYTES}"
+            ));
+        }
+        if policy.max_file_size_bytes > policy.max_session_total_bytes {
+            return Err(
+                "max_file_size_bytes must not exceed max_session_total_bytes".to_owned(),
+            );
+        }
+        if policy.max_files_per_session == 0
+            || policy.max_files_per_session > MAX_RBI_FILES_PER_SESSION
+        {
+            return Err(format!(
+                "max_files_per_session must be between 1 and {MAX_RBI_FILES_PER_SESSION}"
+            ));
+        }
+        if policy.allowed_mime_types.len() > MAX_RBI_ALLOWED_MIME_TYPES {
+            return Err(format!(
+                "allowed_mime_types must contain at most {MAX_RBI_ALLOWED_MIME_TYPES} entries"
+            ));
+        }
+        let mut seen = HashSet::with_capacity(policy.allowed_mime_types.len());
+        for mime in &policy.allowed_mime_types {
+            if !is_valid_canonical_mime_type(mime) {
+                return Err(format!(
+                    "invalid MIME type {mime:?}: expected canonical lowercase type/subtype without wildcards or parameters"
+                ));
+            }
+            if !seen.insert(mime.as_str()) {
+                return Err(format!("duplicate MIME type {mime:?} in allowed_mime_types"));
+            }
+        }
+        if let Some(profile) = &policy.icap_profile
+            && !is_valid_icap_profile_name(profile)
+        {
+            return Err(format!(
+                "invalid icap_profile name {profile:?}: expected 1..={MAX_RBI_ICAP_PROFILE_NAME_LEN} characters matching [A-Za-z0-9._-]"
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl TargetSecrets for TargetOptions {
@@ -2000,6 +2165,7 @@ mod tests {
                 upload: false,
                 download: false,
                 print: false,
+                file_transfer: super::RemoteBrowserFileTransferPolicy::default(),
             }
         );
         assert_eq!(
@@ -2041,6 +2207,7 @@ mod tests {
                 upload: false,
                 download: true,
                 print: false,
+                file_transfer: super::RemoteBrowserFileTransferPolicy::default(),
             },
             session_limits: RemoteBrowserSessionLimits {
                 max_duration_seconds: Some(1800),
@@ -2483,6 +2650,59 @@ mod tests {
             assert!(rbi.validate_egress_auth().is_ok());
         } else {
             panic!("expected RemoteBrowser");
+        }
+    }
+
+    #[test]
+    fn remote_browser_file_transfer_policy_validation_and_defaults() {
+        let mut opts = TargetRemoteBrowserOptions {
+            url: "https://app.internal".into(),
+            ..Default::default()
+        };
+        assert_eq!(opts.transfer_policy.file_transfer.max_file_size_bytes, 25 * 1024 * 1024);
+        assert_eq!(opts.transfer_policy.file_transfer.max_session_total_bytes, 100 * 1024 * 1024);
+        assert_eq!(opts.transfer_policy.file_transfer.max_files_per_session, 20);
+        assert!(opts.transfer_policy.file_transfer.allowed_mime_types.is_empty());
+        assert!(opts.transfer_policy.file_transfer.icap_profile.is_none());
+        assert!(opts.validate_file_transfer_policy().is_ok());
+
+        opts.transfer_policy.file_transfer.allowed_mime_types = vec![
+            "application/pdf".into(),
+            "image/png".into(),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document".into(),
+        ];
+        opts.transfer_policy.file_transfer.icap_profile = Some("clamav-prod_1.0".into());
+        assert!(opts.validate_file_transfer_policy().is_ok());
+
+        // Reject wildcards, uppercase, parameters, duplicates.
+        for bad_mime in ["*/*", "image/*", "Application/PDF", "text/plain; charset=utf-8", ""] {
+            let mut bad = opts.clone();
+            bad.transfer_policy.file_transfer.allowed_mime_types = vec![bad_mime.into()];
+            assert!(bad.validate_file_transfer_policy().is_err(), "expected {bad_mime:?} rejected");
+        }
+        let mut dup = opts.clone();
+        dup.transfer_policy.file_transfer.allowed_mime_types =
+            vec!["text/plain".into(), "text/plain".into()];
+        assert!(dup.validate_file_transfer_policy().is_err());
+
+        // Reject max_file_size_bytes > max_session_total_bytes and out-of-range bounds.
+        let mut bad_quota = opts.clone();
+        bad_quota.transfer_policy.file_transfer.max_file_size_bytes = 500;
+        bad_quota.transfer_policy.file_transfer.max_session_total_bytes = 499;
+        assert!(bad_quota.validate_file_transfer_policy().is_err());
+
+        let mut bad_files = opts.clone();
+        bad_files.transfer_policy.file_transfer.max_files_per_session = 201;
+        assert!(bad_files.validate_file_transfer_policy().is_err());
+
+        // Reject invalid icap_profile names (including URLs attempting SSRF).
+        for bad_profile in ["icap://169.254.169.254/av", "../evil", "", "a b", "bad/name"] {
+            let mut bad = opts.clone();
+            bad.transfer_policy.file_transfer.icap_profile = Some(bad_profile.into());
+            assert!(
+                bad.validate_file_transfer_policy().is_err(),
+                "expected {bad_profile:?} rejected"
+            );
         }
     }
 }

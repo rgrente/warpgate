@@ -377,6 +377,7 @@ impl L10Harness {
                 upload: false,
                 download: false,
                 print: false,
+                ..Default::default()
             },
             session_limits: RemoteBrowserSessionLimits::default(),
             egress_auth: Default::default(),

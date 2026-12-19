@@ -105,11 +105,14 @@ echo "==> [3/6] Smoke-checking guest runtime image (${IMAGE_ID})"
 SMOKE_OUT="${OUT_DIR}/smoke-check.txt"
 docker run --rm --read-only \
     --tmpfs /etc/chromium/policies/managed:rw,noexec,nosuid,nodev,size=4m,mode=0755 \
-    --tmpfs /run/warpgate-rbi-guest:rw,nosuid,nodev,size=16m,mode=0700 \
+    --tmpfs /run/warpgate-rbi-guest:rw,nosuid,nodev,size=16m,mode=0711 \
+    --tmpfs /run/warpgate-rbi-guest/sas:rw,nosuid,nodev,noexec,size=256m,mode=0755 \
     --tmpfs /tmp:rw,nosuid,nodev,size=256m,mode=1777 \
     --entrypoint /bin/sh "${IMAGE_TAG}" -eu -c '
 echo "OS_RELEASE=$(grep PRETTY_NAME /etc/os-release)"
 echo "GUEST_HELP=$(/usr/local/bin/warpgate-rbi-guest --help | head -n 1)"
+/usr/local/bin/warpgate-rbi-guest --help | grep -q -- "--file-transfer-socket"
+echo "GUEST_FT_FLAG=present"
 echo "CHROMIUM_VERSION=$(/usr/bin/chromium --version)"
 echo "FFMPEG_VERSION=$(ffmpeg -version | head -n 1)"
 echo "XVFB_PATH=$(command -v Xvfb)"

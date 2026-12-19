@@ -22,6 +22,8 @@ pub const STREAM_KIND_CDP_PIPE: u8 = 0x02;
 pub const STREAM_KIND_EGRESS_TUNNEL: u8 = 0x03;
 /// Stream-kind prefix byte for broker-initiated Media Tunnel-Back streams (`0x04`).
 pub const STREAM_KIND_MEDIA_TUNNEL: u8 = 0x04;
+/// Stream-kind prefix byte for host-initiated File Transfer Tunnel streams (`0x05`).
+pub const STREAM_KIND_FILE_TRANSFER_TUNNEL: u8 = 0x05;
 
 /// Typed 1-byte stream-kind header carried at the start of every multiplexed QUIC stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -35,6 +37,8 @@ pub enum RemoteStreamKind {
     EgressTunnel = STREAM_KIND_EGRESS_TUNNEL,
     /// Broker-initiated guest H.264 media stream (`vsock:3130`) tunneled back to Warpgate.
     MediaTunnel = STREAM_KIND_MEDIA_TUNNEL,
+    /// Host-initiated controlled file-transfer RPC stream (`vsock:3131`).
+    FileTransferTunnel = STREAM_KIND_FILE_TRANSFER_TUNNEL,
 }
 
 impl RemoteStreamKind {
@@ -52,6 +56,7 @@ impl TryFrom<u8> for RemoteStreamKind {
             STREAM_KIND_CDP_PIPE => Ok(Self::CdpPipe),
             STREAM_KIND_EGRESS_TUNNEL => Ok(Self::EgressTunnel),
             STREAM_KIND_MEDIA_TUNNEL => Ok(Self::MediaTunnel),
+            STREAM_KIND_FILE_TRANSFER_TUNNEL => Ok(Self::FileTransferTunnel),
             other => Err(BrokerError::Protocol(format!(
                 "unknown remote broker stream kind: 0x{other:02x}"
             ))),
@@ -176,7 +181,61 @@ pub struct SessionInfo {
     /// Optional host UDS bridged to guest `vsock:3130` for WRBI v2 H.264 media transport.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_uds_path: Option<PathBuf>,
+    /// Optional host UDS bridged to guest `vsock:3131` for host-initiated file transfer RPCs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_transfer_uds_path: Option<PathBuf>,
     pub state: SessionState,
+}
+
+/// Strictly host-initiated RPC request sent over `vsock:3131` (or QUIC `0x05`) to
+/// `warpgate-rbi-guest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GuestFileTransferRequest {
+    StageUpload {
+        transfer_id: Uuid,
+        filename: String,
+        size_bytes: u64,
+    },
+    PullDownload {
+        guid: String,
+        max_bytes: u64,
+    },
+    CleanupUpload {
+        transfer_id: Uuid,
+    },
+}
+
+/// Machine-readable error code returned by `warpgate-rbi-guest` for file-transfer RPCs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuestFileTransferErrorCode {
+    PolicyDisabled,
+    InvalidRequest,
+    SizeLimitExceeded,
+    NotFound,
+    SymlinkRejected,
+    IoError,
+}
+
+/// Response returned by `warpgate-rbi-guest` over `vsock:3131` (or QUIC `0x05`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GuestFileTransferResponse {
+    UploadStaged {
+        guest_path: PathBuf,
+    },
+    DownloadReady {
+        guid: String,
+        size_bytes: u64,
+    },
+    UploadCleaned {
+        transfer_id: Uuid,
+    },
+    Error {
+        code: GuestFileTransferErrorCode,
+        message: String,
+    },
 }
 
 /// Machine-readable error code returned inside `BrokerResponse::Error`.

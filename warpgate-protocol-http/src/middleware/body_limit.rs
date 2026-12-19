@@ -13,12 +13,41 @@ const BODY_LIMIT: usize = 64 * 1024;
 /// unread here and the handler reads it under its own limit, the admin API
 /// only after `AdminContext` has accepted the caller. `path` is relative to
 /// the `/@warpgate` mount.
+fn is_web_rbi_upload_path(path: &str) -> bool {
+    let mut parts = path.split('/');
+    matches!(
+        (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ),
+        (
+            Some(""),
+            Some("api"),
+            Some("web-rbi"),
+            Some("sessions"),
+            Some(session_id),
+            Some("transfers"),
+            Some("upload"),
+            None,
+        ) if uuid::Uuid::parse_str(session_id).is_ok()
+    )
+}
+
 fn limits_its_own_body(method: &Method, path: &str) -> bool {
     match path.strip_prefix(ADMIN_API_MOUNT) {
         Some(path) => warpgate_admin::api::SELF_LIMITED_ROUTES
             .iter()
             .any(|(route_method, route)| route_method == method && *route == path),
-        None => method == Method::POST && path == gitops_webhook::PATH,
+        None => {
+            method == Method::POST
+                && (path == gitops_webhook::PATH || is_web_rbi_upload_path(path))
+        }
     }
 }
 
@@ -58,6 +87,10 @@ mod tests {
                     .at("/", post(body_length).get(body_length))
                     .at("/api/gitops/webhook", post(body_length).put(body_length))
                     .at(
+                        "/api/web-rbi/sessions/:session_id/transfers/upload",
+                        post(body_length).put(body_length).get(body_length),
+                    )
+                    .at(
                         "/admin/api/parameters/logo",
                         post(body_length).put(body_length),
                     )
@@ -69,8 +102,10 @@ mod tests {
     #[tokio::test]
     async fn leaves_the_body_of_a_self_limited_route_unread() {
         let body = vec![0u8; BODY_LIMIT + 1];
+        let rbi_upload = "/@warpgate/api/web-rbi/sessions/11111111-1111-4111-8111-111111111111/transfers/upload";
         for (method, path) in [
             (Method::POST, "/@warpgate/api/gitops/webhook"),
+            (Method::POST, rbi_upload),
             (Method::PUT, "/@warpgate/admin/api/parameters/logo"),
         ] {
             let resp = client()
@@ -81,9 +116,11 @@ mod tests {
             resp.assert_status_is_ok();
             resp.assert_text(body.len().to_string()).await;
         }
-        // The same paths under a method they are not listed with
+        // The same paths under a method they are not listed with or invalid UUID segment
         for (method, path) in [
             (Method::PUT, "/@warpgate/api/gitops/webhook"),
+            (Method::PUT, rbi_upload),
+            (Method::POST, "/@warpgate/api/web-rbi/sessions/not-a-uuid/transfers/upload"),
             (Method::POST, "/@warpgate/admin/api/parameters/logo"),
         ] {
             let resp = client()

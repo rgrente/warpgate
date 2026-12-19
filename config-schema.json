@@ -88,6 +88,16 @@
         "proxy_protocol": false
       }
     },
+    "rbi": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/RbiServerConfig"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "rdp": {
       "$ref": "#/$defs/RdpConfig",
       "default": {
@@ -329,6 +339,62 @@
         }
       }
     },
+    "IcapFailMode": {
+      "type": "string",
+      "enum": [
+        "fail_closed"
+      ]
+    },
+    "IcapScannerConfig": {
+      "type": "object",
+      "properties": {
+        "connect_timeout_seconds": {
+          "description": "TCP/TLS connect timeout in seconds (default 3, range 1..=60).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 3,
+          "maximum": 60,
+          "minimum": 1
+        },
+        "fail_mode": {
+          "description": "Always `fail_closed` in Lot 2.3 (reject transfer if ICAP errors or times out).",
+          "$ref": "#/$defs/IcapFailMode",
+          "default": "fail_closed"
+        },
+        "preview_bytes": {
+          "description": "Preview bytes advertised in ICAP `Preview:` header (default 4096, max 65536).",
+          "type": "integer",
+          "format": "uint",
+          "default": 4096,
+          "maximum": 65536,
+          "minimum": 0
+        },
+        "scan_timeout_seconds": {
+          "description": "Full scan timeout in seconds (default 30, range 1..=300).",
+          "type": "integer",
+          "format": "uint32",
+          "default": 30,
+          "maximum": 300,
+          "minimum": 1
+        },
+        "tls": {
+          "description": "TLS verification and optional custom CA when using `icaps://` (default `verify = true`).",
+          "$ref": "#/$defs/Tls",
+          "default": {
+            "crypto_level": "normal",
+            "mode": "preferred",
+            "verify": true
+          }
+        },
+        "url": {
+          "description": "`icap://host:1344/service` or `icaps://host:11344/service`",
+          "type": "string"
+        }
+      },
+      "required": [
+        "url"
+      ]
+    },
     "KubernetesConfig": {
       "type": "object",
       "properties": {
@@ -498,6 +564,18 @@
           "description": "Accept HAProxy PROXY protocol v1/v2 headers from the listener's peer.",
           "type": "boolean",
           "default": false
+        }
+      }
+    },
+    "RbiServerConfig": {
+      "type": "object",
+      "properties": {
+        "icap_scanners": {
+          "description": "Operator-managed named ICAP scanner profiles referenced by `file_transfer.icap_profile`.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/IcapScannerConfig"
+          }
         }
       }
     },
@@ -995,6 +1073,45 @@
       "enum": [
         "external_host",
         "host_header"
+      ]
+    },
+    "Tls": {
+      "type": "object",
+      "properties": {
+        "ca": {
+          "description": "PEM certificates trusted in addition to the system roots when `verify`\nis on",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "crypto_level": {
+          "$ref": "#/$defs/TlsCryptoLevel",
+          "default": "normal"
+        },
+        "mode": {
+          "$ref": "#/$defs/TlsMode",
+          "default": "preferred"
+        },
+        "verify": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    },
+    "TlsCryptoLevel": {
+      "type": "string",
+      "enum": [
+        "normal",
+        "post_quantum_only"
+      ]
+    },
+    "TlsMode": {
+      "type": "string",
+      "enum": [
+        "disabled",
+        "preferred",
+        "required"
       ]
     },
     "VncConfig": {

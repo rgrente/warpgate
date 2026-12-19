@@ -2,7 +2,7 @@
   "openapi": "3.0.0",
   "info": {
     "title": "Warpgate Web Admin",
-    "version": "v0.32.0-113-gb6e07328-modified"
+    "version": "v0.32.0-116-g5c845509-modified"
   },
   "servers": [
     {
@@ -5575,6 +5575,35 @@
         ],
         "operationId": "get_gitops_history_latest"
       }
+    },
+    "/rbi/icap-profiles": {
+      "get": {
+        "summary": "Returns the sorted list of operator-configured global ICAP scanner profile names\nwithout exposing scanner URLs, hostnames, TLS settings, or CA certificates.",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "TokenSecurityScheme": []
+          },
+          {
+            "CookieSecurityScheme": []
+          }
+        ],
+        "operationId": "get_rbi_icap_profiles"
+      }
     }
   },
   "components": {
@@ -8476,6 +8505,51 @@
           }
         }
       },
+      "RemoteBrowserFileTransferPolicy": {
+        "type": "object",
+        "title": "RemoteBrowserFileTransferPolicy",
+        "properties": {
+          "max_file_size_bytes": {
+            "type": "integer",
+            "format": "uint64",
+            "description": "Maximum size of a single uploaded or downloaded file in bytes (default: 25 MiB, max: 256 MiB).",
+            "default": 26214400,
+            "maximum": 268435456.0,
+            "minimum": 1.0
+          },
+          "max_session_total_bytes": {
+            "type": "integer",
+            "format": "uint64",
+            "description": "Cumulative byte budget across all uploads and downloads in one session (default: 100 MiB, max: 1 GiB).",
+            "default": 104857600,
+            "maximum": 1073741824.0,
+            "minimum": 1.0
+          },
+          "max_files_per_session": {
+            "type": "integer",
+            "format": "uint32",
+            "description": "Maximum number of file transfers per session (default: 20, max: 200).",
+            "default": 20,
+            "maximum": 200.0,
+            "minimum": 1.0
+          },
+          "allowed_mime_types": {
+            "type": "array",
+            "description": "Explicit canonical MIME type allowlist (e.g. \"application/pdf\", \"image/png\", \"text/plain\").\nWildcards (any entry containing '*') are rejected. Empty list fails closed when upload/download is enabled.",
+            "default": [],
+            "items": {
+              "type": "string"
+            }
+          },
+          "icap_profile": {
+            "type": "string",
+            "description": "Optional reference to an operator-configured global ICAP scanner profile name.",
+            "maxLength": 64,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9._-]+$"
+          }
+        }
+      },
       "RemoteBrowserHttpAuth": {
         "type": "object",
         "oneOf": [
@@ -8677,6 +8751,29 @@
           "print": {
             "type": "boolean",
             "default": false
+          },
+          "file_transfer": {
+            "default": {
+              "allowed_mime_types": [],
+              "icap_profile": null,
+              "max_file_size_bytes": 26214400,
+              "max_files_per_session": 20,
+              "max_session_total_bytes": 104857600
+            },
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/RemoteBrowserFileTransferPolicy"
+              },
+              {
+                "default": {
+                  "allowed_mime_types": [],
+                  "icap_profile": null,
+                  "max_file_size_bytes": 26214400,
+                  "max_files_per_session": 20,
+                  "max_session_total_bytes": 104857600
+                }
+              }
+            ]
           }
         }
       },
@@ -10213,6 +10310,13 @@
             "default": {
               "clipboard": "disabled",
               "download": false,
+              "file_transfer": {
+                "allowed_mime_types": [],
+                "icap_profile": null,
+                "max_file_size_bytes": 26214400,
+                "max_files_per_session": 20,
+                "max_session_total_bytes": 104857600
+              },
               "print": false,
               "upload": false
             },
@@ -10224,6 +10328,13 @@
                 "default": {
                   "clipboard": "disabled",
                   "download": false,
+                  "file_transfer": {
+                    "allowed_mime_types": [],
+                    "icap_profile": null,
+                    "max_file_size_bytes": 26214400,
+                    "max_files_per_session": 20,
+                    "max_session_total_bytes": 104857600
+                  },
                   "print": false,
                   "upload": false
                 }

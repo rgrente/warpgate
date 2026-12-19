@@ -208,6 +208,14 @@ async fn build_http_app_inner(
                 endpoint_auth(forward_ws_to_session_owner(rbi_web_client_ws_handler)),
             )
             .at(
+                "/api/web-rbi/sessions/:session_id/transfers/upload",
+                endpoint_auth(poem::post(api::web_rbi::api_upload_file_transfer)),
+            )
+            .at(
+                "/api/web-rbi/sessions/:session_id/transfers/:transfer_id",
+                endpoint_auth(poem::get(api::web_rbi::api_download_file_transfer)),
+            )
+            .at(
                 "",
                 EmbeddedFileEndpoint::<Assets>::new("src/gateway/index.html")
                     .with(cache_bust())
@@ -399,7 +407,7 @@ impl ProtocolServer for HTTPProtocolServer {
             }
         };
 
-        let web_rbi_manager = Arc::new(RbiClientManager::from_env());
+        let web_rbi_manager = Arc::new(RbiClientManager::from_services(&self.services).await);
         let app = build_http_app_inner(
             self.services.clone(),
             web_rbi_manager,

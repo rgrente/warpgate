@@ -24,7 +24,7 @@ use crate::protocol::{
     BrokerRequest, BrokerResponse, ErrorCode, REMOTE_BROKER_ALPN, RemoteStreamKind, read_frame,
     write_frame,
 };
-use crate::vsock::DEFAULT_CONTROL_VSOCK_PORT;
+use crate::vsock::{DEFAULT_CONTROL_VSOCK_PORT, DEFAULT_FILE_TRANSFER_VSOCK_PORT};
 
 /// Read timeout for length-prefixed JSON frames on `0x01` Control/Heartbeat streams.
 pub const REMOTE_CONTROL_READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -436,6 +436,9 @@ async fn handle_remote_bi_stream(
         RemoteStreamKind::CdpPipe => {
             serve_cdp_pipe_stream(send, recv, service).await;
         }
+        RemoteStreamKind::FileTransferTunnel => {
+            serve_file_transfer_stream(send, recv, service).await;
+        }
         RemoteStreamKind::EgressTunnel | RemoteStreamKind::MediaTunnel => {
             tracing::warn!(
                 ?kind,
@@ -654,6 +657,130 @@ async fn serve_cdp_pipe_stream(
                         path = %uds_path.display(),
                         error = %err,
                         "Failed to connect to guest control UDS for 0x02 stream"
+                    );
+                    let _ = send.reset(5u32.into());
+                    return;
+                }
+            };
+            let mut quic_stream = QuicBiStream::new(send, recv);
+            tokio::select! {
+                _ = tokio::io::copy_bidirectional(&mut quic_stream, &mut guest_stream) => {}
+                () = wait_session_cancelled(&mut cancel_rx) => {}
+            }
+        }
+    }
+}
+
+async fn serve_file_transfer_stream(
+    mut send: quinn::SendStream,
+    mut recv: quinn::RecvStream,
+    service: Arc<BrokerService>,
+) {
+    let mut id_buf = [0u8; 16];
+    let read_id =
+        tokio::time::timeout(STREAM_HEADER_READ_TIMEOUT, recv.read_exact(&mut id_buf)).await;
+    match read_id {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            tracing::debug!(error = %err, "Failed to read session_id on 0x05 file-transfer stream");
+            let _ = send.reset(3u32.into());
+            return;
+        }
+        Err(_) => {
+            tracing::debug!("Timed out waiting for session_id on 0x05 file-transfer stream");
+            let _ = send.reset(3u32.into());
+            return;
+        }
+    }
+
+    let session_id = Uuid::from_bytes(id_buf);
+    let (target, mut cancel_rx) =
+        match service.lookup_remote_file_transfer_target(session_id).await {
+            Ok(found) => found,
+            Err(err) => {
+                tracing::warn!(
+                    session_id = %session_id,
+                    error = %err,
+                    "Rejected 0x05 file-transfer stream for inactive or unknown session"
+                );
+                let _ = send.reset(4u32.into());
+                return;
+            }
+        };
+
+    match target {
+        GuestControlTarget::KernelVsock { cid } => {
+            let guest_stream = tokio::select! {
+                biased;
+                _ = send.stopped() => return,
+                () = wait_session_cancelled(&mut cancel_rx) => {
+                    let _ = send.reset(4u32.into());
+                    return;
+                }
+                stream = connect_kernel_vsock_port(
+                    cid,
+                    DEFAULT_FILE_TRANSFER_VSOCK_PORT,
+                    GUEST_CONNECT_RETRY_TIMEOUT,
+                ) => stream,
+            };
+            let Some(mut guest_stream) = guest_stream else {
+                tracing::warn!(
+                    session_id = %session_id,
+                    guest_cid = cid,
+                    "Timed out connecting to guest AF_VSOCK file-transfer listener for 0x05 stream"
+                );
+                let _ = send.reset(5u32.into());
+                return;
+            };
+            let mut quic_stream = QuicBiStream::new(send, recv);
+            tokio::select! {
+                _ = tokio::io::copy_bidirectional(&mut quic_stream, &mut guest_stream) => {}
+                () = wait_session_cancelled(&mut cancel_rx) => {}
+            }
+        }
+        GuestControlTarget::KataHvsock { hvsock_path } => {
+            let guest_stream = tokio::select! {
+                biased;
+                _ = send.stopped() => return,
+                () = wait_session_cancelled(&mut cancel_rx) => {
+                    let _ = send.reset(4u32.into());
+                    return;
+                }
+                stream = connect_kata_hvsock_port(&hvsock_path, DEFAULT_FILE_TRANSFER_VSOCK_PORT) => stream,
+            };
+            let Some(mut guest_stream) = guest_stream else {
+                tracing::warn!(
+                    session_id = %session_id,
+                    hvsock = %hvsock_path.display(),
+                    "Timed out connecting to guest hybrid-vsock file-transfer listener for 0x05 stream"
+                );
+                let _ = send.reset(5u32.into());
+                return;
+            };
+            let mut quic_stream = QuicBiStream::new(send, recv);
+            tokio::select! {
+                _ = tokio::io::copy_bidirectional(&mut quic_stream, &mut guest_stream) => {}
+                () = wait_session_cancelled(&mut cancel_rx) => {}
+            }
+        }
+        GuestControlTarget::LocalUds(_) => {
+            let uds_path = service.file_transfer_uds_path(session_id);
+            let connect_res = tokio::select! {
+                biased;
+                _ = send.stopped() => return,
+                () = wait_session_cancelled(&mut cancel_rx) => {
+                    let _ = send.reset(4u32.into());
+                    return;
+                }
+                res = connect_local_uds_bounded(&uds_path, GUEST_CONNECT_RETRY_TIMEOUT) => res,
+            };
+            let mut guest_stream = match connect_res {
+                Ok(Some(stream)) => stream,
+                Ok(None) | Err(_) => {
+                    tracing::warn!(
+                        session_id = %session_id,
+                        path = %uds_path.display(),
+                        "Failed connecting to guest file-transfer UDS for 0x05 stream"
                     );
                     let _ = send.reset(5u32.into());
                     return;

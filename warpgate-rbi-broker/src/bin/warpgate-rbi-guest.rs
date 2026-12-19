@@ -9,11 +9,13 @@ use tracing_subscriber::EnvFilter;
 use warpgate_rbi_broker::{
     AsyncByteStream, CdpBridgeOutcome, ChromiumLaunchConfig, DEFAULT_CA_CERT_PATH,
     DEFAULT_CHROMIUM_GID, DEFAULT_CHROMIUM_UID, DEFAULT_GUEST_PROXY_ADDR, DEFAULT_POLICY_DIR,
-    EgressDialer, GuestFsPaths, H264CaptureConfig, LoopbackProxyForwarder,
-    UdsEgressDialer, VsockEgressDialer, accept_host_media_vsock,
+    EgressDialer, GuestFileTransferConfig, GuestFsPaths, H264CaptureConfig,
+    LoopbackProxyForwarder, UdsEgressDialer, VsockEgressDialer, accept_host_media_vsock,
     accept_single_shot_handshake_uds_with_stream, accept_single_shot_handshake_vsock_with_stream,
     bridge_stream_to_cdp_pipe, build_chromium_launch_spec, build_ffmpeg_command,
-    build_xvfb_command, is_h264_capture_available, serve_h264_stream, terminate_child_gracefully,
+    build_xvfb_command, cleanup_guest_sas_dirs, is_h264_capture_available, prepare_guest_sas_dirs,
+    serve_file_transfer_uds, serve_file_transfer_vsock, serve_h264_stream,
+    terminate_child_gracefully, DEFAULT_GUEST_SAS_DIR,
 };
 
 const CHILD_TERMINATE_GRACE: Duration = Duration::from_secs(2);
@@ -76,6 +78,14 @@ struct Cli {
     /// Enables H.264 capture mode even when `GuestSessionConfig.h264_capture` is false.
     #[arg(long, default_value_t = false)]
     enable_h264: bool,
+
+    /// File-transfer UDS path or `vsock:<port>` for host-initiated SAS RPCs (default `vsock:3131`).
+    #[arg(long, default_value = "vsock:3131")]
+    file_transfer_socket: String,
+
+    /// Guest tmpfs staging root containing `in/` and `out/` subdirectories.
+    #[arg(long, default_value = DEFAULT_GUEST_SAS_DIR)]
+    sas_dir: PathBuf,
 }
 
 #[tokio::main]
@@ -261,7 +271,7 @@ async fn main() -> ExitCode {
         }
     };
 
-    let spawned = match launch_spec.spawn_with_cdp_pipe() {
+    let mut spawned = match launch_spec.spawn_with_cdp_pipe() {
         Ok(child) => child,
         Err(err) => {
             tracing::error!(error = %err, "Failed to spawn Chromium with CDP pipe FDs 3/4");
@@ -280,6 +290,45 @@ async fn main() -> ExitCode {
             run_media_server(media_socket, cap_cfg, media_shutdown_rx).await;
         })
     });
+
+    let sas_enabled = session_cfg.transfer_policy.upload || session_cfg.transfer_policy.download;
+    let ft_shutdown_rx = media_shutdown_tx.subscribe();
+    let file_transfer_task = if sas_enabled {
+        if let Err(err) = prepare_guest_sas_dirs(&cli.sas_dir, cli.chromium_gid) {
+            tracing::error!(error = %err, "Failed to prepare guest file-transfer staging directories");
+            let _ = media_shutdown_tx.send(true);
+            let _ = terminate_child_gracefully(&mut spawned.child, CHILD_TERMINATE_GRACE).await;
+            if let Some(mut xvfb) = xvfb_child {
+                let _ = terminate_child_gracefully(&mut xvfb, CHILD_TERMINATE_GRACE).await;
+            }
+            proxy_handle.shutdown().await;
+            return ExitCode::FAILURE;
+        }
+        let ft_cfg = GuestFileTransferConfig::from_session(
+            cli.sas_dir.clone(),
+            &session_cfg.transfer_policy,
+            cli.chromium_gid,
+        );
+        let ft_socket = cli.file_transfer_socket.clone();
+        Some(tokio::spawn(async move {
+            let res = if let Some(raw_port) = ft_socket.strip_prefix("vsock:") {
+                match raw_port.parse::<u32>() {
+                    Ok(port) => serve_file_transfer_vsock(port, ft_cfg, ft_shutdown_rx).await,
+                    Err(err) => Err(warpgate_rbi_broker::BrokerError::GuestConfig(format!(
+                        "invalid vsock file-transfer port '{raw_port}': {err}"
+                    ))),
+                }
+            } else {
+                serve_file_transfer_uds(PathBuf::from(&ft_socket).as_path(), ft_cfg, ft_shutdown_rx)
+                    .await
+            };
+            if let Err(err) = res {
+                tracing::warn!(error = %err, "Guest file-transfer RPC server exited with error");
+            }
+        }))
+    } else {
+        None
+    };
 
     let mut child = spawned.child;
     let to_chromium = spawned.to_chromium;
@@ -379,6 +428,19 @@ async fn main() -> ExitCode {
         .is_err()
     {
         handle.abort();
+    }
+    if let Some(mut handle) = file_transfer_task
+        && tokio::time::timeout(
+            CHILD_TERMINATE_GRACE + Duration::from_secs(1),
+            &mut handle,
+        )
+        .await
+        .is_err()
+    {
+        handle.abort();
+    }
+    if sas_enabled {
+        cleanup_guest_sas_dirs(&cli.sas_dir);
     }
     if let Some(mut xvfb) = xvfb_child {
         let _ = terminate_child_gracefully(&mut xvfb, CHILD_TERMINATE_GRACE).await;

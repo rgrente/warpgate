@@ -1,19 +1,39 @@
+use std::collections::HashMap;
 use std::ops::Deref;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant as StdInstant};
 
+use async_trait::async_trait;
+use tokio::io::AsyncReadExt;
 use tokio::sync::{Mutex, mpsc, watch};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-use warpgate_common::{RemoteBrowserSessionLimits, UserId, UserSessionId};
+use tracing::{debug, warn};
+use uuid::Uuid;
+use warpgate_common::{
+    RemoteBrowserSessionLimits, RemoteBrowserTransferPolicy, UserId, UserSessionId,
+};
 use warpgate_core::WarpgateServerHandle;
 use warpgate_db_entities::Target::TargetKind;
+use warpgate_rbi_broker::{
+    AsyncByteStream, BrokerError, GuestFileTransferRequest, GuestFileTransferResponse,
+    read_frame, write_frame,
+};
 use warpgate_web_clients_common::{ManagedSession, WebSession};
 
-use crate::audit::SessionRevokeReason;
+use crate::audit::{
+    FileTransferAuditDetails, FileTransferBlockReason, FileTransferDirection, IcapAuditStatus,
+    SessionRevokeReason, emit_file_transfer_blocked,
+};
+use crate::cdp::CdpDriver;
+use crate::file_transfer::{
+    ConsumedDownload, FileTransferRejection, SessionFileSas, sanitize_transfer_filename,
+};
 use crate::media::{DEFAULT_MAX_BUFFERED_FRAME_BYTES, DEFAULT_MAX_BUFFERED_FRAMES};
-use crate::protocol::{RbiClientMessage, RbiServerMessage};
+use crate::policy::{PolicyEventSink, SessionMetadata};
+use crate::protocol::{RbiClientMessage, RbiServerMessage, TransferChannel};
 
 /// Maximum queued inbound client input messages before shedding excess pointer moves.
 pub const INPUT_CHANNEL_CAPACITY: usize = 256;
@@ -38,10 +58,715 @@ impl RbiSessionTimers {
     }
 }
 
+/// TTL for a pending intercepted `<input type="file">` chooser request (5 minutes).
+pub const PENDING_FILE_CHOOSER_TTL: Duration = Duration::from_secs(300);
+/// Delay before issuing `CleanupUpload` on the guest after `DOM.setFileInputFiles`.
+pub const GUEST_UPLOAD_CLEANUP_DELAY: Duration = Duration::from_secs(60);
+/// Maximum concurrent in-flight browser downloads tracked per session.
+pub const MAX_IN_FLIGHT_DOWNLOADS: usize = 32;
+
+/// Connector opening a fresh host-initiated file-transfer RPC stream (`vsock:3131` or QUIC `0x05`).
+#[async_trait]
+pub trait GuestFileTransferConnector: Send + Sync {
+    async fn open(&self) -> Result<Box<dyn AsyncByteStream>, BrokerError>;
+}
+
+/// Local UDS connector bridged by `warpgate-rbi-broker` to guest `vsock:3131`.
+pub struct LocalUdsFileTransferConnector {
+    uds_path: PathBuf,
+}
+
+impl LocalUdsFileTransferConnector {
+    pub const fn new(uds_path: PathBuf) -> Self {
+        Self { uds_path }
+    }
+}
+
+#[async_trait]
+impl GuestFileTransferConnector for LocalUdsFileTransferConnector {
+    async fn open(&self) -> Result<Box<dyn AsyncByteStream>, BrokerError> {
+        let stream = tokio::net::UnixStream::connect(&self.uds_path).await?;
+        Ok(Box::new(stream))
+    }
+}
+
+/// Remote QUIC+mTLS connector opening host-initiated `0x05` `FileTransferTunnel` streams.
+pub struct RemoteQuicFileTransferConnector {
+    client: Arc<crate::remote_broker::RemoteQuicBrokerClient>,
+    session_id: Uuid,
+}
+
+impl RemoteQuicFileTransferConnector {
+    pub const fn new(
+        client: Arc<crate::remote_broker::RemoteQuicBrokerClient>,
+        session_id: Uuid,
+    ) -> Self {
+        Self { client, session_id }
+    }
+}
+
+#[async_trait]
+impl GuestFileTransferConnector for RemoteQuicFileTransferConnector {
+    async fn open(&self) -> Result<Box<dyn AsyncByteStream>, BrokerError> {
+        let stream = self.client.open_file_transfer_stream(self.session_id).await?;
+        Ok(Box::new(stream))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingFileChooser {
+    pub request_id: Uuid,
+    pub cdp_session_id: Option<String>,
+    pub backend_node_id: i64,
+    pub multiple: bool,
+    pub created_at: StdInstant,
+}
+
+/// Result returned when an upload passes the SAS inspection pipeline and is attached to Chromium.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileUploadSuccess {
+    pub transfer_id: Uuid,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub detected_mime: String,
+    pub filename: String,
+}
+
+/// Error returned when an upload fails policy, validation, inspection, or guest handoff.
+#[derive(Debug, Clone)]
+pub enum FileUploadError {
+    PolicyDisabled,
+    ChooserExpired,
+    InvalidRequest(String),
+    Rejected(FileTransferRejection),
+    GuestUnavailable(String),
+    SessionClosed,
+}
+
+/// Live session-scoped file transfer coordinator bound to [`RbiSession`].
+pub struct RbiFileTransferHandle {
+    sas: Arc<SessionFileSas>,
+    policy: RemoteBrowserTransferPolicy,
+    metadata: SessionMetadata,
+    driver: Arc<CdpDriver>,
+    connector: Option<Arc<dyn GuestFileTransferConnector>>,
+    policy_event_sink: Option<PolicyEventSink>,
+    cancel: CancellationToken,
+    session: Arc<RbiSession>,
+    pending_chooser: Mutex<Option<PendingFileChooser>>,
+    in_flight_downloads: Mutex<HashMap<String, String>>,
+    cleanup_delay: Duration,
+}
+
+impl RbiFileTransferHandle {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        sas: Arc<SessionFileSas>,
+        policy: RemoteBrowserTransferPolicy,
+        metadata: SessionMetadata,
+        driver: Arc<CdpDriver>,
+        connector: Option<Arc<dyn GuestFileTransferConnector>>,
+        policy_event_sink: Option<PolicyEventSink>,
+        cancel: CancellationToken,
+        session: Arc<RbiSession>,
+    ) -> Self {
+        Self {
+            sas,
+            policy,
+            metadata,
+            driver,
+            connector,
+            policy_event_sink,
+            cancel,
+            session,
+            pending_chooser: Mutex::new(None),
+            in_flight_downloads: Mutex::new(HashMap::new()),
+            cleanup_delay: GUEST_UPLOAD_CLEANUP_DELAY,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_cleanup_delay(mut self, delay: Duration) -> Self {
+        self.cleanup_delay = delay;
+        self
+    }
+
+    pub fn sas(&self) -> &Arc<SessionFileSas> {
+        &self.sas
+    }
+
+    pub const fn policy(&self) -> &RemoteBrowserTransferPolicy {
+        &self.policy
+    }
+
+    fn record_policy_event(
+        &self,
+        allowed: bool,
+        direction: FileTransferDirection,
+        sha256: &str,
+        size_bytes: u64,
+        detected_mime: &str,
+        verdict: &str,
+    ) {
+        if let Some(sink) = &self.policy_event_sink {
+            let event = if allowed {
+                "file_transfer_allowed"
+            } else {
+                "file_transfer_blocked"
+            };
+            let detail = format!(
+                "{} sha256={} size={} mime={} {}",
+                direction.as_str(),
+                sha256,
+                size_bytes,
+                detected_mime,
+                verdict
+            );
+            sink.emit(event, &detail);
+        }
+    }
+
+    /// Registers a pending intercepted `<input type="file">` chooser and notifies the viewer UI.
+    pub async fn register_file_chooser(
+        &self,
+        cdp_session_id: Option<String>,
+        backend_node_id: Option<i64>,
+        multiple: bool,
+    ) {
+        let Some(backend_node_id) = backend_node_id else {
+            warn!(
+                session_id = %self.metadata.session_id,
+                "Ignoring Page.fileChooserOpened without backendNodeId"
+            );
+            return;
+        };
+        let request_id = Uuid::new_v4();
+        *self.pending_chooser.lock().await = Some(PendingFileChooser {
+            request_id,
+            cdp_session_id,
+            backend_node_id,
+            multiple,
+            created_at: StdInstant::now(),
+        });
+        self.session
+            .push(RbiServerMessage::FileChooserRequested {
+                request_id,
+                multiple,
+                accept: Vec::new(),
+                max_file_size_bytes: self.policy.file_transfer.max_file_size_bytes,
+                allowed_mime_types: self.policy.file_transfer.allowed_mime_types.clone(),
+            })
+            .await;
+    }
+
+    pub async fn cancel_file_chooser(&self, request_id: Uuid) {
+        let mut guard = self.pending_chooser.lock().await;
+        if guard.as_ref().is_some_and(|c| c.request_id == request_id) {
+            *guard = None;
+        }
+    }
+
+    pub async fn dismiss_download(&self, transfer_id: Uuid) -> bool {
+        self.sas.dismiss_download(transfer_id).await
+    }
+
+    pub async fn take_download(&self, transfer_id: Uuid) -> Option<ConsumedDownload> {
+        self.sas.take_download_for_serve(transfer_id).await
+    }
+
+    pub async fn record_download_begin(&self, guid: String, suggested_filename: String) {
+        let mut guard = self.in_flight_downloads.lock().await;
+        if guard.len() >= MAX_IN_FLIGHT_DOWNLOADS {
+            let _ = self.driver.cancel_download(&guid, None).await;
+            return;
+        }
+        guard.insert(guid, sanitize_transfer_filename(&suggested_filename));
+    }
+
+    /// Inspects `Browser.downloadProgress` for early oversized-download cancellation.
+    /// Returns `Some(filename)` when `state == "completed"` and ready for pull.
+    pub async fn handle_download_progress(
+        &self,
+        guid: &str,
+        state: &str,
+        total_bytes: u64,
+        received_bytes: u64,
+    ) -> Option<String> {
+        let max_bytes = self.policy.file_transfer.max_file_size_bytes;
+        let observed = total_bytes.max(received_bytes);
+        if observed > max_bytes {
+            let filename = self
+                .in_flight_downloads
+                .lock()
+                .await
+                .remove(guid)
+                .unwrap_or_else(|| "download.bin".to_owned());
+            let _ = self.driver.cancel_download(guid, None).await;
+            emit_file_transfer_blocked(
+                &self.metadata,
+                &FileTransferAuditDetails {
+                    direction: FileTransferDirection::Download,
+                    transfer_id: Uuid::new_v4(),
+                    sha256: "",
+                    size_bytes: observed,
+                    detected_mime: "",
+                    filename: &filename,
+                    icap_status: IcapAuditStatus::Skipped,
+                    icap_profile: self.policy.file_transfer.icap_profile.as_deref(),
+                },
+                FileTransferBlockReason::SizeLimitExceeded,
+                None,
+            );
+            self.record_policy_event(
+                false,
+                FileTransferDirection::Download,
+                "",
+                observed,
+                "",
+                FileTransferBlockReason::SizeLimitExceeded.as_str(),
+            );
+            self.session
+                .push(RbiServerMessage::TransferBlocked {
+                    channel: TransferChannel::Download,
+                })
+                .await;
+            self.session
+                .push(RbiServerMessage::FileTransferError {
+                    channel: TransferChannel::Download,
+                    reason: FileTransferBlockReason::SizeLimitExceeded.as_str().to_owned(),
+                    filename: Some(filename),
+                })
+                .await;
+            return None;
+        }
+
+        if state.eq_ignore_ascii_case("canceled") || state.eq_ignore_ascii_case("cancelled") {
+            self.in_flight_downloads.lock().await.remove(guid);
+            return None;
+        }
+
+        if state.eq_ignore_ascii_case("completed") {
+            let filename = self
+                .in_flight_downloads
+                .lock()
+                .await
+                .remove(guid)
+                .unwrap_or_else(|| "download.bin".to_owned());
+            return Some(filename);
+        }
+
+        None
+    }
+
+    /// Runs the full upload pipeline: verify pending chooser -> SAS 4-stage inspection ->
+    /// `StageUpload` via `vsock:3131` -> CDP `DOM.setFileInputFiles` -> immediate host unlink ->
+    /// delayed guest `CleanupUpload`.
+    pub async fn handle_upload<R>(
+        &self,
+        request_id: Uuid,
+        raw_filename: &str,
+        reader: R,
+    ) -> Result<FileUploadSuccess, FileUploadError>
+    where
+        R: tokio::io::AsyncRead + Unpin,
+    {
+        if !self.policy.upload {
+            return Err(FileUploadError::PolicyDisabled);
+        }
+        if self.cancel.is_cancelled() || self.sas.is_closed().await {
+            return Err(FileUploadError::SessionClosed);
+        }
+
+        let chooser = {
+            let guard = self.pending_chooser.lock().await;
+            let Some(c) = guard.as_ref() else {
+                return Err(FileUploadError::ChooserExpired);
+            };
+            if c.request_id != request_id {
+                return Err(FileUploadError::InvalidRequest(
+                    "upload request_id does not match active file chooser".to_owned(),
+                ));
+            }
+            if c.created_at.elapsed() > PENDING_FILE_CHOOSER_TTL {
+                drop(guard);
+                *self.pending_chooser.lock().await = None;
+                return Err(FileUploadError::ChooserExpired);
+            }
+            c.clone()
+        };
+
+        let Some(connector) = &self.connector else {
+            return Err(FileUploadError::GuestUnavailable(
+                "file-transfer guest channel is not available".to_owned(),
+            ));
+        };
+
+        let verified = match self
+            .sas
+            .inspect_stream(FileTransferDirection::Upload, raw_filename, reader, &self.cancel)
+            .await
+        {
+            Ok(v) => v,
+            Err(rej) => {
+                self.record_policy_event(
+                    false,
+                    FileTransferDirection::Upload,
+                    &rej.sha256,
+                    rej.size_bytes,
+                    &rej.detected_mime,
+                    rej.reason.as_str(),
+                );
+                self.session
+                    .push(RbiServerMessage::FileTransferError {
+                        channel: TransferChannel::Upload,
+                        reason: rej.reason.as_str().to_owned(),
+                        filename: Some(rej.filename.clone()),
+                    })
+                    .await;
+                return Err(FileUploadError::Rejected(rej));
+            }
+        };
+
+        // Stream verified bytes to guest via host-initiated StageUpload RPC.
+        let mut guest_stream = connector.open().await.map_err(|err| {
+            FileUploadError::GuestUnavailable(format!("failed opening guest ft stream: {err}"))
+        })?;
+        write_frame(
+            &mut guest_stream,
+            &GuestFileTransferRequest::StageUpload {
+                transfer_id: verified.transfer_id,
+                filename: verified.filename.clone(),
+                size_bytes: verified.size_bytes,
+            },
+        )
+        .await
+        .map_err(|err| FileUploadError::GuestUnavailable(err.to_string()))?;
+
+        let mut file = tokio::fs::File::open(&verified.path)
+            .await
+            .map_err(|err| FileUploadError::GuestUnavailable(err.to_string()))?;
+        let copy_res = tokio::io::copy(&mut file, &mut guest_stream).await;
+        drop(file);
+        if let Err(err) = copy_res {
+            return Err(FileUploadError::GuestUnavailable(format!(
+                "failed streaming upload to guest: {err}"
+            )));
+        }
+        use tokio::io::AsyncWriteExt;
+        guest_stream
+            .flush()
+            .await
+            .map_err(|err| FileUploadError::GuestUnavailable(err.to_string()))?;
+
+        let resp: Option<GuestFileTransferResponse> =
+            read_frame(&mut guest_stream).await.map_err(|err| {
+                FileUploadError::GuestUnavailable(format!("failed reading StageUpload ack: {err}"))
+            })?;
+        let guest_path = match resp {
+            Some(GuestFileTransferResponse::UploadStaged { guest_path }) => guest_path,
+            Some(GuestFileTransferResponse::Error { code, message }) => {
+                return Err(FileUploadError::GuestUnavailable(format!(
+                    "guest rejected StageUpload ({code:?}): {message}"
+                )));
+            }
+            other => {
+                return Err(FileUploadError::GuestUnavailable(format!(
+                    "unexpected StageUpload response: {other:?}"
+                )));
+            }
+        };
+
+        // Attach staged guest file via CDP DOM.setFileInputFiles and consume chooser.
+        let guest_path_str = guest_path.to_string_lossy().into_owned();
+        if let Err(err) = self
+            .driver
+            .set_file_input_files(
+                chooser.backend_node_id,
+                &[guest_path_str],
+                chooser.cdp_session_id.as_deref(),
+            )
+            .await
+        {
+            let transfer_id = verified.transfer_id;
+            let sha256 = verified.sha256.clone();
+            let size_bytes = verified.size_bytes;
+            let detected_mime = verified.detected_mime.clone();
+            let filename = verified.filename.clone();
+            let icap_status = verified.icap_status;
+            // Best-effort immediate guest cleanup so no orphan staged file remains in guest tmpfs.
+            if let Ok(mut cleanup_stream) = connector.open().await {
+                let _ = write_frame(
+                    &mut cleanup_stream,
+                    &GuestFileTransferRequest::CleanupUpload { transfer_id },
+                )
+                .await;
+                let _ = read_frame::<_, GuestFileTransferResponse>(&mut cleanup_stream).await;
+            }
+            emit_file_transfer_blocked(
+                &self.metadata,
+                &FileTransferAuditDetails {
+                    direction: FileTransferDirection::Upload,
+                    transfer_id,
+                    sha256: &sha256,
+                    size_bytes,
+                    detected_mime: &detected_mime,
+                    filename: &filename,
+                    icap_status,
+                    icap_profile: self.policy.file_transfer.icap_profile.as_deref(),
+                },
+                FileTransferBlockReason::GuestTransferFailed,
+                None,
+            );
+            self.record_policy_event(
+                false,
+                FileTransferDirection::Upload,
+                &sha256,
+                size_bytes,
+                &detected_mime,
+                FileTransferBlockReason::GuestTransferFailed.as_str(),
+            );
+            verified.delete_now();
+            return Err(FileUploadError::GuestUnavailable(format!(
+                "CDP DOM.setFileInputFiles failed: {err}"
+            )));
+        }
+        {
+            let mut guard = self.pending_chooser.lock().await;
+            if guard.as_ref().is_some_and(|c| c.request_id == request_id) {
+                *guard = None;
+            }
+        }
+
+        let transfer_id = verified.transfer_id;
+        let sha256 = verified.sha256.clone();
+        let size_bytes = verified.size_bytes;
+        let detected_mime = verified.detected_mime.clone();
+        let filename = verified.filename.clone();
+        // Immediately wipe host `.verified` staging file after handoff to guest.
+        verified.delete_now();
+
+        self.record_policy_event(
+            true,
+            FileTransferDirection::Upload,
+            &sha256,
+            size_bytes,
+            &detected_mime,
+            "allowed",
+        );
+
+        // Schedule best-effort guest `CleanupUpload` after Chromium reads the staged file.
+        let cleanup_connector = Arc::clone(connector);
+        let cleanup_delay = self.cleanup_delay;
+        let cancel_clone = self.cancel.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = tokio::time::sleep(cleanup_delay) => {}
+                () = cancel_clone.cancelled() => return,
+            }
+            if let Ok(mut stream) = cleanup_connector.open().await {
+                let _ = write_frame(
+                    &mut stream,
+                    &GuestFileTransferRequest::CleanupUpload { transfer_id },
+                )
+                .await;
+                let _ = read_frame::<_, GuestFileTransferResponse>(&mut stream).await;
+            }
+        });
+
+        Ok(FileUploadSuccess {
+            transfer_id,
+            sha256,
+            size_bytes,
+            detected_mime,
+            filename,
+        })
+    }
+
+    /// Pulls a completed download from the guest via `PullDownload` (which immediately unlinks the
+    /// guest copy), runs the 4-stage SAS inspection pipeline, stores the verified copy for one-shot
+    /// owner retrieval, and notifies `WebRbi.svelte` (`DownloadReady` or `FileTransferError`).
+    pub async fn pull_and_inspect_download(&self, guid: String, filename: String) {
+        if !self.policy.download || self.cancel.is_cancelled() || self.sas.is_closed().await {
+            return;
+        }
+        let Some(connector) = &self.connector else {
+            debug!(
+                session_id = %self.metadata.session_id,
+                "Cannot pull download: guest file-transfer connector unavailable"
+            );
+            return;
+        };
+
+        let mut guest_stream = match connector.open().await {
+            Ok(s) => s,
+            Err(err) => {
+                warn!(
+                    session_id = %self.metadata.session_id,
+                    error = %err,
+                    "Failed opening guest file-transfer stream for PullDownload"
+                );
+                self.session
+                    .push(RbiServerMessage::FileTransferError {
+                        channel: TransferChannel::Download,
+                        reason: FileTransferBlockReason::GuestTransferFailed
+                            .as_str()
+                            .to_owned(),
+                        filename: Some(filename),
+                    })
+                    .await;
+                return;
+            }
+        };
+
+        let max_bytes = self.policy.file_transfer.max_file_size_bytes;
+        if let Err(err) = write_frame(
+            &mut guest_stream,
+            &GuestFileTransferRequest::PullDownload { guid, max_bytes },
+        )
+        .await
+        {
+            warn!(session_id = %self.metadata.session_id, error = %err, "Failed sending PullDownload");
+            return;
+        }
+
+        let resp: Option<GuestFileTransferResponse> = match read_frame(&mut guest_stream).await {
+            Ok(r) => r,
+            Err(err) => {
+                warn!(session_id = %self.metadata.session_id, error = %err, "Failed reading PullDownload ack");
+                return;
+            }
+        };
+        let size_bytes = match resp {
+            Some(GuestFileTransferResponse::DownloadReady { size_bytes, .. }) => size_bytes,
+            Some(GuestFileTransferResponse::Error { code, message }) => {
+                warn!(
+                    session_id = %self.metadata.session_id,
+                    ?code,
+                    %message,
+                    "Guest rejected PullDownload"
+                );
+                let reason = match code {
+                    warpgate_rbi_broker::GuestFileTransferErrorCode::SizeLimitExceeded => {
+                        FileTransferBlockReason::SizeLimitExceeded
+                    }
+                    _ => FileTransferBlockReason::GuestTransferFailed,
+                };
+                emit_file_transfer_blocked(
+                    &self.metadata,
+                    &FileTransferAuditDetails {
+                        direction: FileTransferDirection::Download,
+                        transfer_id: Uuid::new_v4(),
+                        sha256: "",
+                        size_bytes: 0,
+                        detected_mime: "",
+                        filename: &filename,
+                        icap_status: IcapAuditStatus::Skipped,
+                        icap_profile: self.policy.file_transfer.icap_profile.as_deref(),
+                    },
+                    reason,
+                    None,
+                );
+                self.record_policy_event(
+                    false,
+                    FileTransferDirection::Download,
+                    "",
+                    0,
+                    "",
+                    reason.as_str(),
+                );
+                self.session
+                    .push(RbiServerMessage::TransferBlocked {
+                        channel: TransferChannel::Download,
+                    })
+                    .await;
+                self.session
+                    .push(RbiServerMessage::FileTransferError {
+                        channel: TransferChannel::Download,
+                        reason: reason.as_str().to_owned(),
+                        filename: Some(filename),
+                    })
+                    .await;
+                return;
+            }
+            _ => return,
+        };
+
+        let bounded_reader = guest_stream.take(size_bytes.min(max_bytes.saturating_add(1)));
+        match self
+            .sas
+            .inspect_stream(
+                FileTransferDirection::Download,
+                &filename,
+                bounded_reader,
+                &self.cancel,
+            )
+            .await
+        {
+            Ok(verified) => {
+                let transfer_id = verified.transfer_id;
+                let sha256 = verified.sha256.clone();
+                let verified_size = verified.size_bytes;
+                let mime_type = verified.detected_mime.clone();
+                let safe_name = verified.filename.clone();
+                if self.sas.store_download(verified).await.is_ok() {
+                    self.record_policy_event(
+                        true,
+                        FileTransferDirection::Download,
+                        &sha256,
+                        verified_size,
+                        &mime_type,
+                        "allowed",
+                    );
+                    self.session
+                        .push(RbiServerMessage::DownloadReady {
+                            transfer_id,
+                            filename: safe_name,
+                            size_bytes: verified_size,
+                            mime_type,
+                            sha256,
+                        })
+                        .await;
+                }
+            }
+            Err(rej) => {
+                self.record_policy_event(
+                    false,
+                    FileTransferDirection::Download,
+                    &rej.sha256,
+                    rej.size_bytes,
+                    &rej.detected_mime,
+                    rej.reason.as_str(),
+                );
+                self.session
+                    .push(RbiServerMessage::TransferBlocked {
+                        channel: TransferChannel::Download,
+                    })
+                    .await;
+                self.session
+                    .push(RbiServerMessage::FileTransferError {
+                        channel: TransferChannel::Download,
+                        reason: rej.reason.as_str().to_owned(),
+                        filename: Some(rej.filename),
+                    })
+                    .await;
+            }
+        }
+    }
+
+    /// Cancels any pending chooser and wipes all session-scoped staged files immediately.
+    pub async fn close_and_wipe(&self) {
+        *self.pending_chooser.lock().await = None;
+        self.in_flight_downloads.lock().await.clear();
+        self.sas.close_and_wipe().await;
+    }
+}
+
 /// Live RBI session held in [`crate::RbiClientManager`], wrapping `WebSession<RbiServerMessage>`.
 pub struct RbiSession {
     core: WebSession<RbiServerMessage>,
     input_tx: OnceLock<mpsc::Sender<RbiClientMessage>>,
+    file_transfer: Mutex<Option<Arc<RbiFileTransferHandle>>>,
+    sas_session_dir: OnceLock<PathBuf>,
     activity_tx: watch::Sender<Instant>,
     revoke_reason: Mutex<Option<SessionRevokeReason>>,
     latest_navigation_state: Mutex<Option<(String, bool, bool)>>,
@@ -77,6 +802,8 @@ impl RbiSession {
                 Some(byte_cap),
             ),
             input_tx: OnceLock::new(),
+            file_transfer: Mutex::new(None),
+            sas_session_dir: OnceLock::new(),
             activity_tx,
             revoke_reason: Mutex::new(None),
             latest_navigation_state: Mutex::new(None),
@@ -108,6 +835,27 @@ impl RbiSession {
     /// Binds the inbound client-input channel consumed by the CDP driver task.
     pub fn bind_input(&self, input_tx: mpsc::Sender<RbiClientMessage>) {
         let _ = self.input_tx.set(input_tx);
+    }
+
+    /// Binds the session's controlled file-transfer coordinator.
+    pub async fn bind_file_transfer(&self, handle: Arc<RbiFileTransferHandle>) {
+        let _ = self.sas_session_dir.set(handle.sas().session_dir().to_path_buf());
+        *self.file_transfer.lock().await = Some(handle);
+    }
+
+    /// Returns the session's controlled file-transfer coordinator, if bound.
+    pub async fn file_transfer_handle(&self) -> Option<Arc<RbiFileTransferHandle>> {
+        self.file_transfer.lock().await.clone()
+    }
+
+    /// Clears and wipes the session's controlled file-transfer staging area.
+    pub async fn clear_file_transfer(&self) {
+        if let Some(handle) = self.file_transfer.lock().await.take() {
+            handle.close_and_wipe().await;
+        }
+        if let Some(dir) = self.sas_session_dir.get() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     /// Subscribes to user-activity timestamps for the `idle_timeout` enforcement loop.
@@ -168,6 +916,7 @@ impl RbiSession {
                 *guard = Some(reason);
             }
         }
+        self.clear_file_transfer().await;
         self.core.abort();
     }
 
@@ -220,6 +969,9 @@ impl ManagedSession for RbiSession {
     }
 
     fn on_removed(&self) {
+        if let Some(dir) = self.sas_session_dir.get() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
         self.core.abort();
     }
 }

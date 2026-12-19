@@ -1039,6 +1039,7 @@ async fn active_revocation_live_target_policy_edit_closes_ws_immediately_and_des
                 upload: true,
                 download: true,
                 print: true,
+                ..Default::default()
             },
         )
         .await;

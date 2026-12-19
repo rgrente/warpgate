@@ -89,6 +89,7 @@ fn make_rbi_target(name: &str, url: &str) -> Target {
                 upload: false,
                 download: false,
                 print: false,
+                ..Default::default()
             },
             session_limits: RemoteBrowserSessionLimits::default(),
             egress_auth: RemoteBrowserEgressAuth::default(),

@@ -1083,6 +1083,112 @@ impl AuthorizationConfig {
     }
 }
 
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum IcapFailMode {
+    #[default]
+    FailClosed,
+}
+
+const fn _default_icap_connect_timeout_seconds() -> u32 {
+    3
+}
+
+const fn _default_icap_scan_timeout_seconds() -> u32 {
+    30
+}
+
+const fn _default_icap_preview_bytes() -> usize {
+    4096
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, JsonSchema)]
+pub struct IcapScannerConfig {
+    /// `icap://host:1344/service` or `icaps://host:11344/service`
+    pub url: String,
+    /// TLS verification and optional custom CA when using `icaps://` (default `verify = true`).
+    #[serde(default)]
+    pub tls: Tls,
+    /// TCP/TLS connect timeout in seconds (default 3, range 1..=60).
+    #[serde(default = "_default_icap_connect_timeout_seconds")]
+    #[schemars(range(min = 1, max = 60))]
+    pub connect_timeout_seconds: u32,
+    /// Full scan timeout in seconds (default 30, range 1..=300).
+    #[serde(default = "_default_icap_scan_timeout_seconds")]
+    #[schemars(range(min = 1, max = 300))]
+    pub scan_timeout_seconds: u32,
+    /// Preview bytes advertised in ICAP `Preview:` header (default 4096, max 65536).
+    #[serde(default = "_default_icap_preview_bytes")]
+    #[schemars(range(min = 0, max = 65536))]
+    pub preview_bytes: usize,
+    /// Always `fail_closed` in Lot 2.3 (reject transfer if ICAP errors or times out).
+    #[serde(default)]
+    pub fail_mode: IcapFailMode,
+}
+
+impl IcapScannerConfig {
+    pub fn validate(&self, profile_name: &str) -> Result<(), String> {
+        if !is_valid_icap_profile_name(profile_name) {
+            return Err(format!(
+                "invalid ICAP profile name {profile_name:?}: expected 1..={MAX_RBI_ICAP_PROFILE_NAME_LEN} characters matching [A-Za-z0-9._-]"
+            ));
+        }
+        if self.url.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(format!(
+                "ICAP scanner profile {profile_name:?} URL must not contain control characters"
+            ));
+        }
+        let parsed = url::Url::parse(&self.url)
+            .map_err(|e| format!("invalid ICAP scanner profile {profile_name:?} URL: {e}"))?;
+        if !matches!(parsed.scheme(), "icap" | "icaps") {
+            return Err(format!(
+                "ICAP scanner profile {profile_name:?} URL must use icap:// or icaps:// scheme"
+            ));
+        }
+        if !parsed.has_host() {
+            return Err(format!(
+                "ICAP scanner profile {profile_name:?} URL must include a host"
+            ));
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(format!(
+                "ICAP scanner profile {profile_name:?} URL must not contain embedded credentials"
+            ));
+        }
+        if parsed.fragment().is_some() {
+            return Err(format!(
+                "ICAP scanner profile {profile_name:?} URL must not contain a fragment"
+            ));
+        }
+        if !(1..=60).contains(&self.connect_timeout_seconds) {
+            return Err(format!(
+                "ICAP scanner profile {profile_name:?} connect_timeout_seconds must be between 1 and 60"
+            ));
+        }
+        if !(1..=300).contains(&self.scan_timeout_seconds) {
+            return Err(format!(
+                "ICAP scanner profile {profile_name:?} scan_timeout_seconds must be between 1 and 300"
+            ));
+        }
+        if self.preview_bytes > 65_536 {
+            return Err(format!(
+                "ICAP scanner profile {profile_name:?} preview_bytes must be at most 65536"
+            ));
+        }
+        self.tls.check_ca().map_err(|e| {
+            format!("ICAP scanner profile {profile_name:?} has invalid TLS CA certificate: {e}")
+        })?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Default, JsonSchema)]
+pub struct RbiServerConfig {
+    /// Operator-managed named ICAP scanner profiles referenced by `file_transfer.icap_profile`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub icap_scanners: BTreeMap<String, IcapScannerConfig>,
+}
+
 #[derive(Debug, Deserialize, Serialize, Clone, JsonSchema)]
 pub struct WarpgateConfigStore {
     #[serde(default)]
@@ -1128,6 +1234,9 @@ pub struct WarpgateConfigStore {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization: Option<AuthorizationConfig>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rbi: Option<RbiServerConfig>,
 }
 
 impl Default for WarpgateConfigStore {
@@ -1146,6 +1255,7 @@ impl Default for WarpgateConfigStore {
             rdp: <_>::default(),
             log: <_>::default(),
             authorization: None,
+            rbi: None,
         }
     }
 }
@@ -1202,6 +1312,16 @@ impl WarpgateConfig {
                     .to_owned(),
             );
         }
+
+        if let Some(rbi) = self.store.rbi.as_ref() {
+            for (name, scanner) in &rbi.icap_scanners {
+                if let Err(err) = scanner.validate(name) {
+                    emit_config_warning(format!(
+                        "Invalid `rbi.icap_scanners.{name}` configuration: {err}"
+                    ));
+                }
+            }
+        }
     }
 }
 
@@ -1218,6 +1338,40 @@ mod tests {
         let config = config.as_object().unwrap();
 
         assert!(!config.contains_key("recordings"));
+        assert!(!config.contains_key("rbi"));
+    }
+
+    #[test]
+    fn icap_scanner_config_validation_rejects_ssrf_and_invalid_urls() {
+        use super::IcapScannerConfig;
+
+        let ok = IcapScannerConfig {
+            url: "icaps://icap.corp.internal:11344/avscan".into(),
+            tls: Default::default(),
+            connect_timeout_seconds: 3,
+            scan_timeout_seconds: 30,
+            preview_bytes: 4096,
+            fail_mode: Default::default(),
+        };
+        assert!(ok.validate("corp-av").is_ok());
+
+        for bad_url in [
+            "http://icap.corp.internal:1344/av",
+            "https://icap.corp.internal/av",
+            "icap://user:pass@icap.corp.internal:1344/av",
+            "icap:///no-host",
+            "icap://icap.corp.internal:1344/av#frag",
+            "icap://icap.corp.internal:1344/av\r\nInjected: 1",
+        ] {
+            let mut bad = ok.clone();
+            bad.url = bad_url.into();
+            assert!(bad.validate("corp-av").is_err(), "expected {bad_url:?} rejected");
+        }
+
+        assert!(ok.validate("bad/profile").is_err());
+        let mut bad_preview = ok.clone();
+        bad_preview.preview_bytes = 65_537;
+        assert!(bad_preview.validate("corp-av").is_err());
     }
 
     #[test]

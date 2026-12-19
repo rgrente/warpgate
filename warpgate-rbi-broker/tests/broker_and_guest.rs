@@ -432,7 +432,8 @@ fn ctr_kata_runtime_builds_hardened_args_and_parses_containers() {
     // Writable tmpfs mounts required under `--read-only` rootfs, WITHOUT overlaying `/etc/ssl/certs`.
     for expected_mount in [
         "type=tmpfs,src=tmpfs,dst=/etc/chromium/policies/managed,options=rw:nosuid:nodev:noexec:mode=0755",
-        "type=tmpfs,src=tmpfs,dst=/run/warpgate-rbi-guest,options=rw:nosuid:nodev:mode=0700",
+        "type=tmpfs,src=tmpfs,dst=/run/warpgate-rbi-guest,options=rw:nosuid:nodev:mode=0711",
+        "type=tmpfs,src=tmpfs,dst=/run/warpgate-rbi-guest/sas,options=rw:nosuid:nodev:noexec:mode=0755:size=268435456",
         "type=tmpfs,src=tmpfs,dst=/tmp,options=rw:nosuid:nodev:mode=1777:size=268435456",
     ] {
         assert!(
@@ -879,6 +880,7 @@ async fn guest_single_shot_handshake_writes_policy_and_ca_with_0755_0644_and_clo
             upload: false,
             download: false,
             print: true,
+            ..Default::default()
         },
         custom_ca_pem: Some(sample_ca.clone()),
         viewport_width: Some(1600),
@@ -1038,6 +1040,7 @@ fn chromium_managed_policy_disables_encrypted_client_hello_across_configs() {
             upload: true,
             download: true,
             print: true,
+            ..Default::default()
         },
         custom_ca_pem: Some(
             "-----BEGIN CERTIFICATE-----\nMIIBTEST\n-----END CERTIFICATE-----\n".to_owned(),
@@ -1388,7 +1391,7 @@ fn deploy_seccomp_and_kata_config_enforce_required_hardening() {
     let container_seccomp: serde_json::Value =
         serde_json::from_str(&container_seccomp_raw).unwrap();
     let container_syscalls = container_seccomp["syscalls"].as_array().unwrap();
-    for needed in ["link", "linkat"] {
+    for needed in ["link", "linkat", "fchown"] {
         let allowed = container_syscalls.iter().any(|rule| {
             rule["action"] == "SCMP_ACT_ALLOW"
                 && rule["names"]
@@ -1397,7 +1400,7 @@ fn deploy_seccomp_and_kata_config_enforce_required_hardening() {
         });
         assert!(
             allowed,
-            "seccomp-container.json must allow `{needed}` for Xvfb lock file creation in WRBI v2"
+            "seccomp-container.json must allow `{needed}` for Xvfb lock file / sas out dir in WRBI v2/2.3"
         );
     }
 }
@@ -2872,6 +2875,298 @@ async fn remote_quic_heartbeat_ttl_expiry_reaps_orphan_vm_cgroup_and_frees_max_s
     server_handle.shutdown().await;
 }
 
+#[tokio::test]
+async fn guest_file_transfer_stage_pull_unlink_symlink_and_traversal() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use warpgate_rbi_broker::{
+        GuestFileTransferConfig, GuestFileTransferErrorCode, GuestFileTransferRequest,
+        GuestFileTransferResponse, DEFAULT_GUEST_SAS_DIR, GUEST_SAS_IN_SUBDIR,
+        GUEST_SAS_OUT_SUBDIR, GUEST_SAS_UPLOAD_FILE_MODE, handle_file_transfer_stream,
+        prepare_guest_sas_dirs,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let sas_dir = tmp.path().join("sas");
+    prepare_guest_sas_dirs(&sas_dir, nix::unistd::Gid::effective().as_raw()).unwrap();
+
+    // Policy check: PromptForDownloadLocation == false & DownloadDirectory set when download=true.
+    let dl_cfg = GuestSessionConfig {
+        session_id: Uuid::new_v4(),
+        target_url: "https://app.example.com/".into(),
+        transfer_policy: GuestTransferPolicy {
+            clipboard: GuestClipboardMode::Disabled,
+            upload: true,
+            download: true,
+            print: false,
+            max_file_size_bytes: Some(1024),
+        },
+        custom_ca_pem: None,
+        viewport_width: Some(1280),
+        viewport_height: Some(720),
+        h264_capture: false,
+    };
+    let managed = build_chromium_managed_policy(&dl_cfg, DEFAULT_GUEST_PROXY_ADDR);
+    assert_eq!(managed["DownloadRestrictions"], 0);
+    assert_eq!(managed["PromptForDownloadLocation"], false);
+    assert_eq!(
+        managed["DownloadDirectory"],
+        format!("{DEFAULT_GUEST_SAS_DIR}/{GUEST_SAS_OUT_SUBDIR}")
+    );
+    assert_eq!(managed["FileSystemReadBlockedForUrls"], serde_json::json!(["*"]));
+    assert_eq!(managed["FileSystemWriteBlockedForUrls"], serde_json::json!(["*"]));
+
+    let ft_cfg = GuestFileTransferConfig {
+        sas_dir: sas_dir.clone(),
+        allow_upload: true,
+        allow_download: true,
+        max_file_size_bytes: 1024,
+        chromium_gid: nix::unistd::Gid::effective().as_raw(),
+    };
+
+    // 1. StageUpload writes flat sanitized basename with mode 0444.
+    let transfer_id = Uuid::new_v4();
+    let payload = b"%PDF-1.7 test upload bytes";
+    let (mut client, server) = tokio::io::duplex(4096);
+    let cfg_clone = ft_cfg.clone();
+    let srv = tokio::spawn(async move {
+        handle_file_transfer_stream(server, &cfg_clone).await.unwrap();
+    });
+    write_frame(
+        &mut client,
+        &GuestFileTransferRequest::StageUpload {
+            transfer_id,
+            filename: "../../etc/passwd/report.pdf".into(),
+            size_bytes: payload.len() as u64,
+        },
+    )
+    .await
+    .unwrap();
+    client.write_all(payload).await.unwrap();
+    client.flush().await.unwrap();
+    let resp: GuestFileTransferResponse = read_frame(&mut client).await.unwrap().unwrap();
+    srv.await.unwrap();
+    let guest_path = match resp {
+        GuestFileTransferResponse::UploadStaged { guest_path } => guest_path,
+        other => panic!("expected UploadStaged, got {other:?}"),
+    };
+    assert!(guest_path.starts_with(sas_dir.join(GUEST_SAS_IN_SUBDIR).join(transfer_id.to_string())));
+    assert_eq!(guest_path.file_name().unwrap(), "report.pdf");
+    assert_eq!(fs::read(&guest_path).unwrap(), payload);
+    assert_eq!(
+        fs::metadata(&guest_path).unwrap().permissions().mode() & 0o777,
+        GUEST_SAS_UPLOAD_FILE_MODE
+    );
+
+    // 2. CleanupUpload removes staged directory cleanly.
+    let (mut client, server) = tokio::io::duplex(4096);
+    let cfg_clone = ft_cfg.clone();
+    let srv = tokio::spawn(async move {
+        handle_file_transfer_stream(server, &cfg_clone).await.unwrap();
+    });
+    write_frame(
+        &mut client,
+        &GuestFileTransferRequest::CleanupUpload { transfer_id },
+    )
+    .await
+    .unwrap();
+    let resp: GuestFileTransferResponse = read_frame(&mut client).await.unwrap().unwrap();
+    srv.await.unwrap();
+    assert!(matches!(resp, GuestFileTransferResponse::UploadCleaned { .. }));
+    assert!(!guest_path.exists());
+
+    // 3. PullDownload streams regular file and immediately unlinks it in guest.
+    let dl_guid = Uuid::new_v4().to_string();
+    let dl_path = sas_dir.join(GUEST_SAS_OUT_SUBDIR).join(&dl_guid);
+    let dl_bytes = b"verified download content";
+    fs::write(&dl_path, dl_bytes).unwrap();
+    let (mut client, server) = tokio::io::duplex(4096);
+    let cfg_clone = ft_cfg.clone();
+    let srv = tokio::spawn(async move {
+        handle_file_transfer_stream(server, &cfg_clone).await.unwrap();
+    });
+    write_frame(
+        &mut client,
+        &GuestFileTransferRequest::PullDownload {
+            guid: dl_guid.clone(),
+            max_bytes: 1024,
+        },
+    )
+    .await
+    .unwrap();
+    let resp: GuestFileTransferResponse = read_frame(&mut client).await.unwrap().unwrap();
+    let sz = match resp {
+        GuestFileTransferResponse::DownloadReady { size_bytes, .. } => size_bytes,
+        other => panic!("expected DownloadReady, got {other:?}"),
+    };
+    let mut got = vec![0u8; sz as usize];
+    client.read_exact(&mut got).await.unwrap();
+    srv.await.unwrap();
+    assert_eq!(got, dl_bytes);
+    assert!(!dl_path.exists(), "guest download file MUST be unlinked immediately");
+
+    // 4. Symlink attack inside sas/out/<guid> is rejected via O_NOFOLLOW.
+    let secret_file = tmp.path().join("secret.txt");
+    fs::write(&secret_file, b"TOP_SECRET").unwrap();
+    let sym_guid = "symlink-attack-guid";
+    let sym_path = sas_dir.join(GUEST_SAS_OUT_SUBDIR).join(sym_guid);
+    std::os::unix::fs::symlink(&secret_file, &sym_path).unwrap();
+    let (mut client, server) = tokio::io::duplex(4096);
+    let cfg_clone = ft_cfg.clone();
+    let srv = tokio::spawn(async move {
+        handle_file_transfer_stream(server, &cfg_clone).await.unwrap();
+    });
+    write_frame(
+        &mut client,
+        &GuestFileTransferRequest::PullDownload {
+            guid: sym_guid.into(),
+            max_bytes: 1024,
+        },
+    )
+    .await
+    .unwrap();
+    let resp: GuestFileTransferResponse = read_frame(&mut client).await.unwrap().unwrap();
+    srv.await.unwrap();
+    assert!(matches!(
+        resp,
+        GuestFileTransferResponse::Error {
+            code: GuestFileTransferErrorCode::SymlinkRejected,
+            ..
+        }
+    ));
+
+    // 5. Path traversal guid is rejected with InvalidRequest.
+    for bad_guid in ["../secret.txt", "a/b", "..", ".hidden", "bad\\name"] {
+        let (mut client, server) = tokio::io::duplex(4096);
+        let cfg_clone = ft_cfg.clone();
+        let srv = tokio::spawn(async move {
+            handle_file_transfer_stream(server, &cfg_clone).await.unwrap();
+        });
+        write_frame(
+            &mut client,
+            &GuestFileTransferRequest::PullDownload {
+                guid: bad_guid.into(),
+                max_bytes: 1024,
+            },
+        )
+        .await
+        .unwrap();
+        let resp: GuestFileTransferResponse = read_frame(&mut client).await.unwrap().unwrap();
+        srv.await.unwrap();
+        assert!(
+            matches!(
+                resp,
+                GuestFileTransferResponse::Error {
+                    code: GuestFileTransferErrorCode::InvalidRequest,
+                    ..
+                }
+            ),
+            "expected InvalidRequest for {bad_guid:?}, got {resp:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn remote_quic_0x05_file_transfer_tunnel_bridges_host_initiated_rpcs() {
+    use tokio::io::AsyncWriteExt;
+    use warpgate_rbi_broker::{
+        GuestFileTransferConfig, GuestFileTransferRequest, GuestFileTransferResponse,
+        RemoteQuicBrokerListener, RemoteQuicTlsConfig, STREAM_KIND_FILE_TRANSFER_TUNNEL,
+        serve_file_transfer_uds,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let pki = TestMtlsPki::generate("rbi-worker.local");
+    let (uid, _) = current_uid_gid();
+    let runtime = Arc::new(MockContainerRuntime::new());
+    let broker_cfg = make_broker_config(
+        &tmp,
+        PeerAuthPolicy::allow_uids(vec![uid]),
+        Duration::from_secs(60),
+        Duration::from_secs(15),
+    );
+    let cgroup = CgroupManager::new(tmp.path().join("cgroup"));
+    let service = Arc::new(BrokerService::new(broker_cfg, cgroup, runtime));
+    let tls_cfg = RemoteQuicTlsConfig::from_pem_bytes(
+        pki.server_cert_pem.clone(),
+        pki.server_key_pem.clone(),
+        pki.ca_cert_pem.clone(),
+    );
+    let listener = RemoteQuicBrokerListener::bind(
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        &tls_cfg,
+        Arc::clone(&service),
+    )
+    .unwrap();
+    let server_addr = listener.local_addr();
+    let server_handle = listener.start_background();
+    let client_ep = build_test_quic_client_endpoint(
+        &pki.ca_cert_pem,
+        Some((&pki.client_cert_pem, &pki.client_key_pem)),
+    );
+    let conn = client_ep
+        .connect(server_addr, "rbi-worker.local")
+        .unwrap()
+        .await
+        .unwrap();
+
+    let sid = Uuid::new_v4();
+    let spawn = quic_control_request(
+        &conn,
+        &BrokerRequest::SpawnSession {
+            session_id: sid,
+            profile: SessionProfile::Standard,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(spawn, BrokerResponse::SessionSpawned { .. }));
+
+    let sas_dir = tmp.path().join("guest-sas");
+    warpgate_rbi_broker::prepare_guest_sas_dirs(&sas_dir, nix::unistd::Gid::effective().as_raw())
+        .unwrap();
+    let ft_uds = service.file_transfer_uds_path(sid);
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let ft_cfg = GuestFileTransferConfig {
+        sas_dir,
+        allow_upload: true,
+        allow_download: true,
+        max_file_size_bytes: 1024,
+        chromium_gid: nix::unistd::Gid::effective().as_raw(),
+    };
+    let ft_task = tokio::spawn(async move {
+        let _ = serve_file_transfer_uds(&ft_uds, ft_cfg, shutdown_rx).await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let (mut send, mut recv) = conn.open_bi().await.unwrap();
+    let mut header = [0u8; 17];
+    header[0] = STREAM_KIND_FILE_TRANSFER_TUNNEL;
+    header[1..].copy_from_slice(sid.as_bytes());
+    send.write_all(&header).await.unwrap();
+    let tid = Uuid::new_v4();
+    write_frame(
+        &mut send,
+        &GuestFileTransferRequest::StageUpload {
+            transfer_id: tid,
+            filename: "quic.txt".into(),
+            size_bytes: 5,
+        },
+    )
+    .await
+    .unwrap();
+    send.write_all(b"hello").await.unwrap();
+    send.flush().await.unwrap();
+    let resp: GuestFileTransferResponse = read_frame(&mut recv).await.unwrap().unwrap();
+    assert!(matches!(resp, GuestFileTransferResponse::UploadStaged { .. }));
+
+    let _ = shutdown_tx.send(true);
+    let _ = ft_task.await;
+    service.destroy_session(sid).await.unwrap();
+    conn.close(0u32.into(), b"done");
+    client_ep.close(0u32.into(), b"done");
+    server_handle.shutdown().await;
+}
+
 struct BlockingDestroyRuntime {
     inner: MockContainerRuntime,
     destroy_entered: Arc<tokio::sync::Notify>,
@@ -3098,3 +3393,4 @@ async fn remote_quic_cdp_pipe_rejects_double_claim_unknown_and_destroying_sessio
     client_ep.close(0u32.into(), b"done");
     server_handle.shutdown().await;
 }
+

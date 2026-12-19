@@ -174,6 +174,9 @@ fn validate_remote_browser_options(
     options
         .validate_egress_auth()
         .map_err(ResourceError::InvalidEgressAuth)?;
+    options
+        .validate_file_transfer_policy()
+        .map_err(ResourceError::InvalidFileTransferPolicy)?;
 
     Ok(())
 }

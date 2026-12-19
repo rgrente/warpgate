@@ -646,6 +646,7 @@ async fn cdp_driver_policies_page_session_targeting_shortcuts_errors_and_audit()
         upload: false,
         download: false,
         print: false,
+        ..Default::default()
     };
     let limits = RemoteBrowserSessionLimits::default();
 
@@ -1022,6 +1023,7 @@ async fn cdp_driver_policies_page_session_targeting_shortcuts_errors_and_audit()
         upload: true,
         download: true,
         print: true,
+        ..Default::default()
     };
     assert_eq!(
         driver
@@ -1606,12 +1608,14 @@ async fn clipboard_paste_and_non_page_worker_target_and_fallback_page_session() 
         upload: false,
         download: false,
         print: false,
+        ..Default::default()
     };
     let paste_only = RemoteBrowserTransferPolicy {
         clipboard: RemoteBrowserClipboardMode::PasteOnly,
         upload: false,
         download: false,
         print: false,
+        ..Default::default()
     };
 
     // Attach primary page, secondary page, and a non-page worker target.
@@ -1796,6 +1800,7 @@ async fn cdp_driver_blocks_devtools_shortcuts_even_with_permissive_transfer_poli
         upload: true,
         download: true,
         print: true,
+        ..Default::default()
     };
 
     // Alt = 1, Ctrl = 2, Meta = 4, Shift = 8
@@ -2268,6 +2273,7 @@ async fn cdp_driver_blocks_f12_via_code_and_windows_virtual_key_code() {
         upload: true,
         download: true,
         print: true,
+        ..Default::default()
     };
 
     // Blocked via `code == "F12"` (case-insensitive) even when `key` is Unidentified.
@@ -2676,6 +2682,7 @@ async fn cdp_driver_blocks_shortcuts_uniformly_via_code_and_windows_vk() {
         upload: false,
         download: false,
         print: false,
+        ..Default::default()
     };
 
     // DevTools shortcuts blocked via `code` or `windows_virtual_key_code` even with obfuscated `key`.
@@ -3175,6 +3182,7 @@ async fn cdp_transport_and_driver_preserve_frame_integrity_under_select_cancella
         upload: false,
         download: false,
         print: false,
+        ..Default::default()
     };
     let mut media = AdaptiveMediaController::new(AdaptiveMediaConfig::default(), 1280, 720);
 

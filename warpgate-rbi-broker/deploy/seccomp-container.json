@@ -138,6 +138,7 @@
         "fallocate",
         "fchmod",
         "fchmodat",
+        "fchown",
         "fcntl",
         "fdatasync",
         "flock",

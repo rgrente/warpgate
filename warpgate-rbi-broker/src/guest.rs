@@ -86,6 +86,23 @@ pub enum GuestClipboardMode {
     Bidirectional,
 }
 
+/// Default guest tmpfs directory for controlled bidirectional file-transfer staging.
+pub const DEFAULT_GUEST_SAS_DIR: &str = "/run/warpgate-rbi-guest/sas";
+/// Guest subdirectory for host-to-guest uploads (`0755`, files `0444`).
+pub const GUEST_SAS_IN_SUBDIR: &str = "in";
+/// Guest subdirectory for guest-to-host downloads (`0770`, owned `0:1000`).
+pub const GUEST_SAS_OUT_SUBDIR: &str = "out";
+/// Permission mode for `sas/in` directory.
+pub const GUEST_SAS_IN_DIR_MODE: u32 = 0o755;
+/// Permission mode for `sas/out` directory (`root:chromium`).
+pub const GUEST_SAS_OUT_DIR_MODE: u32 = 0o770;
+/// Read-only permission mode for staged upload files inside `sas/in/<transfer_id>/<name>`.
+pub const GUEST_SAS_UPLOAD_FILE_MODE: u32 = 0o444;
+/// Hard upper cap enforced by the guest supervisor when no explicit `max_file_size_bytes` is set (256 MiB).
+pub const GUEST_DEFAULT_MAX_FILE_SIZE_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum concurrent host-initiated file-transfer RPC connections handled by `warpgate-rbi-guest`.
+pub const GUEST_FILE_TRANSFER_MAX_CONNS: usize = 4;
+
 /// Transfer policy delivered to the guest supervisor during the single-shot handshake.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -94,6 +111,8 @@ pub struct GuestTransferPolicy {
     pub upload: bool,
     pub download: bool,
     pub print: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_file_size_bytes: Option<u64>,
 }
 
 /// Per-session configuration received once over the guest control-plane channel.
@@ -302,11 +321,31 @@ pub fn build_chromium_managed_policy(
         "WebRtcIPHandlingPolicy": "disable_non_proxied_udp"
     });
 
+    if config.transfer_policy.download {
+        if let Some(obj) = policy.as_object_mut() {
+            obj.insert("PromptForDownloadLocation".to_owned(), json!(false));
+            obj.insert(
+                "DownloadDirectory".to_owned(),
+                json!(format!("{DEFAULT_GUEST_SAS_DIR}/{GUEST_SAS_OUT_SUBDIR}")),
+            );
+        }
+    }
+
     if let Some(ca_pem) = &config.custom_ca_pem {
         let certs = parse_pem_certificates(ca_pem)
             .unwrap_or_else(|_| vec![ca_pem.trim().to_owned()]);
         if let Some(obj) = policy.as_object_mut() {
             obj.insert("CACertificates".to_owned(), json!(certs));
+        }
+    }
+
+    if config.transfer_policy.download {
+        if let Some(obj) = policy.as_object_mut() {
+            obj.insert("PromptForDownloadLocation".to_owned(), json!(false));
+            obj.insert(
+                "DownloadDirectory".to_owned(),
+                json!(format!("{DEFAULT_GUEST_SAS_DIR}/{GUEST_SAS_OUT_SUBDIR}")),
+            );
         }
     }
 
@@ -2051,4 +2090,539 @@ mod tests {
         assert!(spec.args.iter().any(|a| a == "--remote-debugging-pipe"));
         assert!(spec.args.iter().any(|a| a == "--window-position=0,0"));
     }
+}
+
+/// Runtime parameters governing the guest-side `/run/warpgate-rbi-guest/sas/{in,out}` handler.
+#[derive(Debug, Clone)]
+pub struct GuestFileTransferConfig {
+    pub sas_dir: PathBuf,
+    pub allow_upload: bool,
+    pub allow_download: bool,
+    pub max_file_size_bytes: u64,
+    pub chromium_gid: u32,
+}
+
+impl GuestFileTransferConfig {
+    pub fn from_session(sas_dir: PathBuf, policy: &GuestTransferPolicy, chromium_gid: u32) -> Self {
+        Self {
+            sas_dir,
+            allow_upload: policy.upload,
+            allow_download: policy.download,
+            max_file_size_bytes: policy
+                .max_file_size_bytes
+                .unwrap_or(GUEST_DEFAULT_MAX_FILE_SIZE_BYTES)
+                .clamp(1, GUEST_DEFAULT_MAX_FILE_SIZE_BYTES),
+            chromium_gid,
+        }
+    }
+}
+
+/// Prepares `<sas_dir>`, `<sas_dir>/in` (`0755`), and `<sas_dir>/out` (`0770`, `root:chromium_gid`
+/// when running as UID 0). Rejects symlinks at any level.
+pub fn prepare_guest_sas_dirs(sas_dir: &Path, chromium_gid: u32) -> Result<(), BrokerError> {
+    let in_dir = sas_dir.join(GUEST_SAS_IN_SUBDIR);
+    let out_dir = sas_dir.join(GUEST_SAS_OUT_SUBDIR);
+
+    for (dir, mode) in [
+        (sas_dir, GUEST_SAS_IN_DIR_MODE),
+        (&in_dir, GUEST_SAS_IN_DIR_MODE),
+        (&out_dir, GUEST_SAS_OUT_DIR_MODE),
+    ] {
+        match fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+                    return Err(BrokerError::GuestConfig(format!(
+                        "guest sas path {} must be a real directory (not a symlink)",
+                        dir.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                fs::create_dir_all(dir)?;
+            }
+            Err(err) => return Err(err.into()),
+        }
+        fs::set_permissions(dir, fs::Permissions::from_mode(mode))?;
+    }
+
+    // Set group ownership on `sas/out` to `chromium_gid` (1000) when running as UID 0 so Chromium
+    // can write completed downloads while UID 1000 still cannot alter `sas/in`.
+    if nix::unistd::Uid::effective().is_root() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_out = CString::new(out_dir.as_os_str().as_bytes())
+            .map_err(|_| BrokerError::GuestConfig("invalid NUL byte in sas/out path".to_owned()))?;
+        #[allow(unsafe_code)]
+        let fd = unsafe {
+            libc::open(
+                c_out.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(BrokerError::Io(std::io::Error::last_os_error()));
+        }
+        #[allow(unsafe_code)]
+        let chown_rc = unsafe { libc::fchown(fd, 0, chromium_gid) };
+        #[allow(unsafe_code)]
+        let chmod_rc = unsafe { libc::fchmod(fd, GUEST_SAS_OUT_DIR_MODE) };
+        #[allow(unsafe_code)]
+        unsafe {
+            libc::close(fd);
+        }
+        if chown_rc != 0 {
+            return Err(BrokerError::Io(std::io::Error::last_os_error()));
+        }
+        if chmod_rc != 0 {
+            return Err(BrokerError::Io(std::io::Error::last_os_error()));
+        }
+    }
+
+    Ok(())
+}
+
+/// Removes all contents under `<sas_dir>/in` and `<sas_dir>/out` safely without following symlinks.
+pub fn cleanup_guest_sas_dirs(sas_dir: &Path) {
+    for sub in [GUEST_SAS_IN_SUBDIR, GUEST_SAS_OUT_SUBDIR] {
+        let dir = sas_dir.join(sub);
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+                let _ = fs::remove_dir_all(&p);
+            } else {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+}
+
+/// Sanitizes an uploaded filename inside the guest to a flat safe basename (max 128 bytes).
+pub fn sanitize_guest_upload_filename(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or_default();
+    let cleaned: String = base
+        .trim()
+        .chars()
+        .filter(|c| {
+            c.is_ascii()
+                && !c.is_control()
+                && (c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ' | '(' | ')'))
+        })
+        .take(128)
+        .collect();
+    let cleaned = cleaned.trim().trim_matches('.').to_owned();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "upload.bin".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+/// Strictly validates a Chromium download `guid` filename inside `sas/out/`.
+/// Rejects path separators, `..`, leading dots, whitespace, and non-`[A-Za-z0-9._-]` characters.
+pub fn validate_guest_download_guid(guid: &str) -> Result<&str, BrokerError> {
+    if guid.is_empty() || guid.len() > 128 {
+        return Err(BrokerError::GuestConfig(
+            "download guid must be 1..=128 characters".to_owned(),
+        ));
+    }
+    if guid.starts_with('.')
+        || guid.contains("..")
+        || !guid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(BrokerError::GuestConfig(format!(
+            "invalid download guid {guid:?}"
+        )));
+    }
+    Ok(guid)
+}
+
+async fn send_ft_error<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    code: crate::protocol::GuestFileTransferErrorCode,
+    message: impl Into<String>,
+) -> Result<(), BrokerError> {
+    write_frame(
+        writer,
+        &crate::protocol::GuestFileTransferResponse::Error {
+            code,
+            message: message.into(),
+        },
+    )
+    .await
+}
+
+fn open_dir_nofollow(path: &Path) -> std::io::Result<OwnedFd> {
+    use std::ffi::CString;
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(ErrorKind::InvalidInput, "NUL in directory path"))?;
+    #[allow(unsafe_code)]
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    #[allow(unsafe_code)]
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Serves one host-initiated file-transfer RPC (`StageUpload`, `PullDownload`, or `CleanupUpload`)
+/// over `stream` (representing `vsock:3131` or QUIC `0x05`).
+pub async fn handle_file_transfer_stream<S>(
+    mut stream: S,
+    cfg: &GuestFileTransferConfig,
+) -> Result<(), BrokerError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    use crate::protocol::{
+        GuestFileTransferErrorCode as ErrCode, GuestFileTransferRequest as Req,
+        GuestFileTransferResponse as Resp,
+    };
+    use std::ffi::CString;
+    use std::os::fd::FromRawFd;
+
+    let Some(request) = read_frame::<_, Req>(&mut stream).await? else {
+        return Ok(());
+    };
+
+    match request {
+        Req::StageUpload {
+            transfer_id,
+            filename,
+            size_bytes,
+        } => {
+            if !cfg.allow_upload {
+                send_ft_error(&mut stream, ErrCode::PolicyDisabled, "upload disabled").await?;
+                return Ok(());
+            }
+            if size_bytes == 0 || size_bytes > cfg.max_file_size_bytes {
+                send_ft_error(
+                    &mut stream,
+                    ErrCode::SizeLimitExceeded,
+                    "upload size outside allowed bounds",
+                )
+                .await?;
+                return Ok(());
+            }
+
+            let safe_name = sanitize_guest_upload_filename(&filename);
+            let in_root = cfg.sas_dir.join(GUEST_SAS_IN_SUBDIR);
+            let dir_path = in_root.join(transfer_id.to_string());
+            let file_path = dir_path.join(&safe_name);
+
+            if let Err(err) = fs::create_dir(&dir_path) {
+                send_ft_error(&mut stream, ErrCode::IoError, format!("mkdir failed: {err}"))
+                    .await?;
+                return Ok(());
+            }
+            let _ = fs::set_permissions(&dir_path, fs::Permissions::from_mode(GUEST_SAS_IN_DIR_MODE));
+
+            let dir_fd = match open_dir_nofollow(&dir_path) {
+                Ok(fd) => fd,
+                Err(err) => {
+                    let _ = fs::remove_dir_all(&dir_path);
+                    send_ft_error(&mut stream, ErrCode::SymlinkRejected, err.to_string()).await?;
+                    return Ok(());
+                }
+            };
+            let Ok(c_name) = CString::new(safe_name.as_bytes()) else {
+                let _ = fs::remove_dir_all(&dir_path);
+                send_ft_error(&mut stream, ErrCode::InvalidRequest, "invalid filename").await?;
+                return Ok(());
+            };
+            #[allow(unsafe_code)]
+            let raw_fd = unsafe {
+                libc::openat(
+                    dir_fd.as_raw_fd(),
+                    c_name.as_ptr(),
+                    libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    0o600,
+                )
+            };
+            if raw_fd < 0 {
+                let err = std::io::Error::last_os_error();
+                let _ = fs::remove_dir_all(&dir_path);
+                send_ft_error(&mut stream, ErrCode::IoError, format!("openat failed: {err}"))
+                    .await?;
+                return Ok(());
+            }
+            #[allow(unsafe_code)]
+            let std_file = unsafe { fs::File::from_raw_fd(raw_fd) };
+            let mut file = tokio::fs::File::from_std(std_file);
+
+            let mut remaining = size_bytes;
+            let mut buf = vec![0u8; 64 * 1024];
+            let write_res: Result<(), std::io::Error> = async {
+                while remaining > 0 {
+                    let to_read = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+                    let n = stream.read(&mut buf[..to_read]).await?;
+                    if n == 0 {
+                        return Err(std::io::Error::new(
+                            ErrorKind::UnexpectedEof,
+                            "upload stream truncated",
+                        ));
+                    }
+                    file.write_all(&buf[..n]).await?;
+                    remaining -= n as u64;
+                }
+                file.flush().await?;
+                Ok(())
+            }
+            .await;
+
+            if let Err(err) = write_res {
+                drop(file);
+                let _ = fs::remove_dir_all(&dir_path);
+                send_ft_error(&mut stream, ErrCode::IoError, err.to_string()).await?;
+                return Ok(());
+            }
+
+            #[allow(unsafe_code)]
+            let chmod_rc = unsafe { libc::fchmod(file.as_raw_fd(), GUEST_SAS_UPLOAD_FILE_MODE) };
+            drop(file);
+            if chmod_rc != 0 {
+                let err = std::io::Error::last_os_error();
+                let _ = fs::remove_dir_all(&dir_path);
+                send_ft_error(&mut stream, ErrCode::IoError, format!("fchmod failed: {err}"))
+                    .await?;
+                return Ok(());
+            }
+
+            write_frame(
+                &mut stream,
+                &Resp::UploadStaged {
+                    guest_path: file_path,
+                },
+            )
+            .await?;
+        }
+        Req::PullDownload { guid, max_bytes } => {
+            if !cfg.allow_download {
+                send_ft_error(&mut stream, ErrCode::PolicyDisabled, "download disabled").await?;
+                return Ok(());
+            }
+            if validate_guest_download_guid(&guid).is_err() {
+                send_ft_error(&mut stream, ErrCode::InvalidRequest, "invalid download guid")
+                    .await?;
+                return Ok(());
+            }
+            let effective_max = max_bytes.min(cfg.max_file_size_bytes);
+            let out_root = cfg.sas_dir.join(GUEST_SAS_OUT_SUBDIR);
+            let dir_fd = match open_dir_nofollow(&out_root) {
+                Ok(fd) => fd,
+                Err(err) => {
+                    send_ft_error(&mut stream, ErrCode::SymlinkRejected, err.to_string()).await?;
+                    return Ok(());
+                }
+            };
+            let Ok(c_guid) = CString::new(guid.as_bytes()) else {
+                send_ft_error(&mut stream, ErrCode::InvalidRequest, "invalid download guid")
+                    .await?;
+                return Ok(());
+            };
+            #[allow(unsafe_code)]
+            let raw_fd = unsafe {
+                libc::openat(
+                    dir_fd.as_raw_fd(),
+                    c_guid.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+                )
+            };
+            if raw_fd < 0 {
+                let err = std::io::Error::last_os_error();
+                let code = match err.raw_os_error() {
+                    Some(libc::ELOOP) => ErrCode::SymlinkRejected,
+                    Some(libc::ENOENT) => ErrCode::NotFound,
+                    _ => ErrCode::IoError,
+                };
+                send_ft_error(&mut stream, code, err.to_string()).await?;
+                return Ok(());
+            }
+            #[allow(unsafe_code)]
+            let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            #[allow(unsafe_code)]
+            let stat_rc = unsafe { libc::fstat(owned.as_raw_fd(), &raw mut st) };
+            if stat_rc != 0 {
+                let err = std::io::Error::last_os_error();
+                send_ft_error(&mut stream, ErrCode::IoError, err.to_string()).await?;
+                return Ok(());
+            }
+            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                #[allow(unsafe_code)]
+                unsafe {
+                    libc::unlinkat(dir_fd.as_raw_fd(), c_guid.as_ptr(), 0);
+                }
+                send_ft_error(
+                    &mut stream,
+                    ErrCode::SymlinkRejected,
+                    "download target is not a regular file",
+                )
+                .await?;
+                return Ok(());
+            }
+            let size_bytes = u64::try_from(st.st_size).unwrap_or(u64::MAX);
+            // Immediately unlink the guest tmpfs entry BEFORE streaming bytes to host so no
+            // residual download artifact remains in the guest even if the transfer aborts.
+            #[allow(unsafe_code)]
+            unsafe {
+                libc::unlinkat(dir_fd.as_raw_fd(), c_guid.as_ptr(), 0);
+            }
+            if size_bytes > effective_max {
+                send_ft_error(
+                    &mut stream,
+                    ErrCode::SizeLimitExceeded,
+                    "download file exceeds max_bytes",
+                )
+                .await?;
+                return Ok(());
+            }
+
+            write_frame(
+                &mut stream,
+                &Resp::DownloadReady {
+                    guid,
+                    size_bytes,
+                },
+            )
+            .await?;
+
+            // Clear O_NONBLOCK so tokio reads regular file normally (note: regular files never
+            // block on O_NONBLOCK, and `fs::File` handles reading safely).
+            let mut file = tokio::fs::File::from_std(fs::File::from(owned));
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut sent = 0u64;
+            while sent < size_bytes {
+                let to_read = usize::try_from((size_bytes - sent).min(buf.len() as u64))
+                    .unwrap_or(buf.len());
+                let n = file.read(&mut buf[..to_read]).await?;
+                if n == 0 {
+                    break;
+                }
+                stream.write_all(&buf[..n]).await?;
+                sent += n as u64;
+            }
+            stream.flush().await?;
+        }
+        Req::CleanupUpload { transfer_id } => {
+            let dir_path = cfg
+                .sas_dir
+                .join(GUEST_SAS_IN_SUBDIR)
+                .join(transfer_id.to_string());
+            if let Ok(meta) = fs::symlink_metadata(&dir_path) {
+                if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+                    let _ = fs::remove_dir_all(&dir_path);
+                } else {
+                    let _ = fs::remove_file(&dir_path);
+                }
+            }
+            write_frame(&mut stream, &Resp::UploadCleaned { transfer_id }).await?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Runs the guest `AF_VSOCK` file-transfer RPC server on `port`, verifying
+/// `peer_cid == VMADDR_CID_HOST` on EVERY accepted connection.
+pub async fn serve_file_transfer_vsock(
+    port: u32,
+    cfg: GuestFileTransferConfig,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), BrokerError> {
+    let listener = VsockListener::bind(VMADDR_CID_ANY, port)?;
+    let sem = Arc::new(tokio::sync::Semaphore::new(GUEST_FILE_TRANSFER_MAX_CONNS));
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            res = listener.accept() => {
+                let Ok((stream, peer_cid)) = res else {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                };
+                if peer_cid != VMADDR_CID_HOST {
+                    tracing::warn!(peer_cid, "Rejected non-host AF_VSOCK peer on file-transfer port");
+                    drop(stream);
+                    continue;
+                }
+                let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                    tracing::warn!("Guest file-transfer concurrency limit reached; dropping stream");
+                    drop(stream);
+                    continue;
+                };
+                let cfg_clone = cfg.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    if let Err(err) = handle_file_transfer_stream(stream, &cfg_clone).await {
+                        tracing::debug!(error = %err, "Guest file-transfer RPC stream ended with error");
+                    }
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Runs the guest UDS file-transfer RPC server (used in tests and non-vsock dev mode).
+pub async fn serve_file_transfer_uds(
+    socket_path: &Path,
+    cfg: GuestFileTransferConfig,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), BrokerError> {
+    if let Some(parent) = socket_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let _ = fs::remove_file(socket_path);
+    let listener = UnixListener::bind(socket_path)?;
+    let sem = Arc::new(tokio::sync::Semaphore::new(GUEST_FILE_TRANSFER_MAX_CONNS));
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            res = listener.accept() => {
+                let Ok((stream, _)) = res else {
+                    break;
+                };
+                let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                    drop(stream);
+                    continue;
+                };
+                let cfg_clone = cfg.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    if let Err(err) = handle_file_transfer_stream(stream, &cfg_clone).await {
+                        tracing::debug!(error = %err, "Guest file-transfer UDS RPC stream ended with error");
+                    }
+                });
+            }
+        }
+    }
+    drop(listener);
+    let _ = fs::remove_file(socket_path);
+    Ok(())
 }

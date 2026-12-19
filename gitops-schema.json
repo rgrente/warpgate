@@ -315,6 +315,54 @@
       "type": "object",
       "unevaluatedProperties": false
     },
+    "RemoteBrowserFileTransferPolicy": {
+      "properties": {
+        "allowed_mime_types": {
+          "default": [],
+          "description": "Explicit canonical MIME type allowlist (e.g. \"application/pdf\", \"image/png\", \"text/plain\").\nWildcards (any entry containing '*') are rejected. Empty list fails closed when upload/download is enabled.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "icap_profile": {
+          "description": "Optional reference to an operator-configured global ICAP scanner profile name.",
+          "maxLength": 64,
+          "minLength": 1,
+          "pattern": "^[A-Za-z0-9._-]+$",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "max_file_size_bytes": {
+          "default": 26214400,
+          "description": "Maximum size of a single uploaded or downloaded file in bytes (default: 25 MiB, max: 256 MiB).",
+          "format": "uint64",
+          "maximum": 268435456,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_files_per_session": {
+          "default": 20,
+          "description": "Maximum number of file transfers per session (default: 20, max: 200).",
+          "format": "uint32",
+          "maximum": 200,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_session_total_bytes": {
+          "default": 104857600,
+          "description": "Cumulative byte budget across all uploads and downloads in one session (default: 100 MiB, max: 1 GiB).",
+          "format": "uint64",
+          "maximum": 1073741824,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "type": "object",
+      "unevaluatedProperties": false
+    },
     "RemoteBrowserHttpAuth": {
       "oneOf": [
         {
@@ -458,6 +506,15 @@
         "download": {
           "default": false,
           "type": "boolean"
+        },
+        "file_transfer": {
+          "$ref": "#/$defs/RemoteBrowserFileTransferPolicy",
+          "default": {
+            "allowed_mime_types": [],
+            "max_file_size_bytes": 26214400,
+            "max_files_per_session": 20,
+            "max_session_total_bytes": 104857600
+          }
         },
         "print": {
           "default": false,
@@ -1116,6 +1173,12 @@
           "default": {
             "clipboard": "disabled",
             "download": false,
+            "file_transfer": {
+              "allowed_mime_types": [],
+              "max_file_size_bytes": 26214400,
+              "max_files_per_session": 20,
+              "max_session_total_bytes": 104857600
+            },
             "print": false,
             "upload": false
           }

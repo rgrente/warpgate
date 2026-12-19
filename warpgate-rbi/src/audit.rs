@@ -291,6 +291,202 @@ pub fn emit_egress_auth_configured(
     );
 }
 
+/// Direction of a controlled RBI file transfer through the staging sas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileTransferDirection {
+    Upload,
+    Download,
+}
+
+impl FileTransferDirection {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Upload => "upload",
+            Self::Download => "download",
+        }
+    }
+}
+
+/// Machine-readable ICAP scan outcome emitted in file-transfer audit events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IcapAuditStatus {
+    Skipped,
+    Clean,
+    Infected,
+    Unavailable,
+}
+
+impl IcapAuditStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Skipped => "skipped",
+            Self::Clean => "clean",
+            Self::Infected => "infected",
+            Self::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// Machine-readable reason why a controlled RBI file transfer was blocked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileTransferBlockReason {
+    PolicyDisabled,
+    EmptyAllowlist,
+    SizeLimitExceeded,
+    SessionQuotaExceeded,
+    FileCountExceeded,
+    EmptyFile,
+    MimeNotAllowed,
+    MimeMismatch,
+    IcapInfected,
+    IcapUnavailable,
+    InvalidRequest,
+    GuestTransferFailed,
+    SessionRevoked,
+}
+
+impl FileTransferBlockReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PolicyDisabled => "policy_disabled",
+            Self::EmptyAllowlist => "empty_allowlist",
+            Self::SizeLimitExceeded => "size_limit_exceeded",
+            Self::SessionQuotaExceeded => "session_quota_exceeded",
+            Self::FileCountExceeded => "file_count_exceeded",
+            Self::EmptyFile => "empty_file",
+            Self::MimeNotAllowed => "mime_not_allowed",
+            Self::MimeMismatch => "mime_mismatch",
+            Self::IcapInfected => "icap_infected",
+            Self::IcapUnavailable => "icap_unavailable",
+            Self::InvalidRequest => "invalid_request",
+            Self::GuestTransferFailed => "guest_transfer_failed",
+            Self::SessionRevoked => "session_revoked",
+        }
+    }
+}
+
+const MAX_LOGGED_FILENAME_LEN: usize = 128;
+const MAX_LOGGED_THREAT_LEN: usize = 128;
+
+/// Sanitizes a filename for audit logging (basename only, printable ASCII, max 128 chars).
+pub fn sanitize_filename_for_audit(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or_default();
+    let cleaned: String = base
+        .chars()
+        .filter(|c| c.is_ascii_graphic() && !matches!(c, '"' | '\'' | '\\' | '/' | ';'))
+        .take(MAX_LOGGED_FILENAME_LEN)
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "file".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+/// Sanitizes an ICAP threat identifier to printable ASCII (max 128 chars).
+pub fn sanitize_icap_threat(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_LOGGED_THREAT_LEN));
+    let mut pending_space = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if !ch.is_ascii_graphic() {
+            continue;
+        }
+        if pending_space {
+            if out.len() + 1 >= MAX_LOGGED_THREAT_LEN {
+                break;
+            }
+            out.push(' ');
+            pending_space = false;
+        }
+        if out.len() >= MAX_LOGGED_THREAT_LEN {
+            break;
+        }
+        out.push(ch);
+    }
+    if out.is_empty() {
+        "unknown".to_owned()
+    } else {
+        out
+    }
+}
+
+/// Metadata shared by `rbi_file_transfer_allowed` and `rbi_file_transfer_blocked` audit events.
+#[derive(Debug, Clone)]
+pub struct FileTransferAuditDetails<'a> {
+    pub direction: FileTransferDirection,
+    pub transfer_id: uuid::Uuid,
+    pub sha256: &'a str,
+    pub size_bytes: u64,
+    pub detected_mime: &'a str,
+    pub filename: &'a str,
+    pub icap_status: IcapAuditStatus,
+    pub icap_profile: Option<&'a str>,
+}
+
+/// Emits a secret-free structured audit event when a controlled RBI file transfer passes the sas.
+///
+/// Strictly excludes file contents, raw guest paths, and full URLs/queries.
+pub fn emit_file_transfer_allowed(session: &SessionMetadata, details: &FileTransferAuditDetails<'_>) {
+    let sanitized_filename = sanitize_filename_for_audit(details.filename);
+    tracing::info!(
+        target: "audit",
+        _type = "rbi_file_transfer_allowed",
+        event = "rbi_file_transfer_allowed",
+        session_id = %session.session_id,
+        user_id = %session.user_id,
+        target_id = %session.target_id,
+        target_name = %session.target_name,
+        direction = details.direction.as_str(),
+        transfer_id = %details.transfer_id,
+        sha256 = %details.sha256,
+        size_bytes = details.size_bytes,
+        detected_mime = %details.detected_mime,
+        sanitized_filename = %sanitized_filename,
+        icap_status = details.icap_status.as_str(),
+        icap_profile = details.icap_profile.unwrap_or(""),
+        "RBI file transfer allowed"
+    );
+}
+
+/// Emits a secret-free structured audit event when a controlled RBI file transfer is blocked.
+///
+/// Strictly excludes file contents, raw guest paths, and full URLs/queries.
+pub fn emit_file_transfer_blocked(
+    session: &SessionMetadata,
+    details: &FileTransferAuditDetails<'_>,
+    reason: FileTransferBlockReason,
+    icap_threat: Option<&str>,
+) {
+    let sanitized_filename = sanitize_filename_for_audit(details.filename);
+    let sanitized_threat = icap_threat.map(sanitize_icap_threat);
+    tracing::info!(
+        target: "audit",
+        _type = "rbi_file_transfer_blocked",
+        event = "rbi_file_transfer_blocked",
+        session_id = %session.session_id,
+        user_id = %session.user_id,
+        target_id = %session.target_id,
+        target_name = %session.target_name,
+        direction = details.direction.as_str(),
+        transfer_id = %details.transfer_id,
+        sha256 = %details.sha256,
+        size_bytes = details.size_bytes,
+        detected_mime = %details.detected_mime,
+        sanitized_filename = %sanitized_filename,
+        icap_status = details.icap_status.as_str(),
+        icap_profile = details.icap_profile.unwrap_or(""),
+        reason = reason.as_str(),
+        icap_threat = sanitized_threat.as_deref().unwrap_or(""),
+        "RBI file transfer blocked"
+    );
+}
+
 /// Emits a secret-free structured audit event when RBI egress authentication fails during
 /// admission validation/resolution or upstream mTLS handshake.
 pub fn emit_egress_auth_failed(

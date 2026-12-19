@@ -426,6 +426,21 @@ pub enum CdpDriverEvent {
         /// `true` when this target was recorded as the primary attached Page target.
         is_primary_page: bool,
     },
+    FileChooserOpened {
+        cdp_session_id: Option<String>,
+        backend_node_id: Option<i64>,
+        multiple: bool,
+    },
+    DownloadWillBegin {
+        guid: String,
+        suggested_filename: String,
+    },
+    DownloadProgress {
+        guid: String,
+        state: String,
+        total_bytes: u64,
+        received_bytes: u64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -602,7 +617,22 @@ impl CdpDriver {
         )
         .await?;
 
-        if !policy.download {
+        if policy.download {
+            self.send_command(
+                "Browser.setDownloadBehavior",
+                json!({
+                    "behavior": "allowAndName",
+                    "downloadPath": format!(
+                        "{}/{}",
+                        warpgate_rbi_broker::DEFAULT_GUEST_SAS_DIR,
+                        warpgate_rbi_broker::GUEST_SAS_OUT_SUBDIR
+                    ),
+                    "eventsEnabled": true,
+                }),
+                None,
+            )
+            .await?;
+        } else {
             self.send_command(
                 "Browser.setDownloadBehavior",
                 json!({
@@ -640,13 +670,16 @@ impl CdpDriver {
         self.send_command("Page.enable", json!({}), Some(child_session_id))
             .await?;
 
-        if !policy.upload {
-            self.send_command(
-                "Page.setInterceptFileChooserDialog",
-                json!({ "enabled": true }),
-                Some(child_session_id),
-            )
-            .await?;
+        self.send_command(
+            "Page.setInterceptFileChooserDialog",
+            json!({ "enabled": true }),
+            Some(child_session_id),
+        )
+        .await?;
+
+        if policy.upload {
+            self.send_command("DOM.enable", json!({}), Some(child_session_id))
+                .await?;
         }
 
         self.send_command("Runtime.enable", json!({}), Some(child_session_id))
@@ -843,7 +876,7 @@ impl CdpDriver {
         Ok(())
     }
 
-    /// Cancels an in-flight download when `transfer_policy.download == false`.
+    /// Cancels an in-flight download when `transfer_policy.download == false` or oversized.
     pub async fn cancel_download(
         &self,
         guid: &str,
@@ -852,6 +885,26 @@ impl CdpDriver {
         self.send_command(
             "Browser.cancelDownload",
             json!({ "guid": guid }),
+            cdp_session_id,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Attaches verified guest-staged file paths to a pending `<input type="file">` chooser via
+    /// CDP `DOM.setFileInputFiles`.
+    pub async fn set_file_input_files(
+        &self,
+        backend_node_id: i64,
+        files: &[String],
+        cdp_session_id: Option<&str>,
+    ) -> Result<(), RbiError> {
+        self.send_command(
+            "DOM.setFileInputFiles",
+            json!({
+                "backendNodeId": backend_node_id,
+                "files": files,
+            }),
             cdp_session_id,
         )
         .await?;
@@ -1086,7 +1139,9 @@ impl CdpDriver {
             }
             RbiClientMessage::Ping { .. }
             | RbiClientMessage::MediaCapabilities { .. }
-            | RbiClientMessage::RequestKeyframe => Ok(InputDispatchOutcome::Ignored),
+            | RbiClientMessage::RequestKeyframe
+            | RbiClientMessage::CancelFileChooser { .. }
+            | RbiClientMessage::DismissDownload { .. } => Ok(InputDispatchOutcome::Ignored),
         }
     }
 
@@ -1397,13 +1452,26 @@ impl CdpDriver {
                         TransferChannel::Upload,
                     )));
                 }
+                let backend_node_id = params
+                    .and_then(|p| p.get("backendNodeId"))
+                    .and_then(Value::as_i64);
+                let multiple = params
+                    .and_then(|p| p.get("mode"))
+                    .and_then(Value::as_str)
+                    == Some("selectMultiple");
+                return Ok(Some(CdpDriverEvent::FileChooserOpened {
+                    cdp_session_id: cdp_session_id.map(ToOwned::to_owned),
+                    backend_node_id,
+                    multiple,
+                }));
             }
             "Browser.downloadWillBegin" => {
+                let guid = params
+                    .and_then(|p| p.get("guid"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 if !policy.download {
-                    if let Some(guid) = params
-                        .and_then(|p| p.get("guid"))
-                        .and_then(Value::as_str)
-                    {
+                    if !guid.is_empty() {
                         let _ = self.cancel_download(guid, cdp_session_id).await;
                     }
                     emit_transfer_blocked(
@@ -1414,6 +1482,33 @@ impl CdpDriver {
                     return Ok(Some(CdpDriverEvent::TransferBlocked(
                         TransferChannel::Download,
                     )));
+                }
+                if !guid.is_empty() {
+                    let suggested_filename = params
+                        .and_then(|p| p.get("suggestedFilename"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("download.bin")
+                        .to_owned();
+                    return Ok(Some(CdpDriverEvent::DownloadWillBegin {
+                        guid: guid.to_owned(),
+                        suggested_filename,
+                    }));
+                }
+            }
+            "Browser.downloadProgress" => {
+                if policy.download
+                    && let Some(p) = params
+                    && let Some(guid) = p.get("guid").and_then(Value::as_str)
+                    && let Some(state) = p.get("state").and_then(Value::as_str)
+                {
+                    let total_bytes = json_non_negative_u64(p.get("totalBytes"));
+                    let received_bytes = json_non_negative_u64(p.get("receivedBytes"));
+                    return Ok(Some(CdpDriverEvent::DownloadProgress {
+                        guid: guid.to_owned(),
+                        state: state.to_owned(),
+                        total_bytes,
+                        received_bytes,
+                    }));
                 }
             }
             "Target.attachedToTarget" => {
@@ -1532,6 +1627,25 @@ pub fn sanitize_css_cursor(raw: &str) -> &'static str {
         "none" => "none",
         _ => "default",
     }
+}
+
+fn json_non_negative_u64(val: Option<&Value>) -> u64 {
+    let Some(v) = val else {
+        return 0;
+    };
+    if let Some(u) = v.as_u64() {
+        return u;
+    }
+    if let Some(i) = v.as_i64() {
+        return u64::try_from(i).unwrap_or(0);
+    }
+    if let Some(f) = v.as_f64()
+        && f.is_finite()
+        && f > 0.0
+    {
+        return f as u64;
+    }
+    0
 }
 
 /// Strips any embedded username/password credentials from a URL before forwarding it to clients.

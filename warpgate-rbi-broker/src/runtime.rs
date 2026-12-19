@@ -186,7 +186,10 @@ impl CtrKataRuntime {
             "type=tmpfs,src=tmpfs,dst=/etc/chromium/policies/managed,options=rw:nosuid:nodev:noexec:mode=0755"
                 .to_owned(),
             "--mount".to_owned(),
-            "type=tmpfs,src=tmpfs,dst=/run/warpgate-rbi-guest,options=rw:nosuid:nodev:mode=0700"
+            "type=tmpfs,src=tmpfs,dst=/run/warpgate-rbi-guest,options=rw:nosuid:nodev:mode=0711"
+                .to_owned(),
+            "--mount".to_owned(),
+            "type=tmpfs,src=tmpfs,dst=/run/warpgate-rbi-guest/sas,options=rw:nosuid:nodev:noexec:mode=0755:size=268435456"
                 .to_owned(),
             "--mount".to_owned(),
             "type=tmpfs,src=tmpfs,dst=/tmp,options=rw:nosuid:nodev:mode=1777:size=268435456"

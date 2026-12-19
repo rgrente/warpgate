@@ -21,6 +21,8 @@ pub const DEFAULT_CONTROL_VSOCK_PORT: u32 = 3127;
 pub const DEFAULT_EGRESS_VSOCK_PORT: u32 = 3129;
 /// Default guest `AF_VSOCK` port for WRBI v2 framed H.264 Access Unit streaming.
 pub const DEFAULT_MEDIA_VSOCK_PORT: u32 = 3130;
+/// Default guest `AF_VSOCK` port for host-initiated controlled file-transfer RPCs.
+pub const DEFAULT_FILE_TRANSFER_VSOCK_PORT: u32 = 3131;
 
 /// Async `AF_VSOCK` stream backed by Tokio's `AsyncFd`.
 #[derive(Debug)]

@@ -2,6 +2,7 @@
     import { faPlus, faTrash } from '@fortawesome/free-solid-svg-icons'
     import { Button, FormGroup, Input } from '@sveltestrap/sveltestrap'
     import {
+        api,
         RemoteBrowserClipboardMode,
         type RemoteBrowserHttpAuth,
         type TargetOptionsTargetRemoteBrowserOptions,
@@ -23,8 +24,32 @@
     let { id, name, options = $bindable() }: Props = $props()
 
     let newOrigin = $state('')
+    let newMimeType = $state('')
+    let icapProfiles: string[] = $state([])
 
     const MAX_EGRESS_HEADERS = 16
+    const COMMON_MIME_TYPES = [
+        'application/pdf',
+        'text/plain',
+        'text/csv',
+        'application/json',
+        'image/png',
+        'image/jpeg',
+        'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    ]
+
+    $effect(() => {
+        void api
+            .getRbiIcapProfiles()
+            .then(profiles => {
+                icapProfiles = profiles
+            })
+            .catch(() => {
+                icapProfiles = []
+            })
+    })
 
     $effect(() => {
         if (!options.tls) {
@@ -39,6 +64,19 @@
                 upload: false,
                 download: false,
                 print: false,
+                fileTransfer: {
+                    maxFileSizeBytes: 25 * 1024 * 1024,
+                    maxSessionTotalBytes: 100 * 1024 * 1024,
+                    maxFilesPerSession: 20,
+                    allowedMimeTypes: [],
+                },
+            }
+        } else if (!options.transferPolicy.fileTransfer) {
+            options.transferPolicy.fileTransfer = {
+                maxFileSizeBytes: 25 * 1024 * 1024,
+                maxSessionTotalBytes: 100 * 1024 * 1024,
+                maxFilesPerSession: 20,
+                allowedMimeTypes: [],
             }
         }
         if (!options.egressAuth) {
@@ -47,6 +85,37 @@
             }
         }
     })
+
+    function addMimeType(raw?: string) {
+        const candidate = (raw ?? newMimeType).trim().toLowerCase()
+        if (
+            !candidate ||
+            candidate.includes('*') ||
+            !options.transferPolicy?.fileTransfer
+        ) {
+            return
+        }
+        const existing =
+            options.transferPolicy.fileTransfer.allowedMimeTypes ?? []
+        if (!existing.includes(candidate)) {
+            options.transferPolicy.fileTransfer.allowedMimeTypes = [
+                ...existing,
+                candidate,
+            ]
+        }
+        if (!raw) {
+            newMimeType = ''
+        }
+    }
+
+    function removeMimeType(index: number) {
+        if (!options.transferPolicy?.fileTransfer) {
+            return
+        }
+        options.transferPolicy.fileTransfer.allowedMimeTypes = (
+            options.transferPolicy.fileTransfer.allowedMimeTypes ?? []
+        ).filter((_, idx) => idx !== index)
+    }
 
     let egressAuthConfigured = $derived(
         Boolean(
@@ -499,6 +568,219 @@
             />
             <div>Allow printing</div>
         </label>
+
+        {#if (transferPolicy.upload || transferPolicy.download) &&
+            options.transferPolicy.fileTransfer}
+            {@const ft = options.transferPolicy.fileTransfer}
+            <hr class="my-3">
+            <h6 class="mb-2">Controlled file transfer sas</h6>
+            <InfoBox>
+                All uploaded and downloaded files traverse Warpgate's isolated
+                staging area with streaming size/quota enforcement, SHA-256
+                auditing, magic-byte MIME verification, and optional fail-closed
+                ICAP scanning over operator-configured profiles.
+            </InfoBox>
+
+            {#if (ft.allowedMimeTypes ?? []).length === 0}
+                <InfoBox variant="warning">
+                    <strong>Fail-closed:</strong> Allowed MIME types is empty,
+                    so every upload and download will be rejected until at least
+                    one explicit MIME type is added.
+                </InfoBox>
+            {/if}
+
+            <div class="row">
+                <div class="col-md-4">
+                    <FormGroup floating label="Max file size (bytes)">
+                        <input
+                            class="form-control"
+                            type="number"
+                            min="1"
+                            max="268435456"
+                            step="1"
+                            disabled={!$adminPermissions.targetsEdit}
+                            value={ft.maxFileSizeBytes ?? 26214400}
+                            onchange={e => {
+                                const v = parseOptionalInt(
+                                    e.currentTarget.value,
+                                    1,
+                                    268435456,
+                                )
+                                if (
+                                    v !== undefined &&
+                                    options.transferPolicy?.fileTransfer
+                                ) {
+                                    options.transferPolicy.fileTransfer.maxFileSizeBytes =
+                                        v
+                                }
+                            }}
+                        >
+                        <small class="form-text text-muted">
+                            Default 25 MiB (max 256 MiB).
+                        </small>
+                    </FormGroup>
+                </div>
+                <div class="col-md-4">
+                    <FormGroup floating label="Max session total (bytes)">
+                        <input
+                            class="form-control"
+                            type="number"
+                            min="1"
+                            max="1073741824"
+                            step="1"
+                            disabled={!$adminPermissions.targetsEdit}
+                            value={ft.maxSessionTotalBytes ?? 104857600}
+                            onchange={e => {
+                                const v = parseOptionalInt(
+                                    e.currentTarget.value,
+                                    1,
+                                    1073741824,
+                                )
+                                if (
+                                    v !== undefined &&
+                                    options.transferPolicy?.fileTransfer
+                                ) {
+                                    options.transferPolicy.fileTransfer.maxSessionTotalBytes =
+                                        v
+                                }
+                            }}
+                        >
+                        <small class="form-text text-muted">
+                            Default 100 MiB (max 1 GiB).
+                        </small>
+                    </FormGroup>
+                </div>
+                <div class="col-md-4">
+                    <FormGroup floating label="Max files per session">
+                        <input
+                            class="form-control"
+                            type="number"
+                            min="1"
+                            max="200"
+                            step="1"
+                            disabled={!$adminPermissions.targetsEdit}
+                            value={ft.maxFilesPerSession ?? 20}
+                            onchange={e => {
+                                const v = parseOptionalInt(
+                                    e.currentTarget.value,
+                                    1,
+                                    200,
+                                )
+                                if (
+                                    v !== undefined &&
+                                    options.transferPolicy?.fileTransfer
+                                ) {
+                                    options.transferPolicy.fileTransfer.maxFilesPerSession =
+                                        v
+                                }
+                            }}
+                        >
+                        <small class="form-text text-muted">
+                            Default 20 (max 200).
+                        </small>
+                    </FormGroup>
+                </div>
+            </div>
+
+            <div class="mb-3">
+                <label class="form-label" for="rbi-add-mime">
+                    Allowed MIME types (no wildcards)
+                </label>
+                <div class="input-group mb-2">
+                    <input
+                        id="rbi-add-mime"
+                        class="form-control font-monospace"
+                        type="text"
+                        placeholder="application/pdf"
+                        disabled={!$adminPermissions.targetsEdit}
+                        bind:value={newMimeType}
+                        onkeydown={e => {
+                            if (e.key === 'Enter') {
+                                e.preventDefault()
+                                addMimeType()
+                            }
+                        }}
+                    >
+                    <Button
+                        type="button"
+                        color="secondary"
+                        outline
+                        disabled={!$adminPermissions.targetsEdit}
+                        onclick={() => addMimeType()}
+                    >
+                        <Fa icon={faPlus} fw />
+                        Add
+                    </Button>
+                </div>
+                <div class="d-flex flex-wrap gap-1 mb-2">
+                    {#each COMMON_MIME_TYPES as preset (preset)}
+                        {#if !(ft.allowedMimeTypes ?? []).includes(preset)}
+                            <button
+                                type="button"
+                                class="btn btn-sm btn-outline-secondary font-monospace py-0 px-2"
+                                disabled={!$adminPermissions.targetsEdit}
+                                onclick={() => addMimeType(preset)}
+                            >
+                                + {preset}
+                            </button>
+                        {/if}
+                    {/each}
+                </div>
+                {#if (ft.allowedMimeTypes ?? []).length > 0}
+                    <div class="list-group list-group-flush">
+                        {#each ft.allowedMimeTypes ?? [] as mime, i (mime)}
+                            <div
+                                class="list-group-item d-flex align-items-center justify-content-between py-1 px-0"
+                            >
+                                <code>{mime}</code>
+                                <Button
+                                    type="button"
+                                    color="link"
+                                    size="sm"
+                                    class="text-danger p-0"
+                                    disabled={!$adminPermissions.targetsEdit}
+                                    aria-label={`Remove ${mime}`}
+                                    onclick={() => removeMimeType(i)}
+                                >
+                                    <Fa icon={faTrash} fw />
+                                </Button>
+                            </div>
+                        {/each}
+                    </div>
+                {/if}
+            </div>
+
+            <FormGroup floating label="ICAP scanner profile (optional)">
+                <select
+                    class="form-control"
+                    disabled={!$adminPermissions.targetsEdit}
+                    value={ft.icapProfile ?? ''}
+                    onchange={e => {
+                        if (options.transferPolicy?.fileTransfer) {
+                            const val = e.currentTarget.value
+                            options.transferPolicy.fileTransfer.icapProfile =
+                                val || undefined
+                        }
+                    }}
+                >
+                    <option value="">None (no ICAP scan)</option>
+                    {#each icapProfiles as profile (profile)}
+                        <option value={profile}>{profile}</option>
+                    {/each}
+                    {#if ft.icapProfile &&
+                        !icapProfiles.includes(ft.icapProfile)}
+                        <option value={ft.icapProfile}>
+                            {ft.icapProfile} (unconfigured — fail-closed)
+                        </option>
+                    {/if}
+                </select>
+                <small class="form-text text-muted">
+                    Select a named profile defined in server config (<code
+                        >rbi.icap_scanners</code
+                    >). Arbitrary target URLs are disallowed to prevent SSRF.
+                </small>
+            </FormGroup>
+        {/if}
     {/if}
 </Section>
 

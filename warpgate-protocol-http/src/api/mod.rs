@@ -16,7 +16,7 @@ pub mod ticket_request_targets;
 pub mod ticket_requests;
 mod web_clients;
 mod web_desktop;
-mod web_rbi;
+pub(crate) mod web_rbi;
 mod web_ssh;
 
 pub fn get() -> impl OpenApi {

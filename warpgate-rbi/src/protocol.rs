@@ -326,6 +326,12 @@ pub enum RbiClientMessage {
         h264_webcodecs: bool,
     },
     RequestKeyframe,
+    CancelFileChooser {
+        request_id: uuid::Uuid,
+    },
+    DismissDownload {
+        transfer_id: uuid::Uuid,
+    },
 }
 
 impl RbiClientMessage {
@@ -352,12 +358,16 @@ impl RbiClientMessage {
 
     /// Returns `true` if this message represents real user activity that resets `idle_timeout`.
     ///
-    /// Keepalive `Ping` and transport control messages (`MediaCapabilities`, `RequestKeyframe`)
-    /// do NOT count as user activity.
+    /// Keepalive `Ping` and transport control messages (`MediaCapabilities`, `RequestKeyframe`,
+    /// `CancelFileChooser`, `DismissDownload`) do NOT count as user activity.
     pub const fn is_user_activity(&self) -> bool {
         !matches!(
             self,
-            Self::Ping { .. } | Self::MediaCapabilities { .. } | Self::RequestKeyframe
+            Self::Ping { .. }
+                | Self::MediaCapabilities { .. }
+                | Self::RequestKeyframe
+                | Self::CancelFileChooser { .. }
+                | Self::DismissDownload { .. }
         )
     }
 }
@@ -398,6 +408,25 @@ pub enum RbiServerMessage {
     },
     CursorChanged {
         cursor: String,
+    },
+    FileChooserRequested {
+        request_id: uuid::Uuid,
+        multiple: bool,
+        accept: Vec<String>,
+        max_file_size_bytes: u64,
+        allowed_mime_types: Vec<String>,
+    },
+    DownloadReady {
+        transfer_id: uuid::Uuid,
+        filename: String,
+        size_bytes: u64,
+        mime_type: String,
+        sha256: String,
+    },
+    FileTransferError {
+        channel: TransferChannel,
+        reason: String,
+        filename: Option<String>,
     },
     Error {
         message: String,
@@ -440,6 +469,9 @@ impl RbiServerMessage {
             Self::H264Frame { data, .. } => data.len(),
             Self::NavigationState { url, .. } => url.len(),
             Self::CursorChanged { cursor } => cursor.len(),
+            Self::FileChooserRequested { .. }
+            | Self::DownloadReady { .. }
+            | Self::FileTransferError { .. } => 0,
             Self::Error { message } => message.len(),
             Self::Phase(_) | Self::ResizeAck { .. } | Self::TransferBlocked { .. } => 0,
         }
