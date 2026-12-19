@@ -189,6 +189,7 @@ pub async fn resolve_pending_approval_with_oidc_claims(
         actor,
         claims,
         pending.user_id,
+        ctx.services().authorizer.forward_claims(),
     )
     .await?;
     if decided {

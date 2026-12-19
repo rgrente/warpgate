@@ -299,6 +299,7 @@ pub async fn record_decision_with_oidc_claims(
     actor: ApprovalActor,
     claims: &warpgate_sso::VerifiedOidcClaims,
     expected_user_id: UserId,
+    forward_claims: &[warpgate_common::AuthzenForwardClaim],
 ) -> Result<bool, WarpgateError> {
     use SessionApprovalRequest::ApprovalRequestStatus;
 
@@ -363,7 +364,7 @@ pub async fn record_decision_with_oidc_claims(
     };
     let extra_claims = warpgate_common::authzen::filter_forwarded_claims(
         claims.extra_claims(),
-        &warpgate_common::authzen::runtime_forward_claims(),
+        forward_claims,
     );
     let groups_payload = if extra_claims.is_empty() {
         serde_json::json!(groups)

@@ -261,6 +261,7 @@ async fn verified_oidc_claims_are_bound_only_to_the_decided_approval_row() {
             admin_actor(),
             &claims,
             subject.user_info.id,
+            &[],
         )
         .await
         .unwrap()
@@ -316,6 +317,7 @@ async fn expired_oidc_claims_do_not_propagate_but_approval_still_works() {
             admin_actor(),
             &claims,
             subject.user_info.id,
+            &[],
         )
         .await
         .unwrap()
@@ -358,6 +360,7 @@ async fn missing_id_token_groups_do_not_create_an_authzen_snapshot() {
             admin_actor(),
             &claims,
             subject.user_info.id,
+            &[],
         )
         .await
         .unwrap()
@@ -382,7 +385,7 @@ async fn missing_id_token_groups_do_not_create_an_authzen_snapshot() {
     .await
     .unwrap();
     assert!(
-        fresh_ssh_authzen_subject(&db, subject.session_id, "prod", subject.user_info.id)
+        fresh_ssh_authzen_subject(&db, subject.session_id, "prod", subject.user_info.id, &[])
             .await
             .unwrap()
             .is_none()
@@ -412,6 +415,7 @@ async fn authzen_snapshot_requires_the_exact_consumed_ssh_web_approval() {
             admin_actor(),
             &claims,
             subject.user_info.id,
+            &[],
         )
         .await
         .unwrap()
@@ -419,7 +423,7 @@ async fn authzen_snapshot_requires_the_exact_consumed_ssh_web_approval() {
 
     // A recorded-but-not-consumed browser decision did not admit this SSH flow.
     assert!(
-        fresh_ssh_authzen_subject(&db, subject.session_id, "prod", subject.user_info.id)
+        fresh_ssh_authzen_subject(&db, subject.session_id, "prod", subject.user_info.id, &[])
             .await
             .unwrap()
             .is_none()
@@ -431,18 +435,25 @@ async fn authzen_snapshot_requires_the_exact_consumed_ssh_web_approval() {
     .await
     .unwrap();
 
-    let snapshot = fresh_ssh_authzen_subject(&db, subject.session_id, "prod", subject.user_info.id)
-        .await
-        .unwrap()
-        .unwrap();
+    let snapshot =
+        fresh_ssh_authzen_subject(&db, subject.session_id, "prod", subject.user_info.id, &[])
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(snapshot.issuer, "https://idp.example");
     assert_eq!(snapshot.sub, "alice-idp");
     assert_eq!(snapshot.groups, ["ops"]);
     assert!(
-        fresh_ssh_authzen_subject(&db, subject.session_id, "prod", UserId(Uuid::new_v4()),)
-            .await
-            .unwrap()
-            .is_none()
+        fresh_ssh_authzen_subject(
+            &db,
+            subject.session_id,
+            "prod",
+            UserId(Uuid::new_v4()),
+            &[],
+        )
+        .await
+        .unwrap()
+        .is_none()
     );
     assert!(
         fresh_ssh_authzen_subject(
@@ -450,6 +461,7 @@ async fn authzen_snapshot_requires_the_exact_consumed_ssh_web_approval() {
             subject.session_id,
             "other-target",
             subject.user_info.id,
+            &[],
         )
         .await
         .unwrap()
@@ -461,6 +473,7 @@ async fn authzen_snapshot_requires_the_exact_consumed_ssh_web_approval() {
             UserSessionId(Uuid::new_v4()),
             "prod",
             subject.user_info.id,
+            &[],
         )
         .await
         .unwrap()
@@ -478,7 +491,7 @@ async fn authzen_snapshot_requires_the_exact_consumed_ssh_web_approval() {
         .await
         .unwrap();
     assert!(
-        fresh_ssh_authzen_subject(&db, subject.session_id, "prod", subject.user_info.id)
+        fresh_ssh_authzen_subject(&db, subject.session_id, "prod", subject.user_info.id, &[])
             .await
             .unwrap()
             .is_none()
@@ -503,7 +516,7 @@ async fn authzen_snapshot_requires_the_exact_consumed_ssh_web_approval() {
         .await
         .unwrap();
     assert!(
-        fresh_ssh_authzen_subject(&db, subject.session_id, "prod", subject.user_info.id)
+        fresh_ssh_authzen_subject(&db, subject.session_id, "prod", subject.user_info.id, &[])
             .await
             .unwrap()
             .is_none()
@@ -538,6 +551,7 @@ async fn exact_session_id_match_enforces_native_approval_ttl_and_consumed_at() {
             admin_actor(),
             &claims,
             subject.user_info.id,
+            &[],
         )
         .await
         .unwrap()
@@ -552,6 +566,7 @@ async fn exact_session_id_match_enforces_native_approval_ttl_and_consumed_at() {
             Protocol::Rdp,
             subject.user_info.id,
             Some(Duration::from_secs(600)),
+            &[],
         )
         .await
         .unwrap()
@@ -573,6 +588,7 @@ async fn exact_session_id_match_enforces_native_approval_ttl_and_consumed_at() {
             Protocol::Rdp,
             subject.user_info.id,
             Some(Duration::from_secs(600)),
+            &[],
         )
         .await
         .unwrap()
@@ -597,6 +613,7 @@ async fn exact_session_id_match_enforces_native_approval_ttl_and_consumed_at() {
             Protocol::Rdp,
             subject.user_info.id,
             Some(Duration::from_secs(600)),
+            &[],
         )
         .await
         .unwrap()
@@ -629,6 +646,7 @@ async fn consumed_untargeted_ssh_approval(
             admin_actor(),
             &claims,
             subject.user_info.id,
+            &[],
         )
         .await
         .unwrap()
@@ -647,7 +665,7 @@ async fn fresh_untargeted_ssh_session_subject_returns_exact_consumed_approval() 
     let db = migrated_db().await;
     let (session_id, user_id, _) = consumed_untargeted_ssh_approval(&db, "").await;
 
-    let snapshot = fresh_untargeted_ssh_session_subject(&db, session_id, user_id)
+    let snapshot = fresh_untargeted_ssh_session_subject(&db, session_id, user_id, &[])
         .await
         .unwrap()
         .unwrap();
@@ -662,7 +680,7 @@ async fn fresh_untargeted_ssh_session_subject_rejects_wrong_identity() {
     let (session_id, _, _) = consumed_untargeted_ssh_approval(&db, "").await;
 
     assert!(
-        fresh_untargeted_ssh_session_subject(&db, session_id, UserId(Uuid::new_v4()))
+        fresh_untargeted_ssh_session_subject(&db, session_id, UserId(Uuid::new_v4()), &[])
             .await
             .unwrap()
             .is_none()
@@ -675,7 +693,7 @@ async fn fresh_untargeted_ssh_session_subject_rejects_wrong_target() {
     let (session_id, user_id, _) = consumed_untargeted_ssh_approval(&db, "prod").await;
 
     assert!(
-        fresh_untargeted_ssh_session_subject(&db, session_id, user_id)
+        fresh_untargeted_ssh_session_subject(&db, session_id, user_id, &[])
             .await
             .unwrap()
             .is_none()
@@ -696,7 +714,7 @@ async fn fresh_untargeted_ssh_session_subject_rejects_wrong_protocol() {
         .unwrap();
 
     assert!(
-        fresh_untargeted_ssh_session_subject(&db, session_id, user_id)
+        fresh_untargeted_ssh_session_subject(&db, session_id, user_id, &[])
             .await
             .unwrap()
             .is_none()
@@ -726,7 +744,7 @@ async fn fresh_untargeted_ssh_session_subject_rejects_wrong_approval_kind() {
         .unwrap();
 
     assert!(
-        fresh_untargeted_ssh_session_subject(&db, subject.session_id, subject.user_info.id)
+        fresh_untargeted_ssh_session_subject(&db, subject.session_id, subject.user_info.id, &[])
             .await
             .unwrap()
             .is_none()
@@ -750,7 +768,7 @@ async fn fresh_untargeted_ssh_session_subject_rejects_unconsumed_approval() {
         .unwrap();
 
     assert!(
-        fresh_untargeted_ssh_session_subject(&db, session_id, user_id)
+        fresh_untargeted_ssh_session_subject(&db, session_id, user_id, &[])
             .await
             .unwrap()
             .is_none()
@@ -774,7 +792,7 @@ async fn fresh_untargeted_ssh_session_subject_rejects_malformed_group_json() {
         .unwrap();
 
     assert!(
-        fresh_untargeted_ssh_session_subject(&db, session_id, user_id)
+        fresh_untargeted_ssh_session_subject(&db, session_id, user_id, &[])
             .await
             .unwrap()
             .is_none()
@@ -798,7 +816,7 @@ async fn fresh_untargeted_ssh_session_subject_rejects_expired_approval() {
         .unwrap();
 
     assert!(
-        fresh_untargeted_ssh_session_subject(&db, session_id, user_id)
+        fresh_untargeted_ssh_session_subject(&db, session_id, user_id, &[])
             .await
             .unwrap()
             .is_none()
@@ -2059,6 +2077,7 @@ mod delivery {
             cluster,
             rate_limiter_registry,
             config_provider: Arc::new(DatabaseConfigProvider::without_policy(db).into()),
+            authorizer: Arc::new(crate::TargetAuthorizer::local()),
             auth_state_store: Arc::new(Mutex::new(AuthStateStore::without_request_recording())),
             admin_token: Arc::new(None),
             login_protection: Arc::new(LoginProtectionService::new(db.clone()).await.unwrap()),
@@ -2155,7 +2174,6 @@ mod delivery {
             Box::new(RequireWebApproval),
             None,
             None,
-            true,
         );
 
         assert!(decide(&db, session_id, "alpha").await);
@@ -2230,7 +2248,6 @@ mod delivery {
             Box::new(RequireWebApproval),
             None,
             None,
-            true,
         );
 
         assert!(decide(&db, session_id, "a-target").await);
@@ -2310,7 +2327,6 @@ mod delivery {
             Box::new(RequireWebApproval),
             remembered_ip(),
             None,
-            true,
         );
         remember_approval_for(&db, &state_arc).await;
 
@@ -2350,13 +2366,13 @@ mod delivery {
             Box::new(RequireWebApproval),
             remembered_ip(),
             None,
-            true,
         );
         remember_approval_for(&db, &earlier).await;
 
         let mut recording_store = AuthStateStore::new(ApprovalRequestSink {
             db: db.clone(),
             cluster: services.cluster.clone(),
+            authorizer: services.authorizer.clone(),
         });
         let session_id = UserSessionId(Uuid::new_v4());
         let state_arc = recording_store.create(
@@ -2367,7 +2383,6 @@ mod delivery {
             Box::new(RequireWebApproval),
             remembered_ip(),
             None,
-            true,
         );
 
         let outcome =

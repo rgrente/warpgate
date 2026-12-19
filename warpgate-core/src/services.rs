@@ -28,7 +28,9 @@ use warpgate_db_entities::{
 use warpgate_tls::{HandshakeFuture, TlsCryptoLevel};
 
 use crate::auth_state_store::ApprovalRequestSink;
+use crate::authorization::TargetAuthorizer;
 use crate::cluster::{Cluster, ClusterNotification, REAP_INTERVAL};
+use crate::config_providers::{TargetAuthorization, ValidatedTicket};
 use crate::db::connect_to_db_and_migrate;
 use crate::helpers::i64_seconds_to_duration;
 use crate::login_protection::LoginProtectionService;
@@ -48,6 +50,7 @@ pub struct Services {
     pub cluster: Arc<Cluster>,
     pub state: Arc<Mutex<State>>,
     pub config_provider: Arc<ConfigProviderEnum>,
+    pub authorizer: Arc<TargetAuthorizer>,
     pub auth_state_store: Arc<Mutex<AuthStateStore>>,
     pub admin_token: Arc<Option<Secret<String>>>,
     pub rate_limiter_registry: Arc<Mutex<RateLimiterRegistry>>,
@@ -150,7 +153,7 @@ impl Services {
     /// the target. Includes sessions admitted by tickets that require role
     /// access; other ticket sessions are left to the ticket sweep.
     pub async fn close_sessions_without_role_access(&self) -> Result<(), WarpgateError> {
-        if warpgate_common::authzen::is_external_only_mode() {
+        if self.authorizer.is_external() {
             return Ok(());
         }
         let open: Vec<(UserSessionId, TargetId, Option<UserId>)> = TargetSession::Entity::find()
@@ -264,9 +267,9 @@ impl Services {
         admin_token: Option<String>,
         params: GlobalParams,
     ) -> Result<Self> {
-        warpgate_common::authzen::set_runtime_authorization_config(
-            config.store.authorization.clone(),
-        );
+        let authorizer = Arc::new(TargetAuthorizer::from_config(
+            config.store.authorization.as_ref(),
+        )?);
         let db = connect_to_db_and_migrate(&config, &params).await?;
         let cluster = Arc::new(Cluster::new(db.clone(), config.store.http.listen.port()).await?);
         let recordings = Arc::new(SessionRecordings::new(db.clone(), &params, cluster.node_id));
@@ -284,6 +287,7 @@ impl Services {
         let auth_state_store = Arc::new(Mutex::new(AuthStateStore::new(ApprovalRequestSink {
             db: db.clone(),
             cluster: cluster.clone(),
+            authorizer: authorizer.clone(),
         })));
 
         tokio::spawn({
@@ -342,6 +346,7 @@ impl Services {
             cluster,
             rate_limiter_registry,
             config_provider,
+            authorizer,
             auth_state_store,
             admin_token: Arc::new(admin_token.map(Secret::new)),
             login_protection,
@@ -458,7 +463,6 @@ impl Services {
         supported_credential_types: &[CredentialKind],
         remote_ip: Option<IpAddr>,
         rate_limit_credential_type: Option<&str>,
-        allow_web_approval_bypass: bool,
     ) -> Result<Arc<Mutex<AuthState>>, WarpgateError> {
         let (user, policy) = AuthStateStore::resolve_user_and_policy(
             &self.config_provider,
@@ -491,7 +495,6 @@ impl Services {
             policy,
             remote_ip,
             pre_auth,
-            allow_web_approval_bypass,
         ))
     }
 
@@ -570,6 +573,70 @@ impl Services {
         &self,
         state_arc: &Arc<Mutex<AuthState>>,
     ) -> Result<bool, WarpgateError> {
-        crate::approvals::try_web_approval_bypass(&self.db, &self.cluster, state_arc).await
+        crate::approvals::try_web_approval_bypass(
+            &self.db,
+            &self.cluster,
+            &self.authorizer,
+            state_arc,
+        )
+        .await
+    }
+
+    /// Validate a ticket credential without spending a use (`M1.1`, `D2`).
+    ///
+    /// Fails closed immediately before any database lookup when
+    /// `authorization.mode: external` is active.
+    pub async fn validate_ticket(
+        &self,
+        secret: &Secret<String>,
+        remote_ip: Option<IpAddr>,
+        protocol: Protocol,
+    ) -> Result<Option<ValidatedTicket>, WarpgateError> {
+        if !self.authorizer.allows_ticket_access() {
+            warn!(
+                %protocol,
+                "Ticket rejected before lookup: tickets are disabled in external authorization mode"
+            );
+            return Ok(None);
+        }
+        let policy = self.post_quantum_policy().await?;
+        crate::config_providers::validate_ticket(
+            &self.db,
+            &self.login_protection,
+            secret,
+            remote_ip,
+            protocol,
+            &policy,
+        )
+        .await
+    }
+
+    /// Validate and spend one use of a ticket credential (`M1.1`, `D2`).
+    ///
+    /// Fails closed immediately before any database lookup or use-count
+    /// decrement when `authorization.mode: external` is active.
+    pub async fn authorize_and_spend_ticket(
+        &self,
+        secret: &Secret<String>,
+        remote_ip: Option<IpAddr>,
+        protocol: Protocol,
+    ) -> Result<Option<TargetAuthorization>, WarpgateError> {
+        if !self.authorizer.allows_ticket_access() {
+            warn!(
+                %protocol,
+                "Ticket rejected before spending: tickets are disabled in external authorization mode"
+            );
+            return Ok(None);
+        }
+        let policy = self.post_quantum_policy().await?;
+        crate::config_providers::authorize_and_spend_ticket(
+            &self.db,
+            &self.login_protection,
+            secret,
+            remote_ip,
+            protocol,
+            &policy,
+        )
+        .await
     }
 }

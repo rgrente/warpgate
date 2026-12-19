@@ -9,11 +9,12 @@ use warpgate_db_entities::SessionApprovalRequest;
 use warpgate_db_entities::SessionApprovalRequest::{Advertised, mark_consumed};
 
 use super::*;
+use crate::authorization::AuthorizationProofSource;
 use crate::cluster::ClusterNotification;
 use crate::config_providers::{ApprovedTarget, TargetAuthorization};
 use crate::protocols::AdmittedTarget;
 use crate::services::Services;
-use crate::{TargetSessionStart, WarpgateServerHandle};
+use crate::WarpgateServerHandle;
 
 #[must_use]
 #[allow(clippy::large_enum_variant)]
@@ -90,22 +91,16 @@ impl<O> Admission<O> {
     }
 }
 
-/// Start a target session, waiting for approval if needed
-/// and handle approval result. This is the only transition path from "authorized" to "admitted" for protocols that can wait for approval.
-///
-/// protocols that can communicate with the user during the wait, must drive require_admin_approval() + poll_admin_approval() themselves
-///
-/// `notify_waiting` is called if waiting for an administrator (TODO use a more explicit event sender)
-///
-/// This wraps require_admin_approval()
-///
-/// Protocols that can communicate with the user during the wait must drive
-/// `require_admin_approval()` + `poll_admin_approval()` themselves.
+/// Start a target session, waiting for admin approval if needed, and revalidate
+/// identity, target snapshot, and authorization via `services.authorizer` on
+/// `waited_for_approval` before registering the `TargetSession` row or
+/// confirming a provisional `UserSession` (`M2`, `MEA-38` `I1`–`I5`).
 pub async fn admit_target_session<O, F, Fut>(
     services: &Services,
     handle: &Arc<Mutex<WarpgateServerHandle>>,
     authorization: TargetAuthorization<O>,
     connection: GatedConnection,
+    proof: Option<AuthorizationProofSource>,
     notify_waiting: F,
 ) -> Result<Admission<O>, WarpgateError>
 where
@@ -113,40 +108,151 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = Result<(), WarpgateError>>,
 {
-    let started = handle
-        .lock()
-        .await
-        .start_target_session(authorization)
-        .await?;
-    let authorization = match started {
-        TargetSessionStart::Started(admitted) => {
-            handle.lock().await.confirm();
-            return Ok(Admission::Admitted(admitted));
-        }
-        TargetSessionStart::NeedsApproval(authorization) => authorization,
-    };
-
-    let session_id = handle.lock().await.user_session_id();
-
-    let outcome: GateOutcome<O> = Box::pin(services.require_admin_approval(
+    admit_target_session_with_revalidation(
+        services,
+        handle,
         authorization,
-        session_id,
         connection,
+        proof,
         notify_waiting,
-    ))
-    .await?;
+        |_, _| async { Ok(true) },
+    )
+    .await
+}
 
-    let approved = match outcome {
-        GateOutcome::Approved(approved) => approved,
-        GateOutcome::Refused => {
-            warn!(%session_id, "Session was refused by an administrator");
-            return Ok(Admission::Refused);
+/// Like [`admit_target_session`], plus a protocol-specific non-AuthZEN
+/// post-approval revalidation callback (`extra_revalidate(&approved, waited_for_approval)`).
+///
+/// Strict ordering invariant (*Revalidate-Before-Register*, `I1`–`I5`, `M2`):
+/// 1. Stamp session identity and evaluate `needs_approval` without inserting a
+///    `TargetSession` row or confirming the handle.
+/// 2. Wait for admin approval if needed, tracking `waited_for_approval`.
+/// 3. When `waited_for_approval == true`, run
+///    `services.authorizer.revalidate_target_authorization(..., proof.as_ref())`
+///    (rechecking user existence/lockout, target equality, ticket validity /
+///    local RBAC / fresh OIDC + PDP decision). Gating on `waited_for_approval`
+///    avoids doubling PDP calls on remembered admin-approval grace-period hits.
+/// 4. Run `extra_revalidate(&approved, waited_for_approval)` for protocol-only
+///    invariants (e.g. parent HTTP session liveness and `web_clients_enabled`).
+/// 5. On any denial, invalidate any remembered admin approval (when
+///    `needs_approval`), leave the handle provisional (`discard_if_provisional`
+///    cleans up `UserSession`), and return `Admission::Denied`.
+/// 6. Only after all checks succeed, register the `TargetSession` row and
+///    confirm the handle.
+#[allow(clippy::too_many_arguments)]
+pub async fn admit_target_session_with_revalidation<O, F, Fut, R, RFut>(
+    services: &Services,
+    handle: &Arc<Mutex<WarpgateServerHandle>>,
+    authorization: TargetAuthorization<O>,
+    connection: GatedConnection,
+    proof: Option<AuthorizationProofSource>,
+    notify_waiting: F,
+    extra_revalidate: R,
+) -> Result<Admission<O>, WarpgateError>
+where
+    O: FromTargetOptions + Send + Sync,
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<(), WarpgateError>>,
+    R: FnOnce(&ApprovedTarget<O>, bool) -> RFut,
+    RFut: Future<Output = Result<bool, WarpgateError>>,
+{
+    let (session_id, needs_approval) = {
+        let handle_guard = handle.lock().await;
+        handle_guard
+            .stamp_target_session_identity(&authorization)
+            .await?;
+        let needs_approval = handle_guard
+            .needs_target_approval(authorization.target())
+            .await?;
+        (handle_guard.user_session_id(), needs_approval)
+    };
+
+    let (approved, waited_for_approval) = if needs_approval {
+        let waited = std::sync::atomic::AtomicBool::new(false);
+        let outcome: GateOutcome<O> = Box::pin(services.require_admin_approval(
+            authorization,
+            session_id,
+            connection,
+            || {
+                waited.store(true, std::sync::atomic::Ordering::SeqCst);
+                notify_waiting()
+            },
+        ))
+        .await?;
+
+        let approved = match outcome {
+            GateOutcome::Approved(approved) => approved,
+            GateOutcome::Refused => {
+                warn!(%session_id, "Session was refused by an administrator");
+                return Ok(Admission::Refused);
+            }
+            GateOutcome::Expired => {
+                warn!(%session_id, "Session approval expired without a decision");
+                return Ok(Admission::Expired);
+            }
+        };
+        (
+            approved,
+            waited.load(std::sync::atomic::Ordering::SeqCst),
+        )
+    } else {
+        (ApprovedTarget::new(authorization), false)
+    };
+
+    if waited_for_approval {
+        let core_allowed = services
+            .authorizer
+            .revalidate_target_authorization(
+                services,
+                approved.user_info(),
+                approved.target(),
+                approved.protocol(),
+                approved.ticket_id(),
+                proof.as_ref(),
+            )
+            .await?;
+        if !core_allowed {
+            warn!(
+                %session_id,
+                target_id = %approved.target().id,
+                "Session denied by post-approval target/identity/authorization revalidation"
+            );
+            services
+                .invalidate_remembered_admin_approval(session_id, &approved.target().name)
+                .await;
+            return Ok(Admission::Denied);
         }
-        GateOutcome::Expired => {
-            warn!(%session_id, "Session approval expired without a decision");
-            return Ok(Admission::Expired);
+    }
+
+    let extra_allowed = match extra_revalidate(&approved, waited_for_approval).await {
+        Ok(allowed) => allowed,
+        Err(error) => {
+            warn!(
+                %session_id,
+                %error,
+                "Post-approval revalidation callback failed; failing closed"
+            );
+            if needs_approval {
+                services
+                    .invalidate_remembered_admin_approval(session_id, &approved.target().name)
+                    .await;
+            }
+            return Err(error);
         }
     };
+    if !extra_allowed {
+        warn!(
+            %session_id,
+            target_id = %approved.target().id,
+            "Session denied by post-approval protocol revalidation"
+        );
+        if needs_approval {
+            services
+                .invalidate_remembered_admin_approval(session_id, &approved.target().name)
+                .await;
+        }
+        return Ok(Admission::Denied);
+    }
 
     let mut handle = handle.lock().await;
     let admitted = handle.register_approved_target_session(approved).await?;

@@ -19,19 +19,17 @@ use time::OffsetDateTime;
 pub use warpgate_common::auth::ApprovalScope;
 use warpgate_common::auth::{WebApprovalMatchKey, WebApprovalScopeKey};
 use warpgate_common::authzen::AuthzenSubject;
-use warpgate_common::{Protocol, TargetId, UserId, UserSessionId, WarpgateError};
+use warpgate_common::{AuthzenForwardClaim, Protocol, TargetId, UserId, UserSessionId, WarpgateError};
 use warpgate_db_entities::{Parameters, SessionApprovalRequest};
 
 use crate::auth_state_store::TIMEOUT;
 use crate::helpers::i64_seconds_to_duration;
 
-pub mod authzen;
 mod gate;
 mod self_approval;
 mod subject;
 mod wait;
 
-pub use authzen::{ProtocolAuthzenOutcome, evaluate_protocol_authzen, protocol_authzen_active};
 pub use gate::*;
 pub(crate) use self_approval::*;
 use subject::*;
@@ -101,8 +99,17 @@ pub async fn fresh_ssh_authzen_subject(
     session_id: UserSessionId,
     target: &str,
     expected_user_id: UserId,
+    forward_claims: &[AuthzenForwardClaim],
 ) -> Result<Option<AuthzenSubject>, WarpgateError> {
-    fresh_protocol_authzen_subject(db, session_id, target, Protocol::Ssh, expected_user_id).await
+    fresh_protocol_authzen_subject(
+        db,
+        session_id,
+        target,
+        Protocol::Ssh,
+        expected_user_id,
+        forward_claims,
+    )
+    .await
 }
 
 /// Returns the verified OIDC projection from the exact web approval consumed by
@@ -115,6 +122,7 @@ pub async fn fresh_protocol_authzen_subject(
     target: &str,
     protocol: Protocol,
     expected_user_id: UserId,
+    forward_claims: &[AuthzenForwardClaim],
 ) -> Result<Option<AuthzenSubject>, WarpgateError> {
     fresh_protocol_authzen_subject_with_ttl(
         db,
@@ -123,6 +131,7 @@ pub async fn fresh_protocol_authzen_subject(
         protocol,
         expected_user_id,
         None,
+        forward_claims,
     )
     .await
 }
@@ -137,6 +146,7 @@ pub async fn fresh_protocol_authzen_subject_with_ttl(
     protocol: Protocol,
     expected_user_id: UserId,
     approval_ttl: Option<Duration>,
+    forward_claims: &[AuthzenForwardClaim],
 ) -> Result<Option<AuthzenSubject>, WarpgateError> {
     use SessionApprovalRequest::{ApprovalRequestStatus, Column};
 
@@ -161,7 +171,7 @@ pub async fn fresh_protocol_authzen_subject_with_ttl(
         exact_query = exact_query.filter(Column::ConsumedAt.gte(cutoff));
     }
     if let Some(row) = exact_query.one(db).await? {
-        return Ok(extract_unexpired_subject(row));
+        return Ok(extract_unexpired_subject(row, forward_claims));
     }
 
     let Some(cutoff) = cutoff else {
@@ -182,7 +192,7 @@ pub async fn fresh_protocol_authzen_subject_with_ttl(
 
     rows.sort_by_key(|a| std::cmp::Reverse(a.consumed_at));
     for row in rows {
-        if let Some(subject) = extract_unexpired_subject(row) {
+        if let Some(subject) = extract_unexpired_subject(row, forward_claims) {
             return Ok(Some(subject));
         }
     }
@@ -191,6 +201,7 @@ pub async fn fresh_protocol_authzen_subject_with_ttl(
 
 fn decode_oidc_groups_payload(
     value: serde_json::Value,
+    forward_claims: &[AuthzenForwardClaim],
 ) -> Option<(
     Vec<String>,
     std::collections::BTreeMap<String, serde_json::Value>,
@@ -200,7 +211,7 @@ fn decode_oidc_groups_payload(
             let groups = serde_json::from_value::<Vec<String>>(value).ok()?;
             let extra_claims = warpgate_common::authzen::filter_forwarded_claims(
                 &std::collections::BTreeMap::new(),
-                &warpgate_common::authzen::runtime_forward_claims(),
+                forward_claims,
             );
             Some((groups, extra_claims))
         }
@@ -216,17 +227,18 @@ fn decode_oidc_groups_payload(
             if !map.is_empty() {
                 return None;
             }
-            let extra_claims = warpgate_common::authzen::filter_forwarded_claims(
-                &raw_claims,
-                &warpgate_common::authzen::runtime_forward_claims(),
-            );
+            let extra_claims =
+                warpgate_common::authzen::filter_forwarded_claims(&raw_claims, forward_claims);
             Some((groups, extra_claims))
         }
         _ => None,
     }
 }
 
-fn extract_unexpired_subject(row: SessionApprovalRequest::Model) -> Option<AuthzenSubject> {
+pub(crate) fn extract_unexpired_subject(
+    row: SessionApprovalRequest::Model,
+    forward_claims: &[AuthzenForwardClaim],
+) -> Option<AuthzenSubject> {
     let (Some(issuer), Some(sub), Some(groups), Some(expires_at)) = (
         row.oidc_issuer,
         row.oidc_subject,
@@ -238,7 +250,7 @@ fn extract_unexpired_subject(row: SessionApprovalRequest::Model) -> Option<Authz
     if expires_at <= OffsetDateTime::now_utc() {
         return None;
     }
-    let (groups, extra_claims) = decode_oidc_groups_payload(groups)?;
+    let (groups, extra_claims) = decode_oidc_groups_payload(groups, forward_claims)?;
     Some(AuthzenSubject {
         issuer,
         sub,
@@ -255,6 +267,7 @@ pub async fn fresh_untargeted_ssh_session_subject(
     db: &DatabaseConnection,
     session_id: UserSessionId,
     expected_user_id: UserId,
+    forward_claims: &[AuthzenForwardClaim],
 ) -> Result<Option<AuthzenSubject>, WarpgateError> {
     use SessionApprovalRequest::{ApprovalRequestStatus, Column};
 
@@ -273,27 +286,7 @@ pub async fn fresh_untargeted_ssh_session_subject(
         return Ok(None);
     };
 
-    let (Some(issuer), Some(sub), Some(groups), Some(expires_at)) = (
-        row.oidc_issuer,
-        row.oidc_subject,
-        row.oidc_groups,
-        row.oidc_expires_at,
-    ) else {
-        return Ok(None);
-    };
-    if expires_at <= OffsetDateTime::now_utc() {
-        return Ok(None);
-    }
-    let Some((groups, extra_claims)) = decode_oidc_groups_payload(groups) else {
-        return Ok(None);
-    };
-
-    Ok(Some(AuthzenSubject {
-        issuer,
-        sub,
-        groups,
-        extra_claims,
-    }))
+    Ok(extract_unexpired_subject(row, forward_claims))
 }
 
 pub(crate) async fn web_approval_grace_period(
