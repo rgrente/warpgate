@@ -19,7 +19,7 @@ use warpgate_common::{
     Protocol, RemoteBrowserClipboardMode, TargetRemoteBrowserOptions, UserSessionId, WarpgateError,
 };
 use warpgate_core::authorization::AuthorizationProofSource;
-use warpgate_core::{AdmittedTarget, Services, TargetAuthorization};
+use warpgate_core::{AdmittedTarget, SecretBackendRegistry, Services, TargetAuthorization};
 use warpgate_db_entities::Target::TargetKind;
 use warpgate_rbi_broker::{
     BrokerError, DEFAULT_CONTROL_VSOCK_PORT, GuestClipboardMode, GuestHandshakeAck,
@@ -32,8 +32,9 @@ use warpgate_web_clients_common::{
 };
 
 use crate::audit::{
-    EgressBlockReason, SessionCloseReason, SessionRevokeReason, emit_egress_blocked,
-    emit_session_admitted, emit_session_closed, emit_session_revoked,
+    EgressBlockReason, SessionCloseReason, SessionRevokeReason, emit_egress_auth_configured,
+    emit_egress_auth_failed, emit_egress_blocked, emit_session_admitted, emit_session_closed,
+    emit_session_revoked,
 };
 use crate::cdp::{
     CdpDriver, CdpDriverEvent, CdpTransport, InputDispatchOutcome, NulDelimitedCdpTransport,
@@ -45,7 +46,7 @@ use crate::media::{
     DEFAULT_MAX_BUFFERED_FRAMES, GopShedder, clamp_viewport,
 };
 use crate::origin::NormalizedOrigin;
-use crate::policy::{EgressPolicy, SessionMetadata};
+use crate::policy::{EgressPolicy, ResolvedEgressAuth, SessionMetadata};
 use crate::protocol::{FrameFormat, RbiClientMessage, RbiServerMessage, is_h264_keyframe_au};
 use crate::proxy::{EgressProxy, UdsEgressListener};
 use crate::remote_broker::{
@@ -353,6 +354,7 @@ pub trait RbiSandboxLauncher: Send + Sync {
         options: &TargetRemoteBrowserOptions,
         metadata: &SessionMetadata,
         viewport: (u16, u16),
+        resolved_auth: ResolvedEgressAuth,
     ) -> Result<RbiSandboxInstance, RbiError>;
 
     /// Launches the sandbox while observing `cancel` so mid-handshake cancellation
@@ -363,10 +365,11 @@ pub trait RbiSandboxLauncher: Send + Sync {
         options: &TargetRemoteBrowserOptions,
         metadata: &SessionMetadata,
         viewport: (u16, u16),
+        resolved_auth: ResolvedEgressAuth,
         cancel: CancellationToken,
     ) -> Result<RbiSandboxInstance, RbiError> {
         tokio::select! {
-            res = self.launch(session_id, options, metadata, viewport) => res,
+            res = self.launch(session_id, options, metadata, viewport, resolved_auth) => res,
             () = cancel.cancelled() => Err(RbiError::Handshake(
                 "session cancelled during sandbox launch".to_owned(),
             )),
@@ -450,12 +453,14 @@ impl RbiSandboxLauncher for BrokerSandboxLauncher {
         options: &TargetRemoteBrowserOptions,
         metadata: &SessionMetadata,
         viewport: (u16, u16),
+        resolved_auth: ResolvedEgressAuth,
     ) -> Result<RbiSandboxInstance, RbiError> {
         self.launch_cancellable(
             session_id,
             options,
             metadata,
             viewport,
+            resolved_auth,
             CancellationToken::new(),
         )
         .await
@@ -467,11 +472,13 @@ impl RbiSandboxLauncher for BrokerSandboxLauncher {
         options: &TargetRemoteBrowserOptions,
         metadata: &SessionMetadata,
         viewport: (u16, u16),
+        resolved_auth: ResolvedEgressAuth,
         cancel: CancellationToken,
     ) -> Result<RbiSandboxInstance, RbiError> {
         let effective_mgmt_ips =
             merge_host_management_ips(&self.host_management_ips, &self.pool.all_management_ips());
         let policy = EgressPolicy::from_target_options(options, metadata.clone())?
+            .with_resolved_auth(resolved_auth)
             .with_host_management_ips(effective_mgmt_ips);
         let proxy = EgressProxy::new(policy)?;
 
@@ -851,6 +858,7 @@ impl RbiSandboxLauncher for FailClosedSandboxLauncher {
         _options: &TargetRemoteBrowserOptions,
         _metadata: &SessionMetadata,
         _viewport: (u16, u16),
+        _resolved_auth: ResolvedEgressAuth,
     ) -> Result<RbiSandboxInstance, RbiError> {
         Err(RbiError::Broker(BrokerError::Transport(
             self.error_message.clone(),
@@ -1039,6 +1047,7 @@ async fn run_session(
     services: Services,
 ) {
     let session_for_connect = Arc::clone(&session);
+    let secret_backends = Arc::clone(&services.secret_backends);
     run_web_client_lifecycle(
         &session,
         registry,
@@ -1054,6 +1063,7 @@ async fn run_session(
                 requested_viewport,
                 &config,
                 &launcher,
+                &secret_backends,
             )
             .await
         },
@@ -1067,6 +1077,7 @@ async fn drive_admitted_session(
     requested_viewport: Option<(u16, u16)>,
     config: &RbiManagerConfig,
     launcher: &Arc<dyn RbiSandboxLauncher>,
+    secret_backends: &Arc<SecretBackendRegistry>,
 ) -> Result<(), RbiError> {
     let started_at = Instant::now();
     let target_session_id = admitted.id();
@@ -1081,6 +1092,37 @@ async fn drive_admitted_session(
     emit_session_admitted(&metadata, &options.url);
     session.set_phase(LiveSessionPhase::Connecting).await;
 
+    let resolved_auth = match ResolvedEgressAuth::resolve(&options, secret_backends.as_ref()).await
+    {
+        Ok(auth) => {
+            if auth.is_active() {
+                emit_egress_auth_configured(
+                    &metadata,
+                    &options.url,
+                    auth.http_mode().as_str(),
+                    &auth.sorted_header_names(),
+                    auth.has_mtls(),
+                    auth.mtls_cert_sha256(),
+                );
+            }
+            auth
+        }
+        Err((reason, detail)) => {
+            warn!(
+                session_id = %target_session_id,
+                reason = reason.as_str(),
+                "Failed to resolve RBI egress authentication"
+            );
+            emit_egress_auth_failed(&metadata, &options.url, reason);
+            emit_session_closed(
+                &metadata,
+                SessionCloseReason::Error,
+                started_at.elapsed().as_secs(),
+            );
+            return Err(RbiError::EgressAuth(detail));
+        }
+    };
+
     let initial_req = requested_viewport.unwrap_or((1280, 720));
     let initial_viewport = clamp_viewport(initial_req.0, initial_req.1, &options.session_limits);
 
@@ -1092,6 +1134,7 @@ async fn drive_admitted_session(
             &options,
             &metadata,
             initial_viewport,
+            resolved_auth,
             cancel.clone(),
         )
         .await

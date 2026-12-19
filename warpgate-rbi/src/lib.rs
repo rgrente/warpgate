@@ -28,7 +28,8 @@ pub mod tls_sni;
 
 pub use api::{encode_server_ws_message, ws_handler};
 pub use audit::{
-    EgressBlockReason, SessionCloseReason, SessionRevokeReason, emit_egress_blocked,
+    EgressAuthFailureReason, EgressBlockReason, SessionCloseReason, SessionRevokeReason,
+    emit_egress_auth_configured, emit_egress_auth_failed, emit_egress_blocked,
     emit_session_admitted, emit_session_closed, emit_session_revoked, emit_transfer_blocked,
     sanitize_destination_host,
 };
@@ -60,7 +61,8 @@ pub use media::{
 pub use origin::{NormalizedOrigin, OriginAllowlist, OriginScheme, WildcardOrigin};
 pub use policy::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_HEADER_READ_TIMEOUT, DEFAULT_HTTP_BODY_TIMEOUT,
-    DEFAULT_MAX_HEADER_BYTES, DEFAULT_TLS_HANDSHAKE_TIMEOUT, EgressPolicy, SessionMetadata,
+    DEFAULT_MAX_HEADER_BYTES, DEFAULT_TLS_HANDSHAKE_TIMEOUT, EgressPolicy, ResolvedEgressAuth,
+    ResolvedHttpAuthMode, SessionMetadata,
 };
 pub use protocol::{
     FrameFormat, KeyEventType, MouseButtonKind, RbiClientMessage, RbiServerMessage,
@@ -77,7 +79,7 @@ pub use remote_broker::{
     select_least_loaded_worker,
 };
 pub use session::{INPUT_CHANNEL_CAPACITY, RbiSession, RbiSessionTimers, run_limit_timers};
-pub use tls_ca::{SessionTlsCa, build_insecure_upstream_client_config};
+pub use tls_ca::{SessionTlsCa, build_upstream_client_config};
 pub use tls_sni::{
     DEFAULT_MAX_CLIENT_HELLO_BYTES, DEFAULT_TLS_PEEK_TIMEOUT, PeekedClientHello, TlsPeekError,
     parse_client_hello_sni, peek_client_hello,

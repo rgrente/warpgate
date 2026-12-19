@@ -47,6 +47,28 @@ impl SessionCloseReason {
     }
 }
 
+/// Machine-readable reason why RBI egress authentication initialization or upstream mTLS failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EgressAuthFailureReason {
+    SecretResolutionFailed,
+    InvalidCredentialFormat,
+    InvalidClientCertificate,
+    InsecureTargetScheme,
+    UpstreamMtlsHandshakeFailed,
+}
+
+impl EgressAuthFailureReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SecretResolutionFailed => "secret_resolution_failed",
+            Self::InvalidCredentialFormat => "invalid_credential_format",
+            Self::InvalidClientCertificate => "invalid_client_certificate",
+            Self::InsecureTargetScheme => "insecure_target_scheme",
+            Self::UpstreamMtlsHandshakeFailed => "upstream_mtls_handshake_failed",
+        }
+    }
+}
+
 /// Machine-readable reason why an RBI egress request was blocked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EgressBlockReason {
@@ -235,5 +257,58 @@ pub fn emit_session_closed(
         reason = reason.as_str(),
         duration_seconds = duration_seconds,
         "RBI session closed"
+    );
+}
+
+/// Emits a secret-free structured audit event when RBI egress authentication is configured and
+/// resolved for an admitted session.
+///
+/// Strictly excludes passwords, bearer tokens, header values, private keys, PEM blobs, cookies,
+/// and URL paths/queries.
+pub fn emit_egress_auth_configured(
+    session: &SessionMetadata,
+    target_url: &str,
+    http_auth_mode: &'static str,
+    injected_header_names: &[String],
+    mtls_enabled: bool,
+    mtls_cert_sha256: Option<&str>,
+) {
+    let safe_host = sanitize_destination_host(target_url);
+    tracing::info!(
+        target: "audit",
+        _type = "rbi_egress_auth_configured",
+        event = "rbi_egress_auth_configured",
+        session_id = %session.session_id,
+        user_id = %session.user_id,
+        target_id = %session.target_id,
+        target_name = %session.target_name,
+        destination_host = %safe_host,
+        http_auth_mode = http_auth_mode,
+        injected_header_names = ?injected_header_names,
+        mtls_enabled = mtls_enabled,
+        mtls_cert_sha256 = mtls_cert_sha256,
+        "RBI egress authentication configured"
+    );
+}
+
+/// Emits a secret-free structured audit event when RBI egress authentication fails during
+/// admission validation/resolution or upstream mTLS handshake.
+pub fn emit_egress_auth_failed(
+    session: &SessionMetadata,
+    target_url: &str,
+    reason: EgressAuthFailureReason,
+) {
+    let safe_host = sanitize_destination_host(target_url);
+    tracing::info!(
+        target: "audit",
+        _type = "rbi_egress_auth_failed",
+        event = "rbi_egress_auth_failed",
+        session_id = %session.session_id,
+        user_id = %session.user_id,
+        target_id = %session.target_id,
+        target_name = %session.target_name,
+        destination_host = %safe_host,
+        reason = reason.as_str(),
+        "RBI egress authentication failed"
     );
 }

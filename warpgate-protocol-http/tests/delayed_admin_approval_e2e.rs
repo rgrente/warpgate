@@ -924,6 +924,7 @@ fn default_rbi_options(url: &str) -> TargetRemoteBrowserOptions {
         tls: Tls::default(),
         transfer_policy: RemoteBrowserTransferPolicy::default(),
         session_limits: RemoteBrowserSessionLimits::default(),
+        egress_auth: Default::default(),
     }
 }
 
@@ -1251,6 +1252,7 @@ async fn da_06_target_options_hardened_during_approval_wait_is_denied_cleanly() 
                 print: true,
             },
             session_limits: RemoteBrowserSessionLimits::default(),
+            egress_auth: Default::default(),
         };
         let target_id = h.create_rbi_target("rbi-da06", initial_opts, true).await;
         if mode == AuthorizationMode::Local {
@@ -1274,6 +1276,7 @@ async fn da_06_target_options_hardened_during_approval_wait_is_denied_cleanly() 
             },
             transfer_policy: RemoteBrowserTransferPolicy::default(),
             session_limits: RemoteBrowserSessionLimits::default(),
+            egress_auth: Default::default(),
         });
         Target::Entity::update_many()
             .col_expr(
@@ -2368,4 +2371,322 @@ async fn da_17_web_ssh_role_revoked_during_approval_wait_is_denied_cleanly() {
     assert_eq!(audit.count_target_session_started(ssh_target_id), 0);
     h.shutdown().await;
 }
+
+// ===========================================================================
+// Lot 2.1 (rbi-egress-auth): AuthZEN external + require_approval gating,
+// Admin API 400 validation / encrypted-envelope edit, and live session
+// revocation + approval invalidation in both Local & External modes
+// ===========================================================================
+
+#[tokio::test(flavor = "current_thread")]
+async fn rbi_egress_auth_authzen_gating_admin_api_validation_and_live_revocation() {
+    use warpgate_common::{
+        MaybeSecretRef, RemoteBrowserBearerAuth, RemoteBrowserEgressAuth, RemoteBrowserHttpAuth,
+    };
+
+    for mode in [AuthorizationMode::Local, AuthorizationMode::External] {
+        let audit = CapturedAuditEvents::default();
+        let _sub = tracing::subscriber::set_default(Registry::default().with(audit.clone()));
+        let h = DelayedApprovalHarness::start(mode, PdpBehavior::Allow).await;
+
+        let alice_id = h.create_user("alice").await;
+        let (alice_auth, role_id) = if mode == AuthorizationMode::Local {
+            let role_id = h.create_role("rbi-egress-local").await;
+            h.assign_user_role(alice_id, role_id).await;
+            (h.create_user_token(alice_id, "alice").await, Some(role_id))
+        } else {
+            let expires = OffsetDateTime::now_utc().unix_timestamp() + 300;
+            let (auth, _, _) = h
+                .create_cookie_session_with_oidc(alice_id, "alice", expires)
+                .await;
+            (auth, None)
+        };
+
+        // 1. Denied / unapproved session MUST NEVER resolve egress_auth secrets.
+        let mut gated_opts = default_rbi_options("https://app.corp.example/");
+        gated_opts.egress_auth = RemoteBrowserEgressAuth {
+            http: RemoteBrowserHttpAuth::Bearer(RemoteBrowserBearerAuth {
+                token: "secret://missing-vault/kv/app#token".parse::<MaybeSecretRef>().unwrap(),
+            }),
+            client_certificate: None,
+        };
+        let gated_target_id = h.create_rbi_target("rbi-egress-gated", gated_opts, true).await;
+        if let Some(rid) = role_id {
+            h.assign_target_role(gated_target_id, rid).await;
+        }
+
+        let gated_sid = h.create_rbi_session(&alice_auth, gated_target_id).await;
+        h.wait_for_pending_approval(gated_sid, "rbi-egress-gated").await;
+
+        if mode == AuthorizationMode::External {
+            h.pdp.as_ref().unwrap().set_behavior(PdpBehavior::Deny);
+        } else {
+            h.revoke_user_role(alice_id, role_id.unwrap()).await;
+        }
+        let approve_status = h.admin_approve(gated_sid, "rbi-egress-gated").await;
+        assert_eq!(approve_status, StatusCode::OK);
+        h.wait_for_rbi_session_settled(gated_sid).await;
+
+        assert_eq!(
+            h.runtime.spawn_count(),
+            0,
+            "{mode:?}: denied session must never spawn sandbox"
+        );
+        let egress_audit_count = audit
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.get("event").map(String::as_str),
+                    Some("rbi_egress_auth_configured" | "rbi_egress_auth_failed")
+                )
+            })
+            .count();
+        assert_eq!(
+            egress_audit_count, 0,
+            "{mode:?}: denied/unapproved session must NEVER resolve egress_auth secrets"
+        );
+
+        // Restore access for next checks.
+        if mode == AuthorizationMode::External {
+            h.pdp.as_ref().unwrap().set_behavior(PdpBehavior::Allow);
+        } else {
+            h.assign_user_role(alice_id, role_id.unwrap()).await;
+        }
+
+        // 2. Admin API rejects private key pasted in client_certificate.certificate and http:// target with 400.
+        let fake_key_pem = "-----BEGIN PRIVATE KEY-----\nMIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8wggE7AgEAAkEA\n-----END PRIVATE KEY-----\n";
+        let bad_cert_resp = h
+            .http_client
+            .post(format!("{}/@warpgate/admin/api/targets", h.base_url()))
+            .header("X-Warpgate-Token", &h.admin_token)
+            .json(&json!({
+                "name": "rbi-bad-cert-api",
+                "ticket_requests_disabled": false,
+                "ticket_require_approval": false,
+                "require_approval": false,
+                "options": {
+                    "kind": "RemoteBrowser",
+                    "url": "https://app.corp.example",
+                    "egress_auth": {
+                        "http": { "kind": "None" },
+                        "client_certificate": {
+                            "certificate": fake_key_pem,
+                            "private_key": fake_key_pem,
+                        }
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_cert_resp.status(), StatusCode::BAD_REQUEST);
+        let bad_cert_body = bad_cert_resp.text().await.unwrap();
+        assert!(
+            bad_cert_body.contains("options.egress_auth"),
+            "unexpected 400 body: {bad_cert_body}"
+        );
+
+        let bad_http_resp = h
+            .http_client
+            .post(format!("{}/@warpgate/admin/api/targets", h.base_url()))
+            .header("X-Warpgate-Token", &h.admin_token)
+            .json(&json!({
+                "name": "rbi-bad-http-api",
+                "ticket_requests_disabled": false,
+                "ticket_require_approval": false,
+                "require_approval": false,
+                "options": {
+                    "kind": "RemoteBrowser",
+                    "url": "http://app.corp.example",
+                    "egress_auth": {
+                        "http": { "kind": "Bearer", "token": "tok-123" }
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_http_resp.status(), StatusCode::BAD_REQUEST);
+        let bad_http_body = bad_http_resp.text().await.unwrap();
+        assert!(
+            bad_http_body.contains("options.egress_auth"),
+            "unexpected 400 body: {bad_http_body}"
+        );
+
+        // 3. Create valid RBI target with inline Bearer token via Admin API.
+        let create_resp = h
+            .http_client
+            .post(format!("{}/@warpgate/admin/api/targets", h.base_url()))
+            .header("X-Warpgate-Token", &h.admin_token)
+            .json(&json!({
+                "name": "rbi-egress-live",
+                "description": "v1",
+                "ticket_requests_disabled": false,
+                "ticket_require_approval": false,
+                "require_approval": false,
+                "options": {
+                    "kind": "RemoteBrowser",
+                    "url": "https://app.corp.example",
+                    "egress_auth": {
+                        "http": { "kind": "Bearer", "token": "super-live-secret-token" }
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let created_target: Value = create_resp.json().await.unwrap();
+        let live_target_id = TargetId(Uuid::parse_str(created_target["id"].as_str().unwrap()).unwrap());
+        if let Some(rid) = role_id {
+            h.assign_target_role(live_target_id, rid).await;
+        }
+
+        // Launch an active RBI session and wait for sandbox spawn.
+        let active_sid = h.create_rbi_session(&alice_auth, live_target_id).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if h.runtime.spawn_count() >= 1 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{mode:?}: timed out waiting for active RBI sandbox launch"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            h.rbi_manager
+                .list_sessions_for_user(alice_id)
+                .await
+                .iter()
+                .any(|s| s.id() == active_sid),
+            "{mode:?}: RBI session must be active before target edit"
+        );
+
+        // Verify TargetSession snapshot in DB is redacted (zero secret value).
+        let target_sessions = TargetSession::Entity::find()
+            .filter(TargetSession::Column::UserSessionId.eq(active_sid))
+            .all(&h.services.db)
+            .await
+            .unwrap();
+        assert_eq!(target_sessions.len(), 1);
+        let snap_str = serde_json::to_string(&target_sessions[0].target_snapshot).unwrap();
+        assert!(
+            !snap_str.contains("super-live-secret-token"),
+            "TargetSession snapshot must never contain inline egress_auth secrets"
+        );
+
+        // 4. Update target via Admin API (echoing back unchanged encrypted inline token) ->
+        //    MUST succeed (200 OK) AND immediately revoke the active RBI session!
+        let mut update_payload = created_target.clone();
+        update_payload["description"] = json!("v2-rotated");
+        let put_resp = h
+            .http_client
+            .put(format!(
+                "{}/@warpgate/admin/api/targets/{}",
+                h.base_url(),
+                live_target_id.0
+            ))
+            .header("X-Warpgate-Token", &h.admin_token)
+            .json(&update_payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            put_resp.status(),
+            StatusCode::OK,
+            "{mode:?}: updating target with unchanged encrypted inline secret must succeed"
+        );
+
+        // Active RBI session MUST be immediately revoked & removed from RbiClientManager.
+        let revoke_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if !h
+                .rbi_manager
+                .list_sessions_for_user(alice_id)
+                .await
+                .iter()
+                .any(|s| s.id() == active_sid)
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < revoke_deadline,
+                "{mode:?}: active RBI session was NOT revoked after target egress_auth update"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        // 5. Updating a target with egress_auth while an admin approval is pending MUST invalidate
+        //    the pending approval in both Local and External modes.
+        let pending_create = h
+            .http_client
+            .post(format!("{}/@warpgate/admin/api/targets", h.base_url()))
+            .header("X-Warpgate-Token", &h.admin_token)
+            .json(&json!({
+                "name": "rbi-egress-pending",
+                "ticket_requests_disabled": false,
+                "ticket_require_approval": false,
+                "require_approval": true,
+                "options": {
+                    "kind": "RemoteBrowser",
+                    "url": "https://app.corp.example",
+                    "egress_auth": {
+                        "http": { "kind": "Bearer", "token": "pending-tok-1" }
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pending_create.status(), StatusCode::CREATED);
+        let pending_target: Value = pending_create.json().await.unwrap();
+        let pending_target_id =
+            TargetId(Uuid::parse_str(pending_target["id"].as_str().unwrap()).unwrap());
+        if let Some(rid) = role_id {
+            h.assign_target_role(pending_target_id, rid).await;
+        }
+
+        let pending_sid = h.create_rbi_session(&alice_auth, pending_target_id).await;
+        h.wait_for_pending_approval(pending_sid, "rbi-egress-pending")
+            .await;
+
+        let mut rotated_pending = pending_target.clone();
+        rotated_pending["options"]["egress_auth"]["http"]["token"] = json!("pending-tok-2");
+        let put_pending = h
+            .http_client
+            .put(format!(
+                "{}/@warpgate/admin/api/targets/{}",
+                h.base_url(),
+                pending_target_id.0
+            ))
+            .header("X-Warpgate-Token", &h.admin_token)
+            .json(&rotated_pending)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put_pending.status(), StatusCode::OK);
+
+        // Pending approval must be invalidated (no longer Pending) and session settled cleanly.
+        h.wait_for_rbi_session_settled(pending_sid).await;
+        let approval_row = SessionApprovalRequest::Entity::find()
+            .filter(SessionApprovalRequest::Column::SessionId.eq(pending_sid))
+            .one(&h.services.db)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(
+            approval_row.status,
+            SessionApprovalRequest::ApprovalRequestStatus::Pending,
+            "{mode:?}: pending approval must be invalidated when target egress_auth changes"
+        );
+
+        h.shutdown().await;
+    }
+}
+
 

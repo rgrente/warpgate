@@ -8,7 +8,8 @@ use rcgen::{
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ClientConfig, ServerConfig};
-use warpgate_tls::{ServerVerification, TlsCryptoLevel, configure_tls_connector};
+use warpgate_common::Tls;
+use warpgate_tls::{TlsCryptoLevel, configure_tls_connector, set_client_certificate};
 
 use crate::error::EgressProxyError;
 
@@ -16,13 +17,13 @@ const EPHEMERAL_CA_CN: &str = "Warpgate RBI Ephemeral Session CA";
 const CERT_BACKDATE: Duration = Duration::from_secs(5 * 60);
 const CERT_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Ephemeral per-session CA used ONLY for selective TLS termination when
-/// `tls.verify == false` and the CONNECT origin matches `target_origin`.
+/// Ephemeral per-session CA used ONLY for selective TLS termination on `target_origin`
+/// when `tls.verify == false` or host-side `egress_auth` is active.
 pub struct SessionTlsCa {
     ca_cert_pem: String,
     ca_cert_der: CertificateDer<'static>,
     issuer: Issuer<'static, KeyPair>,
-    server_configs: Mutex<HashMap<(String, u8), Arc<ServerConfig>>>,
+    server_configs: Mutex<HashMap<(String, u8, bool), Arc<ServerConfig>>>,
 }
 
 impl SessionTlsCa {
@@ -70,17 +71,21 @@ impl SessionTlsCa {
 
     /// Issues (or returns a cached) leaf certificate + [`ServerConfig`] for `host`
     /// signed by this session's ephemeral CA.
+    ///
+    /// When `force_http1` is `true`, ALPN is locked to `http/1.1` so downstream browsers cannot
+    /// negotiate HTTP/2 and bypass HTTP/1.1 egress credential injection.
     pub fn server_config_for_host(
         &self,
         host: &str,
         crypto_level: TlsCryptoLevel,
+        force_http1: bool,
     ) -> Result<Arc<ServerConfig>, EgressProxyError> {
         let normalized_host = host.to_ascii_lowercase();
         let level_key = match crypto_level {
             TlsCryptoLevel::Normal => 0,
             TlsCryptoLevel::PostQuantumOnly => 1,
         };
-        let cache_key = (normalized_host.clone(), level_key);
+        let cache_key = (normalized_host.clone(), level_key, force_http1);
 
         if let Ok(cache) = self.server_configs.lock()
             && let Some(existing) = cache.get(&cache_key)
@@ -111,10 +116,14 @@ impl SessionTlsCa {
         let cert_chain = vec![leaf_cert.der().clone().into_owned(), self.ca_cert_der()];
         let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
 
-        let server_config = ServerConfig::builder_with_provider(crypto_level.crypto_provider())
-            .with_protocol_versions(crypto_level.protocol_versions())?
-            .with_no_client_auth()
-            .with_single_cert(cert_chain, key_der)?;
+        let mut server_config =
+            ServerConfig::builder_with_provider(crypto_level.crypto_provider())
+                .with_protocol_versions(crypto_level.protocol_versions())?
+                .with_no_client_auth()
+                .with_single_cert(cert_chain, key_der)?;
+        if force_http1 {
+            server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        }
 
         let server_config = Arc::new(server_config);
         if let Ok(mut cache) = self.server_configs.lock() {
@@ -125,11 +134,22 @@ impl SessionTlsCa {
     }
 }
 
-/// Builds an upstream TLS [`ClientConfig`] with certificate verification disabled,
-/// used strictly when `tls.verify == false` on the session's `target_origin`.
-pub fn build_insecure_upstream_client_config(
-    crypto_level: TlsCryptoLevel,
+/// Builds an upstream TLS [`ClientConfig`] for selective TLS termination on `target_origin`.
+///
+/// Preserves full server certificate verification (`tls.verification()`, including custom
+/// `tls.ca`) unless `tls.verify == false`, optionally attaches an mTLS client certificate,
+/// and locks ALPN to `http/1.1` when `force_http1 == true`.
+pub fn build_upstream_client_config(
+    tls: &Tls,
+    client_cert: Option<(&[u8], &[u8])>,
+    force_http1: bool,
 ) -> Result<Arc<ClientConfig>, EgressProxyError> {
-    let config = configure_tls_connector(ServerVerification::Skip, crypto_level)?;
+    let mut config = configure_tls_connector(tls.verification(), tls.crypto_level)?;
+    if let Some((cert_pem, key_pem)) = client_cert {
+        set_client_certificate(&mut config, cert_pem, key_pem)?;
+    }
+    if force_http1 {
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    }
     Ok(Arc::new(config))
 }

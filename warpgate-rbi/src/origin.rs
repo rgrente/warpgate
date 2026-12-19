@@ -124,9 +124,12 @@ impl NormalizedOrigin {
         Self::parse_origin(&synthetic)
     }
 
-    /// Parses an HTTP `Host` header value (`host` or `host:port` or `[ipv6]:port`)
-    /// as an HTTP origin (defaulting port to 80).
-    pub fn from_http_host_header(host_header: &str) -> Result<Self, EgressProxyError> {
+    /// Parses a `Host` header value (`host` or `host:port` or `[ipv6]:port`) under `scheme`,
+    /// defaulting bare hosts to `scheme.default_port()` (`80` for HTTP, `443` for HTTPS).
+    pub fn from_host_header_for_scheme(
+        host_header: &str,
+        scheme: OriginScheme,
+    ) -> Result<Self, EgressProxyError> {
         let trimmed = host_header.trim();
         if trimmed.is_empty()
             || trimmed.contains('/')
@@ -141,13 +144,26 @@ impl NormalizedOrigin {
         }
 
         let (host_part, port_part) = split_authority_host_port(trimmed, false)?;
+        let scheme_str = scheme.as_str();
         let synthetic = if port_part.is_empty() {
-            format!("http://{host_part}")
+            format!("{scheme_str}://{host_part}")
         } else {
             let port = parse_explicit_port(port_part)?;
-            format!("http://{host_part}:{port}")
+            format!("{scheme_str}://{host_part}:{port}")
         };
         Self::parse_origin(&synthetic)
+    }
+
+    /// Parses an HTTP `Host` header value (`host` or `host:port` or `[ipv6]:port`)
+    /// as an HTTP origin (defaulting port to 80).
+    pub fn from_http_host_header(host_header: &str) -> Result<Self, EgressProxyError> {
+        Self::from_host_header_for_scheme(host_header, OriginScheme::Http)
+    }
+
+    /// Parses an HTTPS `Host` header value (`host` or `host:port` or `[ipv6]:port`)
+    /// as an HTTPS origin (defaulting port to 443).
+    pub fn from_https_host_header(host_header: &str) -> Result<Self, EgressProxyError> {
+        Self::from_host_header_for_scheme(host_header, OriginScheme::Https)
     }
 
     /// Formats `host` or `[ipv6]` with `:port` only when non-default.

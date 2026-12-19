@@ -134,6 +134,7 @@ fn make_rbi_target(name: &str, url: &str) -> Target {
             tls: Tls::default(),
             transfer_policy: RemoteBrowserTransferPolicy::default(),
             session_limits: RemoteBrowserSessionLimits::default(),
+            egress_auth: Default::default(),
         }),
         rate_limit_bytes_per_second: None,
         group_id: None,
@@ -216,6 +217,7 @@ impl RbiSandboxLauncher for MockSandboxLauncher {
         _options: &TargetRemoteBrowserOptions,
         _metadata: &SessionMetadata,
         _viewport: (u16, u16),
+        _resolved_auth: warpgate_rbi::ResolvedEgressAuth,
     ) -> Result<RbiSandboxInstance, RbiError> {
         let (transport, peer) = ChannelCdpTransport::pair(64);
         if let Some(page_sid) = &self.auto_attach_page_sid {
@@ -3344,10 +3346,11 @@ async fn manager_streams_wrbi_v2_h264_with_gop_shedding_and_automatic_v1_fallbac
             options: &TargetRemoteBrowserOptions,
             metadata: &SessionMetadata,
             viewport: (u16, u16),
+            resolved_auth: warpgate_rbi::ResolvedEgressAuth,
         ) -> Result<RbiSandboxInstance, RbiError> {
             let inst = self
                 .inner
-                .launch(session_id, options, metadata, viewport)
+                .launch(session_id, options, metadata, viewport, resolved_auth)
                 .await?;
             Ok(inst.with_media_uds_path(Some(self.media_uds_path.clone())))
         }
@@ -3579,10 +3582,11 @@ async fn manager_h264_outbox_saturation_and_cursor_eviction_preserve_gop_integri
             options: &TargetRemoteBrowserOptions,
             metadata: &SessionMetadata,
             viewport: (u16, u16),
+            resolved_auth: warpgate_rbi::ResolvedEgressAuth,
         ) -> Result<RbiSandboxInstance, RbiError> {
             let inst = self
                 .inner
-                .launch(session_id, options, metadata, viewport)
+                .launch(session_id, options, metadata, viewport, resolved_auth)
                 .await?;
             Ok(inst.with_media_uds_path(Some(self.media_uds_path.clone())))
         }
@@ -4090,6 +4094,7 @@ async fn remote_quic_multiplexes_control_cdp_pipe_and_egress_tunnel_back_over_si
         tls: Tls::default(),
         transfer_policy: RemoteBrowserTransferPolicy::default(),
         session_limits: RemoteBrowserSessionLimits::default(),
+        egress_auth: Default::default(),
     };
     let meta = SessionMetadata {
         session_id: TargetSessionId(session_id),
@@ -4668,6 +4673,7 @@ async fn remote_quic_reconnect_restores_egress_tunnel_and_kernel_egress_router_a
         tls: Tls::default(),
         transfer_policy: RemoteBrowserTransferPolicy::default(),
         session_limits: RemoteBrowserSessionLimits::default(),
+        egress_auth: Default::default(),
     };
     let meta = SessionMetadata {
         session_id: TargetSessionId(session_id),

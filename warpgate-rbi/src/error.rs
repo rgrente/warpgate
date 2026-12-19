@@ -75,6 +75,9 @@ pub enum RbiError {
     #[error("invalid remote browser target configuration: {0}")]
     InvalidTarget(String),
 
+    #[error("RBI egress authentication failed: {0}")]
+    EgressAuth(String),
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -89,6 +92,7 @@ impl UserFacingReason for RbiError {
             }
             Self::Handshake(_) => "Failed to configure isolated browser session.".to_owned(),
             Self::InvalidTarget(_) => "Invalid remote browser target configuration.".to_owned(),
+            Self::EgressAuth(_) => "Failed to initialize target egress authentication.".to_owned(),
             Self::Io(_) => "Internal I/O error in remote browser session.".to_owned(),
         }
     }

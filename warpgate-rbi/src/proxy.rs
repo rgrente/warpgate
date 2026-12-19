@@ -26,12 +26,14 @@ use tokio_util::task::TaskTracker;
 use url::Url;
 use warpgate_tls::PrefixedStream;
 
-use crate::audit::{EgressBlockReason, emit_egress_blocked};
+use crate::audit::{
+    EgressAuthFailureReason, EgressBlockReason, emit_egress_auth_failed, emit_egress_blocked,
+};
 use crate::dns::{DnsResolver, TokioDnsResolver, resolve_and_pin};
 use crate::error::EgressProxyError;
 use crate::origin::{NormalizedOrigin, OriginScheme};
 use crate::policy::EgressPolicy;
-use crate::tls_ca::{SessionTlsCa, build_insecure_upstream_client_config};
+use crate::tls_ca::{SessionTlsCa, build_upstream_client_config};
 
 const MAX_HTTP_HEADERS: usize = 128;
 const MAX_CHUNK_LINE_BYTES: usize = 4096;
@@ -106,10 +108,10 @@ impl EgressProxy {
         dns_resolver: Arc<dyn DnsResolver>,
         connector: Arc<dyn UpstreamConnector>,
     ) -> Result<Self, EgressProxyError> {
-        let session_ca = if policy.tls.verify {
-            None
-        } else {
+        let session_ca = if policy.should_terminate_tls(&policy.target_origin) {
             Some(Arc::new(SessionTlsCa::generate()?))
+        } else {
+            None
         };
 
         Ok(Self {
@@ -284,32 +286,60 @@ impl EgressProxy {
                 )
             })?;
 
-            // Connect upstream with TLS verification disabled ONLY for target_origin.
-            let upstream_tls_config =
-                build_insecure_upstream_client_config(self.policy.tls.crypto_level)?;
+            let force_http1 = self.policy.resolved_auth.has_http_auth();
+            let upstream_tls_config = match self.policy.resolved_auth.upstream_tls_config() {
+                Some(cfg) => Arc::clone(cfg),
+                None => build_upstream_client_config(&self.policy.tls, None, force_http1)?,
+            };
             let server_name = ServerName::try_from(origin.host.clone()).map_err(|_| {
                 EgressProxyError::InvalidOrigin {
                     origin: origin.host.clone(),
                     reason: "invalid TLS server name".to_owned(),
                 }
             })?;
-            let mut upstream_tls = tokio::time::timeout(
+            let upstream_tls = match tokio::time::timeout(
                 self.policy.tls_handshake_timeout,
                 TlsConnector::from(upstream_tls_config).connect(server_name, upstream_tcp),
             )
             .await
-            .map_err(|_| {
-                EgressProxyError::Io(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "timed out during upstream TLS handshake",
-                ))
-            })??;
+            {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(err)) => {
+                    if self.policy.resolved_auth.has_mtls() {
+                        emit_egress_auth_failed(
+                            &self.policy.session,
+                            &origin.host,
+                            EgressAuthFailureReason::UpstreamMtlsHandshakeFailed,
+                        );
+                    }
+                    let _ = client.shutdown().await;
+                    return Err(EgressProxyError::Io(err));
+                }
+                Err(_) => {
+                    if self.policy.resolved_auth.has_mtls() {
+                        emit_egress_auth_failed(
+                            &self.policy.session,
+                            &origin.host,
+                            EgressAuthFailureReason::UpstreamMtlsHandshakeFailed,
+                        );
+                    }
+                    let _ = client.shutdown().await;
+                    return Err(EgressProxyError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "timed out during upstream TLS handshake",
+                    )));
+                }
+            };
 
             // Terminate downstream TLS with an ephemeral leaf cert issued by the session CA.
-            let server_config =
-                ca.server_config_for_host(&origin.host, self.policy.tls.crypto_level)?;
+            // Lock ALPN to `http/1.1` symmetrically when HTTP credential injection is active.
+            let server_config = ca.server_config_for_host(
+                &origin.host,
+                self.policy.tls.crypto_level,
+                force_http1,
+            )?;
             let prefixed_client = PrefixedStream::new(client, Bytes::from(peeked.raw_bytes));
-            let mut client_tls = tokio::time::timeout(
+            let client_tls = tokio::time::timeout(
                 self.policy.tls_handshake_timeout,
                 TlsAcceptor::from(server_config).accept(prefixed_client),
             )
@@ -321,9 +351,16 @@ impl EgressProxy {
                 ))
             })??;
 
-            let _ = tokio::io::copy_bidirectional(&mut client_tls, &mut upstream_tls).await;
-            let _ = client_tls.shutdown().await;
-            let _ = upstream_tls.shutdown().await;
+            if force_http1 {
+                self.handle_terminated_http_tunnel(client_tls, upstream_tls, &origin)
+                    .await?;
+            } else {
+                let mut client_tls = client_tls;
+                let mut upstream_tls = upstream_tls;
+                let _ = tokio::io::copy_bidirectional(&mut client_tls, &mut upstream_tls).await;
+                let _ = client_tls.shutdown().await;
+                let _ = upstream_tls.shutdown().await;
+            }
         } else {
             // Pass-through TLS tunnel: replay the exact peeked ClientHello bytes to upstream.
             upstream_tcp.write_all(&peeked.raw_bytes).await?;
@@ -335,6 +372,259 @@ impl EgressProxy {
         }
 
         Ok(())
+    }
+
+    async fn handle_terminated_http_tunnel<C, U>(
+        &self,
+        mut client_tls: C,
+        mut upstream_tls: U,
+        origin: &NormalizedOrigin,
+    ) -> Result<(), EgressProxyError>
+    where
+        C: AsyncRead + AsyncWrite + Unpin,
+        U: AsyncRead + AsyncWrite + Unpin,
+    {
+        let Some((head_bytes, mut leftover)) = read_http_head(
+            &mut client_tls,
+            self.policy.max_header_bytes,
+            self.policy.header_read_timeout,
+        )
+        .await?
+        else {
+            let _ = client_tls.shutdown().await;
+            let _ = upstream_tls.shutdown().await;
+            return Ok(());
+        };
+
+        let parsed = match parse_http_request(&head_bytes) {
+            Ok(req) => req,
+            Err(err) => {
+                emit_egress_blocked(
+                    &self.policy.session,
+                    &origin.host,
+                    EgressBlockReason::InvalidRequest,
+                );
+                let _ = write_simple_response(&mut client_tls, 400, "Bad Request").await;
+                let _ = upstream_tls.shutdown().await;
+                return Err(err);
+            }
+        };
+
+        // Reject nested CONNECT inside a terminated TLS tunnel.
+        if parsed.method.eq_ignore_ascii_case("CONNECT") {
+            emit_egress_blocked(
+                &self.policy.session,
+                &origin.host,
+                EgressBlockReason::InvalidRequest,
+            );
+            let _ = write_simple_response(&mut client_tls, 403, "Forbidden").await;
+            let _ = upstream_tls.shutdown().await;
+            return Err(EgressProxyError::InvalidRequest(
+                "nested CONNECT is forbidden inside terminated TLS tunnel".to_owned(),
+            ));
+        }
+
+        let origin_form_path = match validate_terminated_https_request(
+            &parsed,
+            &self.policy.target_origin,
+        ) {
+            Ok(path) => path,
+            Err((err, raw_host, status, reason)) => {
+                emit_egress_blocked(&self.policy.session, &raw_host, reason);
+                let text = if status == 403 {
+                    "Forbidden"
+                } else {
+                    "Bad Request"
+                };
+                let _ = write_simple_response(&mut client_tls, status, text).await;
+                let _ = upstream_tls.shutdown().await;
+                return Err(err);
+            }
+        };
+
+        let framing = match determine_request_framing(&parsed.headers) {
+            Ok(framing) => framing,
+            Err(err) => {
+                emit_egress_blocked(
+                    &self.policy.session,
+                    &origin.host,
+                    EgressBlockReason::InvalidRequest,
+                );
+                let _ = write_simple_response(&mut client_tls, 400, "Bad Request").await;
+                let _ = upstream_tls.shutdown().await;
+                return Err(err);
+            }
+        };
+
+        let upgrade_mode = match classify_upgrade_request(&parsed, &framing) {
+            Ok(mode) => mode,
+            Err(err) => {
+                emit_egress_blocked(
+                    &self.policy.session,
+                    &origin.host,
+                    EgressBlockReason::InvalidRequest,
+                );
+                let _ = write_simple_response(&mut client_tls, 400, "Bad Request").await;
+                let _ = upstream_tls.shutdown().await;
+                return Err(err);
+            }
+        };
+
+        let upstream_head = serialize_terminated_https_request(
+            &parsed,
+            &self.policy.target_origin,
+            &origin_form_path,
+            self.policy.resolved_auth.injected_headers(),
+            upgrade_mode,
+        );
+        upstream_tls.write_all(&upstream_head).await?;
+
+        let req_body_res = tokio::time::timeout(self.policy.http_body_timeout, async {
+            match framing {
+                BodyFraming::None => {}
+                BodyFraming::ContentLength(len) => {
+                    forward_fixed_body(&mut client_tls, &leftover, &mut upstream_tls, len).await?;
+                }
+                BodyFraming::Chunked => {
+                    forward_chunked_body_with_trailer_policy(
+                        &mut client_tls,
+                        std::mem::take(&mut leftover),
+                        &mut upstream_tls,
+                        true,
+                    )
+                    .await?;
+                }
+            }
+            upstream_tls.flush().await?;
+            Ok::<(), EgressProxyError>(())
+        })
+        .await;
+
+        match req_body_res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                if matches!(err, EgressProxyError::InvalidRequest(_)) {
+                    let _ = write_simple_response(&mut client_tls, 400, "Bad Request").await;
+                }
+                let _ = upstream_tls.shutdown().await;
+                return Err(err);
+            }
+            Err(_) => {
+                let _ = write_simple_response(&mut client_tls, 408, "Request Timeout").await;
+                let _ = upstream_tls.shutdown().await;
+                return Err(EgressProxyError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "timed out forwarding HTTPS request body",
+                )));
+            }
+        }
+
+        // Read upstream response head(s), gracefully skipping unexpected non-101 interim 1xx
+        // responses while preserving buffered bytes.
+        let mut upstream_buf = BytesMut::new();
+        let (resp_head_bytes, parsed_resp) = {
+            let mut attempts = 0usize;
+            loop {
+                attempts += 1;
+                if attempts > 8 {
+                    let _ = write_simple_response(&mut client_tls, 502, "Bad Gateway").await;
+                    let _ = upstream_tls.shutdown().await;
+                    return Err(EgressProxyError::InvalidRequest(
+                        "too many interim 1xx responses from upstream".to_owned(),
+                    ));
+                }
+                let Some(head_bytes) = read_http_head_with_buf(
+                    &mut upstream_tls,
+                    &mut upstream_buf,
+                    self.policy.max_header_bytes,
+                    self.policy.header_read_timeout,
+                )
+                .await?
+                else {
+                    let _ = write_simple_response(&mut client_tls, 502, "Bad Gateway").await;
+                    let _ = upstream_tls.shutdown().await;
+                    return Err(EgressProxyError::Io(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "upstream closed before sending HTTPS response headers",
+                    )));
+                };
+                let parsed_resp = parse_upstream_http_response(&head_bytes)?;
+                if parsed_resp.code == 101 || parsed_resp.code >= 200 {
+                    break (head_bytes, parsed_resp);
+                }
+                if !(100..200).contains(&parsed_resp.code) {
+                    let _ = write_simple_response(&mut client_tls, 502, "Bad Gateway").await;
+                    let _ = upstream_tls.shutdown().await;
+                    return Err(EgressProxyError::InvalidRequest(
+                        "invalid upstream HTTP status code".to_owned(),
+                    ));
+                }
+            }
+        };
+
+        if upgrade_mode == UpgradeMode::WebSocket
+            && parsed_resp.code == 101
+            && parsed_resp.has_websocket_upgrade()
+        {
+            client_tls.write_all(&resp_head_bytes).await?;
+            if !upstream_buf.is_empty() {
+                client_tls.write_all(&upstream_buf).await?;
+            }
+            client_tls.flush().await?;
+
+            // Forward any leftover bytes sent by the guest immediately after the WS upgrade head.
+            if !leftover.is_empty() {
+                upstream_tls.write_all(&leftover).await?;
+                upstream_tls.flush().await?;
+            }
+
+            let _ = tokio::io::copy_bidirectional(&mut client_tls, &mut upstream_tls).await;
+            let _ = client_tls.shutdown().await;
+            let _ = upstream_tls.shutdown().await;
+            return Ok(());
+        }
+
+        if parsed_resp.code == 101 {
+            let _ = write_simple_response(&mut client_tls, 502, "Bad Gateway").await;
+            let _ = upstream_tls.shutdown().await;
+            return Err(EgressProxyError::InvalidRequest(
+                "unexpected 101 Switching Protocols response from upstream".to_owned(),
+            ));
+        }
+
+        let rewritten_resp_head = serialize_downstream_http_response(&parsed_resp);
+        client_tls.write_all(&rewritten_resp_head).await?;
+        client_tls.flush().await?;
+
+        if parsed.method.eq_ignore_ascii_case("HEAD")
+            || parsed_resp.code == 204
+            || parsed_resp.code == 304
+        {
+            let _ = client_tls.shutdown().await;
+            let _ = upstream_tls.shutdown().await;
+            return Ok(());
+        }
+
+        let resp_body_res = tokio::time::timeout(self.policy.http_body_timeout, async {
+            if !upstream_buf.is_empty() {
+                client_tls.write_all(&upstream_buf).await?;
+            }
+            let _ = tokio::io::copy(&mut upstream_tls, &mut client_tls).await;
+            let _ = client_tls.flush().await;
+            Ok::<(), std::io::Error>(())
+        })
+        .await;
+        let _ = client_tls.shutdown().await;
+        let _ = upstream_tls.shutdown().await;
+
+        match resp_body_res {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => Err(EgressProxyError::Io(err)),
+            Err(_) => Err(EgressProxyError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out forwarding HTTPS response body",
+            ))),
+        }
     }
 
     async fn handle_http<S>(
@@ -728,6 +1018,36 @@ enum BodyFraming {
     Chunked,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpgradeMode {
+    None,
+    WebSocket,
+}
+
+struct ParsedResponse {
+    code: u16,
+    reason: String,
+    headers: Vec<(String, Vec<u8>)>,
+}
+
+impl ParsedResponse {
+    fn has_websocket_upgrade(&self) -> bool {
+        let mut saw_ws_upgrade = false;
+        for (name, value) in &self.headers {
+            if name.eq_ignore_ascii_case("upgrade") {
+                if let Ok(s) = std::str::from_utf8(value) {
+                    if s.split(',')
+                        .any(|tok| tok.trim().eq_ignore_ascii_case("websocket"))
+                    {
+                        saw_ws_upgrade = true;
+                    }
+                }
+            }
+        }
+        saw_ws_upgrade
+    }
+}
+
 async fn connect_pinned(
     connector: &dyn UpstreamConnector,
     pinned_addrs: &[SocketAddr],
@@ -770,7 +1090,18 @@ async fn read_http_head<R: AsyncRead + Unpin>(
     max_bytes: usize,
     timeout: Duration,
 ) -> Result<Option<(BytesMut, BytesMut)>, EgressProxyError> {
-    tokio::time::timeout(timeout, read_http_head_inner(reader, max_bytes))
+    let mut buf = BytesMut::with_capacity(1024);
+    let head = read_http_head_with_buf(reader, &mut buf, max_bytes, timeout).await?;
+    Ok(head.map(|h| (h, buf)))
+}
+
+async fn read_http_head_with_buf<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut BytesMut,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<Option<BytesMut>, EgressProxyError> {
+    tokio::time::timeout(timeout, read_http_head_inner(reader, buf, max_bytes))
         .await
         .map_err(|_| {
             EgressProxyError::Io(std::io::Error::new(
@@ -782,15 +1113,15 @@ async fn read_http_head<R: AsyncRead + Unpin>(
 
 async fn read_http_head_inner<R: AsyncRead + Unpin>(
     reader: &mut R,
+    buf: &mut BytesMut,
     max_bytes: usize,
-) -> Result<Option<(BytesMut, BytesMut)>, EgressProxyError> {
-    let mut buf = BytesMut::with_capacity(1024);
+) -> Result<Option<BytesMut>, EgressProxyError> {
     let mut tmp = [0u8; 4096];
 
     loop {
-        if let Some(end_idx) = find_header_end(&buf) {
+        if let Some(end_idx) = find_header_end(buf) {
             let head = buf.split_to(end_idx);
-            return Ok(Some((head, buf)));
+            return Ok(Some(head));
         }
 
         if buf.len() >= max_bytes {
@@ -851,6 +1182,13 @@ fn parse_http_request(head_bytes: &[u8]) -> Result<ParsedRequest, EgressProxyErr
         .path
         .ok_or_else(|| EgressProxyError::InvalidRequest("missing request target".to_owned()))?
         .to_owned();
+    if method.bytes().any(|b| b == b'\r' || b == b'\n' || b == b'\0')
+        || target.bytes().any(|b| b == b'\r' || b == b'\n' || b == b'\0')
+    {
+        return Err(EgressProxyError::InvalidRequest(
+            "control byte detected in request line".to_owned(),
+        ));
+    }
 
     let mut headers = Vec::with_capacity(req.headers.len());
     for h in req.headers {
@@ -858,11 +1196,15 @@ fn parse_http_request(head_bytes: &[u8]) -> Result<ParsedRequest, EgressProxyErr
             .map_err(|_| EgressProxyError::InvalidRequest("non-UTF-8 header value".to_owned()))?
             .trim()
             .to_owned();
-        if h.name.bytes().any(|b| b == b'\r' || b == b'\n')
-            || value.bytes().any(|b| b == b'\r' || b == b'\n')
+        if h.name
+            .bytes()
+            .any(|b| b == b'\r' || b == b'\n' || b == b'\0')
+            || value
+                .bytes()
+                .any(|b| b == b'\r' || b == b'\n' || b == b'\0')
         {
             return Err(EgressProxyError::InvalidRequest(
-                "CRLF injection detected in header".to_owned(),
+                "CRLF or NUL injection detected in header".to_owned(),
             ));
         }
         headers.push((h.name.to_owned(), value));
@@ -1001,6 +1343,252 @@ fn extract_http_origin_and_path(
     }
 }
 
+fn validate_terminated_https_request(
+    req: &ParsedRequest,
+    target_origin: &NormalizedOrigin,
+) -> Result<String, (EgressProxyError, String, u16, EgressBlockReason)> {
+    let mut host_headers = req
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("host"))
+        .map(|(_, v)| v.as_str());
+
+    let Some(first_host) = host_headers.next() else {
+        return Err((
+            EgressProxyError::InvalidRequest("missing Host header".to_owned()),
+            "<missing>".to_owned(),
+            400,
+            EgressBlockReason::InvalidRequest,
+        ));
+    };
+    if host_headers.next().is_some() {
+        return Err((
+            EgressProxyError::InvalidRequest("multiple Host headers".to_owned()),
+            first_host.to_owned(),
+            400,
+            EgressBlockReason::InvalidRequest,
+        ));
+    }
+
+    let host_origin = NormalizedOrigin::from_https_host_header(first_host).map_err(|e| {
+        (
+            e,
+            first_host.to_owned(),
+            400,
+            EgressBlockReason::InvalidRequest,
+        )
+    })?;
+    if host_origin != *target_origin {
+        return Err((
+            EgressProxyError::OriginNotAllowed(host_origin.to_string()),
+            host_origin.host,
+            403,
+            EgressBlockReason::OriginNotAllowed,
+        ));
+    }
+
+    if req.target.starts_with('/') {
+        if req
+            .target
+            .bytes()
+            .any(|b| b == b'\r' || b == b'\n' || b == b'\0')
+        {
+            return Err((
+                EgressProxyError::InvalidRequest("invalid byte in request target".to_owned()),
+                target_origin.host.clone(),
+                400,
+                EgressBlockReason::InvalidRequest,
+            ));
+        }
+        Ok(req.target.clone())
+    } else if req.target.contains("://") {
+        let url = Url::parse(&req.target).map_err(|e| {
+            (
+                EgressProxyError::InvalidRequest(format!("invalid absolute request URI: {e}")),
+                target_origin.host.clone(),
+                400,
+                EgressBlockReason::InvalidRequest,
+            )
+        })?;
+        if !url.username().is_empty() || url.password().is_some() {
+            return Err((
+                EgressProxyError::InvalidRequest(
+                    "absolute request URI must not contain userinfo".to_owned(),
+                ),
+                target_origin.host.clone(),
+                400,
+                EgressBlockReason::InvalidRequest,
+            ));
+        }
+        let parsed_origin = NormalizedOrigin::from_url(&url, &req.target).map_err(|e| {
+            (
+                e,
+                target_origin.host.clone(),
+                403,
+                EgressBlockReason::OriginNotAllowed,
+            )
+        })?;
+        if parsed_origin != *target_origin {
+            return Err((
+                EgressProxyError::OriginNotAllowed(parsed_origin.to_string()),
+                parsed_origin.host,
+                403,
+                EgressBlockReason::OriginNotAllowed,
+            ));
+        }
+        let mut origin_form = url.path().to_owned();
+        if origin_form.is_empty() {
+            origin_form.push('/');
+        }
+        if let Some(query) = url.query() {
+            origin_form.push('?');
+            origin_form.push_str(query);
+        }
+        Ok(origin_form)
+    } else {
+        Err((
+            EgressProxyError::InvalidRequest("unsupported HTTPS request target form".to_owned()),
+            target_origin.host.clone(),
+            400,
+            EgressBlockReason::InvalidRequest,
+        ))
+    }
+}
+
+fn classify_upgrade_request(
+    req: &ParsedRequest,
+    framing: &BodyFraming,
+) -> Result<UpgradeMode, EgressProxyError> {
+    let upgrade_values: Vec<&str> = req
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("upgrade"))
+        .map(|(_, v)| v.as_str())
+        .collect();
+
+    if upgrade_values.is_empty() {
+        return Ok(UpgradeMode::None);
+    }
+
+    if req.method != "GET" {
+        return Err(EgressProxyError::InvalidRequest(
+            "Upgrade is only permitted on GET WebSocket handshakes".to_owned(),
+        ));
+    }
+    if !matches!(framing, BodyFraming::None) {
+        return Err(EgressProxyError::InvalidRequest(
+            "WebSocket Upgrade request must not carry a request body".to_owned(),
+        ));
+    }
+
+    let mut saw_token = false;
+    for raw in upgrade_values {
+        for tok in raw.split(',') {
+            let trimmed = tok.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            saw_token = true;
+            if !trimmed.eq_ignore_ascii_case("websocket") {
+                return Err(EgressProxyError::InvalidRequest(format!(
+                    "unsupported Upgrade protocol '{trimmed}'"
+                )));
+            }
+        }
+    }
+    if !saw_token {
+        return Err(EgressProxyError::InvalidRequest(
+            "empty Upgrade header".to_owned(),
+        ));
+    }
+
+    let has_connection_upgrade = req.headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("connection")
+            && v.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+    });
+    if !has_connection_upgrade {
+        return Err(EgressProxyError::InvalidRequest(
+            "WebSocket Upgrade missing Connection: upgrade token".to_owned(),
+        ));
+    }
+
+    let has_ws_key = req
+        .headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("sec-websocket-key") && !v.is_empty());
+    let has_ws_version = req
+        .headers
+        .iter()
+        .any(|(k, v)| k.eq_ignore_ascii_case("sec-websocket-version") && !v.is_empty());
+    if !has_ws_key || !has_ws_version {
+        return Err(EgressProxyError::InvalidRequest(
+            "WebSocket Upgrade missing Sec-WebSocket-Key or Sec-WebSocket-Version".to_owned(),
+        ));
+    }
+
+    Ok(UpgradeMode::WebSocket)
+}
+
+fn serialize_terminated_https_request(
+    req: &ParsedRequest,
+    target_origin: &NormalizedOrigin,
+    origin_form_path: &str,
+    injected_headers: &[(http::HeaderName, zeroize::Zeroizing<String>)],
+    upgrade_mode: UpgradeMode,
+) -> Vec<u8> {
+    let nominated = collect_connection_nominated_headers(&req.headers);
+    let injected_names: HashSet<&str> = injected_headers
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+
+    let mut out = Vec::with_capacity(512);
+    out.extend_from_slice(req.method.as_bytes());
+    out.push(b' ');
+    out.extend_from_slice(origin_form_path.as_bytes());
+    out.extend_from_slice(b" HTTP/1.1\r\n");
+
+    out.extend_from_slice(b"Host: ");
+    out.extend_from_slice(target_origin.host_header_value().as_bytes());
+    out.extend_from_slice(b"\r\n");
+
+    for (name, value) in &req.headers {
+        let lower = name.to_ascii_lowercase();
+        if lower == "host" || lower == "expect" || injected_names.contains(lower.as_str()) {
+            continue;
+        }
+        let keep_ws_header =
+            upgrade_mode == UpgradeMode::WebSocket && lower.starts_with("sec-websocket-");
+        if !keep_ws_header && is_hop_by_hop_header(name, &nominated) {
+            continue;
+        }
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(value.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+
+    // Append Warpgate-managed credentials AFTER stripping hop-by-hop, Connection-nominated,
+    // and colliding guest headers so a guest cannot suppress or shadow injected credentials.
+    for (name, value) in injected_headers {
+        out.extend_from_slice(name.as_str().as_bytes());
+        out.extend_from_slice(b": ");
+        out.extend_from_slice(value.as_bytes());
+        out.extend_from_slice(b"\r\n");
+    }
+
+    match upgrade_mode {
+        UpgradeMode::WebSocket => {
+            out.extend_from_slice(b"Connection: Upgrade\r\nUpgrade: websocket\r\n\r\n");
+        }
+        UpgradeMode::None => {
+            out.extend_from_slice(b"Connection: close\r\n\r\n");
+        }
+    }
+    out
+}
+
 fn determine_request_framing(headers: &[(String, String)]) -> Result<BodyFraming, EgressProxyError> {
     let mut content_length: Option<u64> = None;
     let mut is_chunked = false;
@@ -1015,11 +1603,9 @@ fn determine_request_framing(headers: &[(String, String)]) -> Result<BodyFraming
             let parsed: u64 = value.parse().map_err(|_| {
                 EgressProxyError::InvalidRequest("invalid Content-Length header".to_owned())
             })?;
-            if let Some(prev) = content_length
-                && prev != parsed
-            {
+            if content_length.is_some() {
                 return Err(EgressProxyError::InvalidRequest(
-                    "conflicting Content-Length headers".to_owned(),
+                    "duplicate Content-Length headers".to_owned(),
                 ));
             }
             content_length = Some(parsed);
@@ -1120,7 +1706,7 @@ fn serialize_upstream_http_request(
     out
 }
 
-fn rewrite_downstream_http_response(resp_head_bytes: &[u8]) -> Result<Vec<u8>, EgressProxyError> {
+fn parse_upstream_http_response(resp_head_bytes: &[u8]) -> Result<ParsedResponse, EgressProxyError> {
     let mut raw_headers = [httparse::EMPTY_HEADER; MAX_HTTP_HEADERS];
     let mut resp = httparse::Response::new(&mut raw_headers);
 
@@ -1137,35 +1723,95 @@ fn rewrite_downstream_http_response(resp_head_bytes: &[u8]) -> Result<Vec<u8>, E
         EgressProxyError::InvalidRequest("missing upstream HTTP status code".to_owned())
     })?;
     let reason = resp.reason.unwrap_or("");
-
-    let mut parsed_headers = Vec::with_capacity(resp.headers.len());
-    for h in resp.headers {
-        let value = std::str::from_utf8(h.value)
-            .map_err(|_| {
-                EgressProxyError::InvalidRequest("non-UTF-8 upstream response header".to_owned())
-            })?
-            .trim()
-            .to_owned();
-        parsed_headers.push((h.name.to_owned(), value));
+    if reason
+        .bytes()
+        .any(|b| b == b'\r' || b == b'\n' || b == b'\0')
+    {
+        return Err(EgressProxyError::InvalidRequest(
+            "control byte in upstream HTTP status reason".to_owned(),
+        ));
     }
 
-    let nominated = collect_connection_nominated_headers(&parsed_headers);
-    let mut out = Vec::with_capacity(resp_head_bytes.len() + 32);
-    out.extend_from_slice(format!("HTTP/1.1 {code} {reason}\r\n").as_bytes());
+    let mut headers = Vec::with_capacity(resp.headers.len());
+    for h in resp.headers {
+        if h.name
+            .bytes()
+            .any(|b| b == b'\r' || b == b'\n' || b == b'\0')
+            || h.value
+                .iter()
+                .any(|&b| b == b'\r' || b == b'\n' || b == b'\0')
+        {
+            return Err(EgressProxyError::InvalidRequest(
+                "CRLF or NUL detected in upstream response header".to_owned(),
+            ));
+        }
+        // Trim leading/trailing HTTP OWS (SP/HTAB) without rejecting legacy Latin-1 bytes.
+        let trimmed = trim_http_ows(h.value);
+        headers.push((h.name.to_owned(), trimmed.to_vec()));
+    }
 
-    for (name, value) in &parsed_headers {
+    Ok(ParsedResponse {
+        code,
+        reason: reason.to_owned(),
+        headers,
+    })
+}
+
+fn trim_http_ows(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|&b| b != b' ' && b != b'\t')
+        .unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|&b| b != b' ' && b != b'\t')
+        .map_or(start, |idx| idx + 1);
+    bytes.get(start..end).unwrap_or_default()
+}
+
+fn collect_connection_nominated_headers_bytes(headers: &[(String, Vec<u8>)]) -> HashSet<String> {
+    let mut nominated = HashSet::new();
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("connection") {
+            if let Ok(s) = std::str::from_utf8(value) {
+                for token in s.split(',') {
+                    let lower = token.trim().to_ascii_lowercase();
+                    if !lower.is_empty()
+                        && lower != "content-length"
+                        && lower != "transfer-encoding"
+                        && lower != "host"
+                    {
+                        nominated.insert(lower);
+                    }
+                }
+            }
+        }
+    }
+    nominated
+}
+
+fn serialize_downstream_http_response(resp: &ParsedResponse) -> Vec<u8> {
+    let nominated = collect_connection_nominated_headers_bytes(&resp.headers);
+    let mut out = Vec::with_capacity(512);
+    out.extend_from_slice(format!("HTTP/1.1 {} {}\r\n", resp.code, resp.reason).as_bytes());
+
+    for (name, value) in &resp.headers {
         if is_hop_by_hop_header(name, &nominated) {
             continue;
         }
         out.extend_from_slice(name.as_bytes());
         out.extend_from_slice(b": ");
-        out.extend_from_slice(value.as_bytes());
+        out.extend_from_slice(value);
         out.extend_from_slice(b"\r\n");
     }
 
-    // Force `Connection: close` downstream so the client closes after this response.
     out.extend_from_slice(b"Connection: close\r\n\r\n");
-    Ok(out)
+    out
+}
+
+fn rewrite_downstream_http_response(resp_head_bytes: &[u8]) -> Result<Vec<u8>, EgressProxyError> {
+    let parsed = parse_upstream_http_response(resp_head_bytes)?;
+    Ok(serialize_downstream_http_response(&parsed))
 }
 
 async fn forward_fixed_body<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
@@ -1196,8 +1842,17 @@ async fn forward_fixed_body<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
 
 async fn forward_chunked_body<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     reader: &mut R,
+    buf: BytesMut,
+    writer: &mut W,
+) -> Result<(), EgressProxyError> {
+    forward_chunked_body_with_trailer_policy(reader, buf, writer, false).await
+}
+
+async fn forward_chunked_body_with_trailer_policy<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    reader: &mut R,
     mut buf: BytesMut,
     writer: &mut W,
+    drop_trailers: bool,
 ) -> Result<(), EgressProxyError> {
     loop {
         let line = read_crlf_line(reader, &mut buf, MAX_CHUNK_LINE_BYTES).await?;
@@ -1232,7 +1887,9 @@ async fn forward_chunked_body<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         writer.write_all(canonical_line.as_bytes()).await?;
 
         if chunk_size == 0 {
-            // Forward optional trailer headers until empty CRLF line.
+            // Validate optional trailer headers until empty CRLF line; when `drop_trailers` is
+            // true (authenticated HTTPS tunnel), discard trailer lines so a compromised guest
+            // cannot override Warpgate-injected headers via HTTP trailers.
             loop {
                 let trailer = read_crlf_line(reader, &mut buf, MAX_CHUNK_LINE_BYTES).await?;
                 let trailer_body = trailer.strip_suffix(b"\r\n").ok_or_else(|| {
@@ -1243,9 +1900,12 @@ async fn forward_chunked_body<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
                         "bare CR or LF inside chunk trailer line".to_owned(),
                     ));
                 }
-                writer.write_all(&trailer).await?;
                 if trailer.as_ref() == b"\r\n" {
+                    writer.write_all(b"\r\n").await?;
                     return Ok(());
+                }
+                if !drop_trailers {
+                    writer.write_all(&trailer).await?;
                 }
             }
         }
