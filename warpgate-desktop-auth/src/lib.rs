@@ -11,7 +11,6 @@ mod hold_screen;
 mod otp;
 
 use std::collections::HashSet;
-use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,15 +29,13 @@ use warpgate_common::{
     FromTargetOptions, Secret, TargetOptionsVariant, TargetSessionId, UserSessionId, WarpgateError,
 };
 use warpgate_common_http::ext::construct_external_url;
-use warpgate_core::approvals::{
-    GatedConnection, ProtocolAuthzenOutcome, admit_target_session, evaluate_protocol_authzen,
-    protocol_authzen_active,
-};
+use warpgate_core::approvals::{Admission, GatedConnection, admit_target_session};
 use warpgate_core::auth::{submit_credential, unless_refused};
+use warpgate_core::authorization::AuthorizationProofSource;
 use warpgate_core::recordings::{DesktopRecorder, DesktopRecordingMetadata};
 use warpgate_core::{
-    AdmittedTarget, AuthorizedIdentity, Services, TargetAuthorization, TargetAuthorizationDecision,
-    WarpgateServerHandle, authorize_and_spend_ticket, authorize_for_target_by_name,
+    AdmittedTarget, AuthorizedIdentity, Services, TargetAuthorizationDecision,
+    WarpgateServerHandle,
 };
 use warpgate_desktop_ui::AuthPrompt;
 
@@ -78,14 +75,6 @@ pub async fn authenticate<O: TargetOptionsVariant>(
     password: String,
     remote_address: SocketAddr,
 ) -> Result<DesktopAuthOutcome<O>> {
-    if warpgate_common::authzen::deny_uncovered_protocols() && !protocol_authzen_active() {
-        warn!(
-            protocol = %O::PROTOCOL,
-            "Desktop target denied: AuthZEN uncovered-protocol guard is active"
-        );
-        return Ok(DesktopAuthOutcome::Failed);
-    }
-
     let selector: AuthSelector = selector.into();
 
     match selector {
@@ -110,7 +99,6 @@ pub async fn authenticate<O: TargetOptionsVariant>(
                     ],
                     Some(remote_address.ip()),
                     Some("password"),
-                    true,
                 )
                 .await;
             let Some(state_arc) = unless_refused(state_arc)? else {
@@ -183,22 +171,9 @@ pub async fn authenticate<O: TargetOptionsVariant>(
             }
         }
         AuthSelector::Ticket { secret } => {
-            if protocol_authzen_active() {
-                warn!(
-                    protocol = %O::PROTOCOL,
-                    "Desktop ticket denied before spending: AuthZEN requires browser OIDC claims"
-                );
-                return Ok(DesktopAuthOutcome::Failed);
-            }
-            match authorize_and_spend_ticket(
-                &services.db,
-                &services.login_protection,
-                &secret,
-                Some(remote_address.ip()),
-                O::PROTOCOL,
-                &services.post_quantum_policy().await?,
-            )
-            .await?
+            match services
+                .authorize_and_spend_ticket(&secret, Some(remote_address.ip()), O::PROTOCOL)
+                .await?
             {
                 Some(authorization) => {
                     let target_name = authorization.target().name.clone();
@@ -224,16 +199,14 @@ pub async fn finalize_user_auth<O: TargetOptionsVariant>(
     identity: &AuthorizedIdentity,
     target_name: &str,
 ) -> Result<TargetAuthorizationDecision<O>> {
-    if warpgate_common::authzen::deny_uncovered_protocols() && !protocol_authzen_active() {
-        bail!(
-            "Target {target_name} denied: {} is not covered by AuthZEN",
-            O::PROTOCOL
-        );
-    }
-
-    let decision =
-        authorize_for_target_by_name(services.config_provider.as_ref(), identity, target_name)
-            .await?;
+    let decision = services
+        .authorizer
+        .prepare_target_authorization_by_name(
+            services.config_provider.as_ref(),
+            identity,
+            target_name,
+        )
+        .await?;
     if decision.target().is_none() {
         bail!(
             "Target {target_name} not authorized for {}",
@@ -262,8 +235,9 @@ impl AdmissionHold {
     }
 }
 
-/// Start a target session, evaluating AuthZEN before holding for approval or
-/// registering a target session, and re-evaluating after delayed admin approval.
+/// Start a target session, completing external authorization before holding for
+/// approval or registering a target session, and revalidating via
+/// `admit_target_session` on delayed admin approval (`M2`, `I1`–`I5`).
 pub async fn admit_desktop_session<O: FromTargetOptions + Send + Sync>(
     services: &Services,
     server_handle: &Arc<Mutex<WarpgateServerHandle>>,
@@ -281,88 +255,46 @@ pub async fn admit_desktop_session<O: FromTargetOptions + Send + Sync>(
     let Some(target) = authorization.target() else {
         return Err(WarpgateError::InvalidTarget);
     };
-    let Some(user_info) = authorization.user_info() else {
-        return Err(WarpgateError::InvalidTarget);
-    };
     let target_name = target.name.clone();
-    let target_id = target.id;
-    let user_id = user_info.id;
-    let protocol = target.options.protocol();
+    let proof = AuthorizationProofSource::NativeTargetApproval { session_id };
 
-    run_desktop_authzen_gate(
+    // Complete external authorization BEFORE `admit_target_session` so PDP-denied
+    // users cannot trigger admin approval spam or create `TargetSession` rows.
+    let Some(authorization) = services
+        .authorizer
+        .complete_external_authorization(&services.db, authorization, &proof)
+        .await?
+    else {
+        server_handle.lock().await.discard_if_provisional().await;
+        return Err(WarpgateError::Other(
+            anyhow::anyhow!("Target {target_name} denied by authorization policy").into(),
+        ));
+    };
+
+    let gate_proof = authorization.ticket_id().is_none().then_some(proof);
+    let admission = admit_target_session(
+        services,
+        server_handle,
         authorization,
-        &target_name,
-        || {
-            evaluate_protocol_authzen(
-                &services.db,
-                session_id,
-                &target_name,
-                target_id,
-                protocol,
-                user_id,
-            )
+        GatedConnection {
+            remote_ip,
+            credentials,
         },
-        |authorization| async {
-            let waited = AtomicBool::new(false);
-            let admitted = admit_target_session(
-                services,
-                server_handle,
-                authorization,
-                GatedConnection {
-                    remote_ip,
-                    credentials,
-                },
-                || async {
-                    waited.store(true, Ordering::Relaxed);
-                    hold.awaiting_approval.store(true, Ordering::Relaxed);
-                    Ok(())
-                },
-            )
-            .await?
-            .admitted()?;
-            Ok((admitted, waited.load(Ordering::Relaxed)))
+        gate_proof,
+        || async {
+            hold.awaiting_approval.store(true, Ordering::Relaxed);
+            Ok(())
         },
     )
-    .await
-}
+    .await?;
 
-async fn run_desktop_authzen_gate<O, A, Eval, EvalFut, Admit, AdmitFut>(
-    authorization: TargetAuthorizationDecision<O>,
-    target_name: &str,
-    mut eval_authzen: Eval,
-    admit: Admit,
-) -> Result<A, WarpgateError>
-where
-    Eval: FnMut() -> EvalFut,
-    EvalFut: Future<Output = ProtocolAuthzenOutcome>,
-    Admit: FnOnce(TargetAuthorization<O>) -> AdmitFut,
-    AdmitFut: Future<Output = Result<(A, bool), WarpgateError>>,
-{
-    let denied = || {
-        WarpgateError::Other(anyhow::anyhow!("Target {target_name} denied by AuthZEN").into())
-    };
-
-    // Evaluate AuthZEN BEFORE admit_target_session so PDP-denied users cannot
-    // trigger admin approval spam or create TargetSession rows.
-    let proof = match eval_authzen().await {
-        ProtocolAuthzenOutcome::Disabled => None,
-        ProtocolAuthzenOutcome::Allowed(proof) => Some(proof),
-        ProtocolAuthzenOutcome::Denied => return Err(denied()),
-    };
-
-    let Some(authorization) = authorization.into_authorized_with_proof(proof)? else {
-        return Err(denied());
-    };
-
-    let (admitted, waited_for_approval) = admit(authorization).await?;
-
-    // Re-evaluate AuthZEN after a delayed admin approval in case permissions
-    // were revoked or OIDC claims expired during the wait.
-    if waited_for_approval && matches!(eval_authzen().await, ProtocolAuthzenOutcome::Denied) {
-        return Err(denied());
+    match admission {
+        Admission::Admitted(admitted) => Ok(admitted),
+        Admission::Refused | Admission::Expired | Admission::Denied => {
+            server_handle.lock().await.discard_if_provisional().await;
+            Err(WarpgateError::SessionNotApproved)
+        }
     }
-
-    Ok(admitted)
 }
 
 /// Build the browser web-approval URL for the current auth state, or `None` if the external
@@ -424,140 +356,13 @@ pub async fn auth_prompt(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
-    use std::sync::atomic::AtomicUsize;
-
-    use uuid::Uuid;
-    use warpgate_common::auth::AuthStateUserInfo;
-    use warpgate_common::{Protocol, Target, TargetId, TargetOptions, TargetRdpOptions, UserId};
-    use warpgate_core::ExternalAuthorizationProof;
-
     use super::*;
 
-    fn rdp_decision() -> (TargetAuthorizationDecision<TargetRdpOptions>, UserId, TargetId) {
-        let user_id = UserId(Uuid::new_v4());
-        let target_id = TargetId(Uuid::new_v4());
-        let target = Target {
-            id: target_id,
-            name: "rdp-prod".into(),
-            description: String::new(),
-            allow_roles: vec![],
-            options: TargetOptions::Rdp(TargetRdpOptions {
-                host: "127.0.0.1".into(),
-                port: 3389,
-                username: "admin".into(),
-                domain: None,
-                kdc_url: None,
-                auth: Default::default(),
-                verify_tls: false,
-                compression: Default::default(),
-                interactive_logon: false,
-                tls_security: Default::default(),
-                crypto_level: Default::default(),
-            }),
-            rate_limit_bytes_per_second: None,
-            group_id: None,
-            ticket_max_duration_seconds: None,
-            ticket_requests_disabled: false,
-            ticket_require_approval: false,
-            require_approval: true,
-            ticket_max_uses: None,
-            provider: None,
-        };
-        let auth = TargetAuthorization::new(
-            AuthStateUserInfo {
-                id: user_id,
-                username: "alice".into(),
-            },
-            target,
-            Protocol::Rdp,
-            None,
-        )
-        .narrow::<TargetRdpOptions>()
-        .unwrap();
-        (TargetAuthorizationDecision::Authorized(auth), user_id, target_id)
-    }
-
-    #[tokio::test]
-    async fn pre_approval_authzen_deny_skips_admit_target_session() {
-        let (decision, _, _) = rdp_decision();
-        let admit_called = AtomicBool::new(false);
-        let eval_calls = AtomicUsize::new(0);
-
-        let result = run_desktop_authzen_gate(
-            decision,
-            "rdp-prod",
-            || {
-                eval_calls.fetch_add(1, Ordering::SeqCst);
-                async { ProtocolAuthzenOutcome::Denied }
-            },
-            |_auth| {
-                admit_called.store(true, Ordering::SeqCst);
-                async { Ok::<_, WarpgateError>(((), true)) }
-            },
-        )
-        .await;
-
-        assert!(result.is_err());
-        assert_eq!(eval_calls.load(Ordering::SeqCst), 1);
-        assert!(
-            !admit_called.load(Ordering::SeqCst),
-            "PDP-denied user must not trigger admin approval or TargetSession creation"
-        );
-    }
-
-    #[tokio::test]
-    async fn post_approval_authzen_reevaluation_runs_when_admin_approval_waited() {
-        let (decision, user_id, target_id) = rdp_decision();
-        let outcomes = std::sync::Mutex::new(VecDeque::from([
-            ProtocolAuthzenOutcome::Allowed(ExternalAuthorizationProof::from_verified_decision(
-                user_id,
-                target_id,
-                Protocol::Rdp,
-            )),
-            ProtocolAuthzenOutcome::Denied,
-        ]));
-        let eval_calls = AtomicUsize::new(0);
-
-        let result = run_desktop_authzen_gate(
-            decision,
-            "rdp-prod",
-            || {
-                eval_calls.fetch_add(1, Ordering::SeqCst);
-                let next = outcomes.lock().unwrap().pop_front().unwrap();
-                async move { next }
-            },
-            |_auth| async { Ok::<_, WarpgateError>(((), true)) },
-        )
-        .await;
-
-        assert!(result.is_err(), "revocation during admin approval wait must deny");
-        assert_eq!(eval_calls.load(Ordering::SeqCst), 2);
-    }
-
-    #[tokio::test]
-    async fn allowed_without_admin_wait_evaluates_once_and_admits() {
-        let (decision, user_id, target_id) = rdp_decision();
-        let eval_calls = AtomicUsize::new(0);
-
-        let result = run_desktop_authzen_gate(
-            decision,
-            "rdp-prod",
-            || {
-                eval_calls.fetch_add(1, Ordering::SeqCst);
-                let proof = ExternalAuthorizationProof::from_verified_decision(
-                    user_id,
-                    target_id,
-                    Protocol::Rdp,
-                );
-                async move { ProtocolAuthzenOutcome::Allowed(proof) }
-            },
-            |_auth| async { Ok::<_, WarpgateError>((42usize, false)) },
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(result, 42);
-        assert_eq!(eval_calls.load(Ordering::SeqCst), 1);
+    #[test]
+    fn admission_hold_frame_transitions_from_connecting_to_awaiting_approval() {
+        let hold = AdmissionHold::default();
+        assert!(matches!(hold.frame(), HoldFrame::Connecting));
+        hold.awaiting_approval.store(true, Ordering::Relaxed);
+        assert!(matches!(hold.frame(), HoldFrame::AwaitingApproval));
     }
 }

@@ -14,6 +14,7 @@ use tracing::*;
 use uuid::Uuid;
 use warpgate_common::{Secret, Target, TargetId, TargetOptions, TargetSSHOptions, WarpgateError};
 use warpgate_core::ConfigProvider;
+use warpgate_core::authorization::AuthorizationProofSource;
 use warpgate_core::recordings::{TerminalRecorder, TrafficConnectionParams};
 use warpgate_db_entities::Parameters;
 
@@ -61,32 +62,27 @@ impl ServerSession {
         let username = user_info.username.as_str();
 
         let all_targets = self.services.config_provider.list_targets().await?;
-        let locally_authorized_ids = if warpgate_common::authzen::is_external_only_mode() {
-            None
-        } else {
-            Some(
-                self.services
-                    .config_provider
-                    .authorized_target_ids(user_info.id)
-                    .await?,
-            )
+        let ssh_targets: Vec<Target> = all_targets
+            .into_iter()
+            .filter(|target| matches!(target.options, TargetOptions::Ssh(_)))
+            .collect();
+        let proof = AuthorizationProofSource::NativeMenuApproval {
+            session_id: self.id,
         };
+        let authorized_ids = self
+            .services
+            .authorizer
+            .list_authorized_target_ids(
+                &self.services.db,
+                self.services.config_provider.as_ref(),
+                user_info.id,
+                &ssh_targets,
+                &proof,
+            )
+            .await
+            .map_err(|error| anyhow::anyhow!(error))?;
 
-        let mut authorized_targets =
-            ssh_menu_candidates(all_targets, locally_authorized_ids.as_ref(), username);
-
-        let candidate_ids: Vec<_> = authorized_targets.iter().map(|(t, _)| t.id).collect();
-        if let Some(search_ids) = crate::authzen_admission::authorized_menu_target_ids(
-            &self.services.db,
-            self.id,
-            user_info.id,
-            &candidate_ids,
-        )
-        .await
-        .map_err(|error| anyhow::anyhow!(error))?
-        {
-            authorized_targets.retain(|(target, _)| search_ids.contains(&target.id));
-        }
+        let mut authorized_targets = ssh_menu_candidates(ssh_targets, Some(&authorized_ids), username);
 
         authorized_targets.sort_by(|(left, _), (right, _)| left.name.cmp(&right.name));
 
@@ -752,6 +748,11 @@ impl ServerSession {
                 // The authorization already carries the resolved target; all that's left is
                 // that it be reachable over SSH.
                 let target_name = authorization.target().name.clone();
+                self.auth_proof = authorization.ticket_id().is_none().then_some(
+                    AuthorizationProofSource::NativeTargetApproval {
+                        session_id: self.id,
+                    },
+                );
                 if let Ok(authorization) = authorization.narrow::<TargetSSHOptions>() {
                     let started = self
                         .server_handle
