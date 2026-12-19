@@ -28,6 +28,7 @@ use warpgate_tls::PrefixedStream;
 
 use crate::audit::{
     EgressAuthFailureReason, EgressBlockReason, emit_egress_auth_failed, emit_egress_blocked,
+    sanitize_destination_host,
 };
 use crate::dns::{DnsResolver, TokioDnsResolver, resolve_and_pin};
 use crate::error::EgressProxyError;
@@ -138,6 +139,22 @@ impl EgressProxy {
         self.session_ca.as_deref().map(SessionTlsCa::ca_cert_pem)
     }
 
+    fn record_egress_blocked(&self, destination_host: &str, reason: EgressBlockReason) {
+        emit_egress_blocked(&self.policy.session, destination_host, reason);
+        let safe_host = sanitize_destination_host(destination_host);
+        self.policy
+            .notify_policy_event("egress_blocked", &format!("{safe_host} ({})", reason.as_str()));
+    }
+
+    fn record_egress_auth_failed(&self, destination_host: &str, reason: EgressAuthFailureReason) {
+        emit_egress_auth_failed(&self.policy.session, destination_host, reason);
+        let safe_host = sanitize_destination_host(destination_host);
+        self.policy.notify_policy_event(
+            "egress_auth_failed",
+            &format!("{safe_host} ({})", reason.as_str()),
+        );
+    }
+
     /// Serves a single client proxy stream (HTTP forward request or HTTPS `CONNECT` tunnel).
     pub async fn handle_stream<S>(&self, mut client: S) -> Result<(), EgressProxyError>
     where
@@ -157,11 +174,7 @@ impl EgressProxy {
         let parsed = match parse_http_request(&head_bytes) {
             Ok(req) => req,
             Err(err) => {
-                emit_egress_blocked(
-                    &self.policy.session,
-                    "<invalid>",
-                    EgressBlockReason::InvalidRequest,
-                );
+                self.record_egress_blocked("<invalid>", EgressBlockReason::InvalidRequest);
                 let _ = write_simple_response(&mut client, 400, "Bad Request").await;
                 return Err(err);
             }
@@ -186,11 +199,7 @@ impl EgressProxy {
         let origin = match NormalizedOrigin::from_connect_authority(&req.target) {
             Ok(origin) => origin,
             Err(err) => {
-                emit_egress_blocked(
-                    &self.policy.session,
-                    &req.target,
-                    EgressBlockReason::InvalidRequest,
-                );
+                self.record_egress_blocked(&req.target, EgressBlockReason::InvalidRequest);
                 let _ = write_simple_response(&mut client, 400, "Bad Request").await;
                 return Err(err);
             }
@@ -198,22 +207,14 @@ impl EgressProxy {
 
         // If a Host header is present on CONNECT, verify there is at most one and it matches.
         if let Err(err) = validate_connect_host_headers(&req.headers, &origin) {
-            emit_egress_blocked(
-                &self.policy.session,
-                &origin.host,
-                EgressBlockReason::InvalidRequest,
-            );
+            self.record_egress_blocked(&origin.host, EgressBlockReason::InvalidRequest);
             let _ = write_simple_response(&mut client, 400, "Bad Request").await;
             return Err(err);
         }
 
         // Enforce allowed_origins BEFORE DNS resolution or upstream connect.
         if !self.policy.is_origin_allowed(&origin) {
-            emit_egress_blocked(
-                &self.policy.session,
-                &origin.host,
-                EgressBlockReason::OriginNotAllowed,
-            );
+            self.record_egress_blocked(&origin.host, EgressBlockReason::OriginNotAllowed);
             let _ = write_simple_response(&mut client, 403, "Forbidden").await;
             return Err(EgressProxyError::OriginNotAllowed(origin.to_string()));
         }
@@ -248,7 +249,7 @@ impl EgressProxy {
         {
             Ok(peeked) => peeked,
             Err(err) => {
-                emit_egress_blocked(&self.policy.session, &origin.host, err.to_block_reason());
+                self.record_egress_blocked(&origin.host, err.to_block_reason());
                 let _ = client.shutdown().await;
                 return Err(EgressProxyError::TlsPeek(err));
             }
@@ -260,11 +261,7 @@ impl EgressProxy {
             peeked.server_name.eq_ignore_ascii_case(&origin.host)
         };
         if !sni_ok {
-            emit_egress_blocked(
-                &self.policy.session,
-                &origin.host,
-                EgressBlockReason::TlsSniMismatch,
-            );
+            self.record_egress_blocked(&origin.host, EgressBlockReason::TlsSniMismatch);
             let _ = client.shutdown().await;
             return Err(EgressProxyError::SniMismatch {
                 expected: if is_ip_literal {
@@ -306,8 +303,7 @@ impl EgressProxy {
                 Ok(Ok(stream)) => stream,
                 Ok(Err(err)) => {
                     if self.policy.resolved_auth.has_mtls() {
-                        emit_egress_auth_failed(
-                            &self.policy.session,
+                        self.record_egress_auth_failed(
                             &origin.host,
                             EgressAuthFailureReason::UpstreamMtlsHandshakeFailed,
                         );
@@ -317,8 +313,7 @@ impl EgressProxy {
                 }
                 Err(_) => {
                     if self.policy.resolved_auth.has_mtls() {
-                        emit_egress_auth_failed(
-                            &self.policy.session,
+                        self.record_egress_auth_failed(
                             &origin.host,
                             EgressAuthFailureReason::UpstreamMtlsHandshakeFailed,
                         );
@@ -399,11 +394,7 @@ impl EgressProxy {
         let parsed = match parse_http_request(&head_bytes) {
             Ok(req) => req,
             Err(err) => {
-                emit_egress_blocked(
-                    &self.policy.session,
-                    &origin.host,
-                    EgressBlockReason::InvalidRequest,
-                );
+                self.record_egress_blocked(&origin.host, EgressBlockReason::InvalidRequest);
                 let _ = write_simple_response(&mut client_tls, 400, "Bad Request").await;
                 let _ = upstream_tls.shutdown().await;
                 return Err(err);
@@ -412,11 +403,7 @@ impl EgressProxy {
 
         // Reject nested CONNECT inside a terminated TLS tunnel.
         if parsed.method.eq_ignore_ascii_case("CONNECT") {
-            emit_egress_blocked(
-                &self.policy.session,
-                &origin.host,
-                EgressBlockReason::InvalidRequest,
-            );
+            self.record_egress_blocked(&origin.host, EgressBlockReason::InvalidRequest);
             let _ = write_simple_response(&mut client_tls, 403, "Forbidden").await;
             let _ = upstream_tls.shutdown().await;
             return Err(EgressProxyError::InvalidRequest(
@@ -430,7 +417,7 @@ impl EgressProxy {
         ) {
             Ok(path) => path,
             Err((err, raw_host, status, reason)) => {
-                emit_egress_blocked(&self.policy.session, &raw_host, reason);
+                self.record_egress_blocked(&raw_host, reason);
                 let text = if status == 403 {
                     "Forbidden"
                 } else {
@@ -445,11 +432,7 @@ impl EgressProxy {
         let framing = match determine_request_framing(&parsed.headers) {
             Ok(framing) => framing,
             Err(err) => {
-                emit_egress_blocked(
-                    &self.policy.session,
-                    &origin.host,
-                    EgressBlockReason::InvalidRequest,
-                );
+                self.record_egress_blocked(&origin.host, EgressBlockReason::InvalidRequest);
                 let _ = write_simple_response(&mut client_tls, 400, "Bad Request").await;
                 let _ = upstream_tls.shutdown().await;
                 return Err(err);
@@ -459,11 +442,7 @@ impl EgressProxy {
         let upgrade_mode = match classify_upgrade_request(&parsed, &framing) {
             Ok(mode) => mode,
             Err(err) => {
-                emit_egress_blocked(
-                    &self.policy.session,
-                    &origin.host,
-                    EgressBlockReason::InvalidRequest,
-                );
+                self.record_egress_blocked(&origin.host, EgressBlockReason::InvalidRequest);
                 let _ = write_simple_response(&mut client_tls, 400, "Bad Request").await;
                 let _ = upstream_tls.shutdown().await;
                 return Err(err);
@@ -639,7 +618,7 @@ impl EgressProxy {
         let (origin, origin_form_path) = match extract_http_origin_and_path(&req) {
             Ok(parsed) => parsed,
             Err((err, raw_host, reason)) => {
-                emit_egress_blocked(&self.policy.session, &raw_host, reason);
+                self.record_egress_blocked(&raw_host, reason);
                 let (code, text) = if reason == EgressBlockReason::OriginNotAllowed {
                     (403, "Forbidden")
                 } else {
@@ -653,11 +632,7 @@ impl EgressProxy {
         let framing = match determine_request_framing(&req.headers) {
             Ok(framing) => framing,
             Err(err) => {
-                emit_egress_blocked(
-                    &self.policy.session,
-                    &origin.host,
-                    EgressBlockReason::InvalidRequest,
-                );
+                self.record_egress_blocked(&origin.host, EgressBlockReason::InvalidRequest);
                 let _ = write_simple_response(&mut client, 400, "Bad Request").await;
                 return Err(err);
             }
@@ -665,21 +640,13 @@ impl EgressProxy {
 
         // Enforce allowed_origins against request URL/Host BEFORE DNS or upstream connect.
         if !self.policy.is_origin_allowed(&origin) {
-            emit_egress_blocked(
-                &self.policy.session,
-                &origin.host,
-                EgressBlockReason::OriginNotAllowed,
-            );
+            self.record_egress_blocked(&origin.host, EgressBlockReason::OriginNotAllowed);
             let _ = write_simple_response(&mut client, 403, "Forbidden").await;
             return Err(EgressProxyError::OriginNotAllowed(origin.to_string()));
         }
 
         if self.policy.tls.mode == warpgate_tls::TlsMode::Required {
-            emit_egress_blocked(
-                &self.policy.session,
-                &origin.host,
-                EgressBlockReason::TlsNotDetected,
-            );
+            self.record_egress_blocked(&origin.host, EgressBlockReason::TlsNotDetected);
             let _ = write_simple_response(&mut client, 403, "Forbidden").await;
             return Err(EgressProxyError::InvalidRequest(
                 "plaintext HTTP rejected when tls.mode is Required".to_owned(),
@@ -796,15 +763,11 @@ impl EgressProxy {
         {
             Ok(addrs) => Ok(addrs),
             Err(EgressProxyError::IpBlocked { host, ip, reason }) => {
-                emit_egress_blocked(&self.policy.session, &host, reason.into());
+                self.record_egress_blocked(&host, reason.into());
                 Err(EgressProxyError::IpBlocked { host, ip, reason })
             }
             Err(err) => {
-                emit_egress_blocked(
-                    &self.policy.session,
-                    &origin.host,
-                    EgressBlockReason::DnsResolutionFailed,
-                );
+                self.record_egress_blocked(&origin.host, EgressBlockReason::DnsResolutionFailed);
                 Err(err)
             }
         }

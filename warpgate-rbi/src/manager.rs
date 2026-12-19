@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use bytes::Bytes;
 use futures::future::BoxFuture;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
@@ -19,6 +20,9 @@ use warpgate_common::{
     Protocol, RemoteBrowserClipboardMode, TargetRemoteBrowserOptions, UserSessionId, WarpgateError,
 };
 use warpgate_core::authorization::AuthorizationProofSource;
+use warpgate_core::recordings::{
+    RemoteBrowserRecorder, RemoteBrowserRecordingMetadata, SessionRecordings,
+};
 use warpgate_core::{AdmittedTarget, SecretBackendRegistry, Services, TargetAuthorization};
 use warpgate_db_entities::Target::TargetKind;
 use warpgate_rbi_broker::{
@@ -34,7 +38,7 @@ use warpgate_web_clients_common::{
 use crate::audit::{
     EgressBlockReason, SessionCloseReason, SessionRevokeReason, emit_egress_auth_configured,
     emit_egress_auth_failed, emit_egress_blocked, emit_session_admitted, emit_session_closed,
-    emit_session_revoked,
+    emit_session_revoked, sanitize_destination_host,
 };
 use crate::cdp::{
     CdpDriver, CdpDriverEvent, CdpTransport, InputDispatchOutcome, NulDelimitedCdpTransport,
@@ -46,8 +50,11 @@ use crate::media::{
     DEFAULT_MAX_BUFFERED_FRAMES, GopShedder, clamp_viewport,
 };
 use crate::origin::NormalizedOrigin;
-use crate::policy::{EgressPolicy, ResolvedEgressAuth, SessionMetadata};
-use crate::protocol::{FrameFormat, RbiClientMessage, RbiServerMessage, is_h264_keyframe_au};
+use crate::policy::{EgressPolicy, PolicyEventSink, ResolvedEgressAuth, SessionMetadata};
+use crate::protocol::{
+    FrameFormat, KeyEventType, MouseButtonKind, RbiClientMessage, RbiServerMessage,
+    is_h264_keyframe_au,
+};
 use crate::proxy::{EgressProxy, UdsEgressListener};
 use crate::remote_broker::{
     BrokerPool, BrokerPoolWorker, BrokerTransport, DEFAULT_HEARTBEAT_INTERVAL,
@@ -375,6 +382,30 @@ pub trait RbiSandboxLauncher: Send + Sync {
             )),
         }
     }
+
+    /// Launches the sandbox while observing `cancel` and optionally wiring a secret-free
+    /// [`PolicyEventSink`] into the host-resident [`EgressProxy`].
+    #[allow(clippy::too_many_arguments)]
+    async fn launch_cancellable_with_policy_sink(
+        &self,
+        session_id: Uuid,
+        options: &TargetRemoteBrowserOptions,
+        metadata: &SessionMetadata,
+        viewport: (u16, u16),
+        resolved_auth: ResolvedEgressAuth,
+        cancel: CancellationToken,
+        _policy_event_sink: Option<PolicyEventSink>,
+    ) -> Result<RbiSandboxInstance, RbiError> {
+        self.launch_cancellable(
+            session_id,
+            options,
+            metadata,
+            viewport,
+            resolved_auth,
+            cancel,
+        )
+        .await
+    }
 }
 
 /// Default production sandbox launcher backed by `warpgate-rbi-broker` (local UDS and/or remote
@@ -475,10 +506,33 @@ impl RbiSandboxLauncher for BrokerSandboxLauncher {
         resolved_auth: ResolvedEgressAuth,
         cancel: CancellationToken,
     ) -> Result<RbiSandboxInstance, RbiError> {
+        self.launch_cancellable_with_policy_sink(
+            session_id,
+            options,
+            metadata,
+            viewport,
+            resolved_auth,
+            cancel,
+            None,
+        )
+        .await
+    }
+
+    async fn launch_cancellable_with_policy_sink(
+        &self,
+        session_id: Uuid,
+        options: &TargetRemoteBrowserOptions,
+        metadata: &SessionMetadata,
+        viewport: (u16, u16),
+        resolved_auth: ResolvedEgressAuth,
+        cancel: CancellationToken,
+        policy_event_sink: Option<PolicyEventSink>,
+    ) -> Result<RbiSandboxInstance, RbiError> {
         let effective_mgmt_ips =
             merge_host_management_ips(&self.host_management_ips, &self.pool.all_management_ips());
         let policy = EgressPolicy::from_target_options(options, metadata.clone())?
             .with_resolved_auth(resolved_auth)
+            .with_policy_event_sink(policy_event_sink)
             .with_host_management_ips(effective_mgmt_ips);
         let proxy = EgressProxy::new(policy)?;
 
@@ -1048,6 +1102,7 @@ async fn run_session(
 ) {
     let session_for_connect = Arc::clone(&session);
     let secret_backends = Arc::clone(&services.secret_backends);
+    let recordings = Arc::clone(&services.recordings);
     run_web_client_lifecycle(
         &session,
         registry,
@@ -1064,11 +1119,31 @@ async fn run_session(
                 &config,
                 &launcher,
                 &secret_backends,
+                &recordings,
             )
             .await
         },
     )
     .await;
+}
+
+fn mouse_button_bit(button: MouseButtonKind) -> u8 {
+    match button {
+        MouseButtonKind::None => 0,
+        MouseButtonKind::Left => 1,
+        MouseButtonKind::Middle => 2,
+        MouseButtonKind::Right => 4,
+        MouseButtonKind::Back => 8,
+        MouseButtonKind::Forward => 16,
+    }
+}
+
+fn coord_to_u16(value: f64) -> u16 {
+    if value.is_finite() {
+        value.clamp(0.0, f64::from(u16::MAX)) as u16
+    } else {
+        0
+    }
 }
 
 async fn drive_admitted_session(
@@ -1078,6 +1153,7 @@ async fn drive_admitted_session(
     config: &RbiManagerConfig,
     launcher: &Arc<dyn RbiSandboxLauncher>,
     secret_backends: &Arc<SecretBackendRegistry>,
+    recordings: &Arc<SessionRecordings>,
 ) -> Result<(), RbiError> {
     let started_at = Instant::now();
     let target_session_id = admitted.id();
@@ -1091,6 +1167,47 @@ async fn drive_admitted_session(
 
     emit_session_admitted(&metadata, &options.url);
     session.set_phase(LiveSessionPhase::Connecting).await;
+
+    let initial_req = requested_viewport.unwrap_or((1280, 720));
+    let initial_viewport = clamp_viewport(initial_req.0, initial_req.1, &options.session_limits);
+
+    let recorder = {
+        let rec_metadata = RemoteBrowserRecordingMetadata::RemoteBrowser {
+            target_name: metadata.target_name.clone(),
+            target_host: sanitize_destination_host(&options.url),
+            initial_width: initial_viewport.0,
+            initial_height: initial_viewport.1,
+        };
+        match recordings
+            .start::<RemoteBrowserRecorder, _>(&target_session_id, rec_metadata)
+            .await
+        {
+            Ok(Some(rec)) => {
+                rec.attach_audit_context(
+                    metadata.user_id,
+                    metadata.target_id,
+                    metadata.target_name.clone(),
+                );
+                rec.record_resize(initial_viewport.0, initial_viewport.1);
+                Some(Arc::new(rec))
+            }
+            Ok(None) => None,
+            Err(error) => {
+                warn!(
+                    session_id = %target_session_id,
+                    %error,
+                    "Failed to start RBI session recording; continuing session unrecorded"
+                );
+                None
+            }
+        }
+    };
+    let policy_event_sink = recorder.as_ref().map(|rec| {
+        let rec = Arc::clone(rec);
+        PolicyEventSink::new(move |event, detail| {
+            rec.record_policy_event(event, detail);
+        })
+    });
 
     let resolved_auth = match ResolvedEgressAuth::resolve(&options, secret_backends.as_ref()).await
     {
@@ -1114,6 +1231,17 @@ async fn drive_admitted_session(
                 "Failed to resolve RBI egress authentication"
             );
             emit_egress_auth_failed(&metadata, &options.url, reason);
+            if let Some(rec) = &recorder {
+                rec.record_policy_event(
+                    "egress_auth_failed",
+                    &format!(
+                        "{} ({})",
+                        sanitize_destination_host(&options.url),
+                        reason.as_str()
+                    ),
+                );
+                rec.finalize().await;
+            }
             emit_session_closed(
                 &metadata,
                 SessionCloseReason::Error,
@@ -1123,19 +1251,17 @@ async fn drive_admitted_session(
         }
     };
 
-    let initial_req = requested_viewport.unwrap_or((1280, 720));
-    let initial_viewport = clamp_viewport(initial_req.0, initial_req.1, &options.session_limits);
-
     let cancel = session.cancellation();
     let launch_started = Instant::now();
     let mut sandbox = match launcher
-        .launch_cancellable(
+        .launch_cancellable_with_policy_sink(
             session.id().0,
             &options,
             &metadata,
             initial_viewport,
             resolved_auth,
             cancel.clone(),
+            policy_event_sink,
         )
         .await
     {
@@ -1143,6 +1269,13 @@ async fn drive_admitted_session(
         Err(err) => {
             if cancel.is_cancelled() {
                 emit_session_revoked(&metadata, SessionRevokeReason::AdminRevoked);
+                if let Some(rec) = &recorder {
+                    rec.record_policy_event(
+                        "session_revoked",
+                        SessionRevokeReason::AdminRevoked.as_str(),
+                    );
+                    rec.finalize().await;
+                }
                 emit_session_closed(
                     &metadata,
                     SessionCloseReason::Revoked,
@@ -1154,6 +1287,9 @@ async fn drive_admitted_session(
                     error = %err,
                     "Failed to launch RBI sandbox"
                 );
+                if let Some(rec) = &recorder {
+                    rec.finalize().await;
+                }
                 emit_session_closed(
                     &metadata,
                     SessionCloseReason::Error,
@@ -1267,10 +1403,26 @@ async fn drive_admitted_session(
             }
         }
         let mut client_h264_webcodecs = false;
-        let mut h264_active = false;
+        let mut viewer_h264_active = false;
+        let mut recorder_h264_active = false;
+        let mut pointer_buttons_mask: u8 = 0;
         let mut gop_shedder = GopShedder::new();
         let mut media_rx: Option<mpsc::Receiver<GuestMediaAuFrame>> = None;
         let mut media_reader_task = AbortOnDrop(None);
+
+        // When recording is enabled, attach the guest H.264 media stream immediately at session
+        // start so audit recordings capture WRBI v2 H.264 even if the viewer uses WRBI v1 or
+        // disconnects temporarily.
+        if recorder.is_some() && media_rx.is_none() {
+            if let Some(rx) = remote_media_rx.take() {
+                media_rx = Some(rx);
+            } else if let Some(media_path) = sandbox.media_uds_path.clone() {
+                let (tx, rx) = mpsc::channel::<GuestMediaAuFrame>(16);
+                let task = spawn_guest_media_reader(media_path, tx);
+                media_rx = Some(rx);
+                media_reader_task.set(task);
+            }
+        }
 
         loop {
             tokio::select! {
@@ -1324,7 +1476,7 @@ async fn drive_admitted_session(
                         frames_sent = stats.frames_sent,
                         bytes_sent = stats.bytes_sent,
                         outbox_drops = stats.outbox_drops,
-                        h264_active,
+                        h264_active = viewer_h264_active,
                         gop_shed_frames = gop_shedder.shed_frames(),
                         quality = params.quality,
                         every_nth_frame = params.every_nth_frame,
@@ -1344,17 +1496,19 @@ async fn drive_admitted_session(
                                     if let Some(rx) = remote_media_rx.take() {
                                         media_rx = Some(rx);
                                     } else if let Some(media_path) = sandbox.media_uds_path.clone() {
-                                        let (tx, rx) = mpsc::channel::<GuestMediaAuFrame>(8);
+                                        let (tx, rx) = mpsc::channel::<GuestMediaAuFrame>(16);
                                         let task = spawn_guest_media_reader(media_path, tx);
                                         media_rx = Some(rx);
                                         media_reader_task.set(task);
                                     }
                                 }
                             } else {
-                                media_reader_task.abort();
-                                media_rx = None;
-                                if h264_active {
-                                    h264_active = false;
+                                if recorder.is_none() {
+                                    media_reader_task.abort();
+                                    media_rx = None;
+                                }
+                                if viewer_h264_active {
+                                    viewer_h264_active = false;
                                     if driver.primary_page_session_id().await.is_some() {
                                         driver.start_screencast(media.current_params()).await?;
                                     }
@@ -1373,6 +1527,16 @@ async fn drive_admitted_session(
                                 }
                                 Err((reason, audit_host)) => {
                                     emit_egress_blocked(&metadata, &audit_host, reason);
+                                    if let Some(rec) = &recorder {
+                                        rec.record_policy_event(
+                                            "egress_blocked",
+                                            &format!(
+                                                "{} ({})",
+                                                sanitize_destination_host(&audit_host),
+                                                reason.as_str()
+                                            ),
+                                        );
+                                    }
                                     session
                                         .push(RbiServerMessage::Error {
                                             message: "Navigation blocked: origin not allowed by target policy"
@@ -1383,6 +1547,43 @@ async fn drive_admitted_session(
                             }
                         }
                         other => {
+                            if let Some(rec) = &recorder {
+                                match &other {
+                                    RbiClientMessage::MouseButton {
+                                        x,
+                                        y,
+                                        button,
+                                        pressed,
+                                        ..
+                                    } => {
+                                        let bit = mouse_button_bit(*button);
+                                        if *pressed {
+                                            pointer_buttons_mask |= bit;
+                                        } else {
+                                            pointer_buttons_mask &= !bit;
+                                        }
+                                        rec.record_pointer_input(
+                                            coord_to_u16(*x),
+                                            coord_to_u16(*y),
+                                            pointer_buttons_mask,
+                                            *pressed,
+                                        );
+                                    }
+                                    RbiClientMessage::Key { event_type, .. } => {
+                                        if matches!(
+                                            event_type,
+                                            KeyEventType::KeyDown | KeyEventType::RawKeyDown
+                                        ) {
+                                            rec.record_input_tick();
+                                        }
+                                    }
+                                    RbiClientMessage::Wheel { .. } => {
+                                        rec.record_input_tick();
+                                    }
+                                    // ClipboardPaste plaintext is strictly never recorded.
+                                    _ => {}
+                                }
+                            }
                             match driver
                                 .dispatch_input(
                                     &other,
@@ -1394,8 +1595,13 @@ async fn drive_admitted_session(
                             {
                                 InputDispatchOutcome::Resized { width, height } => {
                                     current_viewport = (width, height);
+                                    if let Some(rec) = &recorder {
+                                        rec.record_resize(width, height);
+                                    }
                                     let new_params = media.set_viewport(width, height);
-                                    if !h264_active && driver.primary_page_session_id().await.is_some() {
+                                    if !viewer_h264_active
+                                        && driver.primary_page_session_id().await.is_some()
+                                    {
                                         driver.start_screencast(new_params).await?;
                                     }
                                     session
@@ -1403,6 +1609,12 @@ async fn drive_admitted_session(
                                         .await;
                                 }
                                 InputDispatchOutcome::TransferBlocked(channel) => {
+                                    if let Some(rec) = &recorder {
+                                        rec.record_policy_event(
+                                            "transfer_blocked",
+                                            channel.as_str(),
+                                        );
+                                    }
                                     session
                                         .push(RbiServerMessage::TransferBlocked { channel })
                                         .await;
@@ -1425,7 +1637,18 @@ async fn drive_admitted_session(
                     };
                     match cdp_event {
                         CdpDriverEvent::Frame(frame) => {
-                            if h264_active {
+                            if let Some(rec) = &recorder
+                                && !recorder_h264_active
+                                && let RbiServerMessage::Frame {
+                                    data,
+                                    width,
+                                    height,
+                                    ..
+                                } = &frame
+                            {
+                                rec.record_image_frame_base64(data, *width, *height);
+                            }
+                            if viewer_h264_active {
                                 continue;
                             }
                             let frame_bytes = frame.payload_bytes();
@@ -1450,6 +1673,9 @@ async fn drive_admitted_session(
                             }
                         }
                         CdpDriverEvent::TransferBlocked(channel) => {
+                            if let Some(rec) = &recorder {
+                                rec.record_policy_event("transfer_blocked", channel.as_str());
+                            }
                             session.push(RbiServerMessage::TransferBlocked { channel }).await;
                         }
                         CdpDriverEvent::NavigationState {
@@ -1457,6 +1683,9 @@ async fn drive_admitted_session(
                             can_go_back,
                             can_go_forward,
                         } => {
+                            if let Some(rec) = &recorder {
+                                rec.record_navigation(&url);
+                            }
                             session
                                 .set_latest_navigation_state(
                                     url.clone(),
@@ -1493,7 +1722,7 @@ async fn drive_admitted_session(
                             let dropped = session
                                 .push_frame(RbiServerMessage::CursorChanged { cursor })
                                 .await;
-                            if h264_active && dropped > 0 {
+                            if viewer_h264_active && dropped > 0 {
                                 gop_shedder.on_frame_dropped(false);
                             }
                         }
@@ -1516,7 +1745,7 @@ async fn drive_admitted_session(
                                 page_navigated = true;
                                 target_poll_armed = false;
                             }
-                            if !h264_active {
+                            if !viewer_h264_active {
                                 driver.start_screencast(media.current_params()).await?;
                             }
                         }
@@ -1532,28 +1761,64 @@ async fn drive_admitted_session(
                 } => {
                     match maybe_au {
                         Some(au) => {
+                            let is_keyframe = is_h264_keyframe_au(&au.annex_b);
+                            let (w, h) = if au.width > 0 && au.height > 0 {
+                                (au.width, au.height)
+                            } else {
+                                current_viewport
+                            };
+
+                            // Pre-outbox media tap: record every H.264 AU independent of viewer
+                            // capabilities or WebSocket outbox backpressure.
+                            let annex_b = if let Some(rec) = &recorder {
+                                if !recorder_h264_active && is_keyframe {
+                                    recorder_h264_active = true;
+                                }
+                                if recorder_h264_active {
+                                    if client_h264_webcodecs {
+                                        rec.record_h264_frame(
+                                            Bytes::copy_from_slice(&au.annex_b),
+                                            w,
+                                            h,
+                                            au.timestamp_ms,
+                                        );
+                                        au.annex_b
+                                    } else {
+                                        rec.record_h264_frame(
+                                            Bytes::from(au.annex_b),
+                                            w,
+                                            h,
+                                            au.timestamp_ms,
+                                        );
+                                        continue;
+                                    }
+                                } else {
+                                    au.annex_b
+                                }
+                            } else {
+                                au.annex_b
+                            };
                             if !client_h264_webcodecs {
                                 continue;
                             }
-                            let is_keyframe = is_h264_keyframe_au(&au.annex_b);
-                            if !h264_active {
+                            if !viewer_h264_active {
                                 if !is_keyframe {
                                     continue;
                                 }
-                                h264_active = true;
+                                viewer_h264_active = true;
                                 gop_shedder = GopShedder::new();
                                 let _ = driver.stop_screencast().await;
                                 info!(
                                     session_id = %target_session_id,
-                                    width = au.width,
-                                    height = au.height,
+                                    width = w,
+                                    height = h,
                                     "Activated WRBI v2 H.264 media transport"
                                 );
                             }
                             if !gop_shedder.should_forward(is_keyframe) {
                                 continue;
                             }
-                            let frame_bytes = au.annex_b.len();
+                            let frame_bytes = annex_b.len();
                             let max_buffered_frames = config.max_buffered_frames.max(1);
                             let max_buffered_frame_bytes = config.max_buffered_frame_bytes.max(1);
                             if !is_keyframe {
@@ -1567,14 +1832,9 @@ async fn drive_admitted_session(
                                     continue;
                                 }
                             }
-                            let (w, h) = if au.width > 0 && au.height > 0 {
-                                (au.width, au.height)
-                            } else {
-                                current_viewport
-                            };
                             let seq = media.next_seq();
                             let frame = RbiServerMessage::H264Frame {
-                                data: au.annex_b,
+                                data: annex_b,
                                 width: w,
                                 height: h,
                                 seq,
@@ -1604,8 +1864,9 @@ async fn drive_admitted_session(
                             // back to WRBI v1 CDP Page.startScreencast.
                             media_rx = None;
                             media_reader_task.abort();
-                            if h264_active {
-                                h264_active = false;
+                            recorder_h264_active = false;
+                            if viewer_h264_active {
+                                viewer_h264_active = false;
                                 info!(
                                     session_id = %target_session_id,
                                     "Guest H.264 media stream closed; falling back to WRBI v1 CDP screencast"
@@ -1630,6 +1891,9 @@ async fn drive_admitted_session(
 
     let close_reason = if let Some(revoke_reason) = session.revoke_reason().await {
         emit_session_revoked(&metadata, revoke_reason);
+        if let Some(rec) = &recorder {
+            rec.record_policy_event("session_revoked", revoke_reason.as_str());
+        }
         match revoke_reason {
             SessionRevokeReason::MaxDurationExceeded => SessionCloseReason::MaxDurationExceeded,
             SessionRevokeReason::IdleTimeoutExceeded => SessionCloseReason::IdleTimeoutExceeded,
@@ -1641,12 +1905,19 @@ async fn drive_admitted_session(
         SessionCloseReason::UserDisconnected
     } else if session.cancellation().is_cancelled() {
         emit_session_revoked(&metadata, SessionRevokeReason::AdminRevoked);
+        if let Some(rec) = &recorder {
+            rec.record_policy_event("session_revoked", SessionRevokeReason::AdminRevoked.as_str());
+        }
         SessionCloseReason::Revoked
     } else if run_result.is_err() {
         SessionCloseReason::Error
     } else {
         SessionCloseReason::BackendClosed
     };
+
+    if let Some(rec) = &recorder {
+        rec.finalize().await;
+    }
 
     let stats = media.stats();
     info!(

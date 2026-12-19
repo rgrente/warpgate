@@ -311,6 +311,29 @@ impl ResolvedEgressAuth {
     }
 }
 
+type PolicyEventCallback = dyn Fn(&str, &str) + Send + Sync;
+
+/// Non-blocking callback used by [`EgressPolicy`] to mirror secret-free policy events (such as
+/// `egress_blocked` and `egress_auth_failed`) into an active session recorder.
+#[derive(Clone)]
+pub struct PolicyEventSink(Arc<PolicyEventCallback>);
+
+impl PolicyEventSink {
+    pub fn new(f: impl Fn(&str, &str) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+
+    pub fn emit(&self, event: &str, detail: &str) {
+        (self.0)(event, detail);
+    }
+}
+
+impl fmt::Debug for PolicyEventSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("PolicyEventSink").finish()
+    }
+}
+
 /// Egress policy enforced by [`crate::EgressProxy`] for a single RBI session.
 #[derive(Debug, Clone)]
 pub struct EgressPolicy {
@@ -320,6 +343,7 @@ pub struct EgressPolicy {
     pub allow_private_egress: bool,
     pub tls: Tls,
     pub resolved_auth: ResolvedEgressAuth,
+    pub policy_event_sink: Option<PolicyEventSink>,
     pub host_management_ips: Vec<IpAddr>,
     pub dns_timeout: Duration,
     pub connect_timeout: Duration,
@@ -353,6 +377,7 @@ impl EgressPolicy {
             allow_private_egress: options.allow_private_egress,
             tls: options.tls.clone(),
             resolved_auth: ResolvedEgressAuth::default(),
+            policy_event_sink: None,
             host_management_ips: Vec::new(),
             dns_timeout: DEFAULT_DNS_TIMEOUT,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
@@ -370,6 +395,20 @@ impl EgressPolicy {
     pub fn with_resolved_auth(mut self, resolved_auth: ResolvedEgressAuth) -> Self {
         self.resolved_auth = resolved_auth;
         self
+    }
+
+    /// Attaches an optional secret-free policy event sink (e.g. `RemoteBrowserRecorder`).
+    #[must_use]
+    pub fn with_policy_event_sink(mut self, sink: Option<PolicyEventSink>) -> Self {
+        self.policy_event_sink = sink;
+        self
+    }
+
+    /// Forwards a secret-free policy event to the attached sink, if any.
+    pub fn notify_policy_event(&self, event: &str, detail: &str) {
+        if let Some(sink) = &self.policy_event_sink {
+            sink.emit(event, detail);
+        }
     }
 
     /// Configures host management IP addresses that are unconditionally forbidden

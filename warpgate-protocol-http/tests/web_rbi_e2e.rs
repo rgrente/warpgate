@@ -257,7 +257,7 @@ impl ContainerRuntime for MockGuestRuntime {
                                     "method": "Page.screencastFrame",
                                     "sessionId": "page-sid-1",
                                     "params": {
-                                        "data": "AAECAw==",
+                                        "data": "/9j/4AAQSkZJRg==",
                                         "metadata": {
                                             "deviceWidth": 1280,
                                             "deviceHeight": 720,
@@ -772,7 +772,7 @@ async fn authorized_user_creates_and_streams_while_unauthorized_user_is_denied_w
             && m["format_byte"] == 0
             && m["width"] == 1280
             && m["height"] == 720
-            && m["payload"] == json!([0, 1, 2, 3])
+            && m["payload"] == json!([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F'])
     }));
 
     // Verify broker session, cgroup, and per-session EgressProxy UDS are live.
@@ -1347,6 +1347,252 @@ async fn crash_orphan_reaping_and_secret_free_audit_verification() {
             );
         }
     }
+
+    harness.shutdown().await;
+}
+
+#[tokio::test]
+async fn rbi_session_recording_admin_api_range_live_stream_and_rbac() {
+    use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, Set};
+    use warpgate_db_entities::Parameters;
+    use warpgate_db_entities::Recording::{self, RecordingKind};
+
+    let harness = E2eHarness::start().await;
+
+    // Enable global session recordings.
+    let mut params = Parameters::Entity::get(&harness.services.db)
+        .await
+        .unwrap()
+        .into_active_model();
+    params.recordings_enable = Set(true);
+    params.update(&harness.services.db).await.unwrap();
+
+    let (alice_id, alice_token) = harness.create_user_with_token("rec-alice").await;
+    let role_id = harness.create_role("rbi-rec-role").await;
+    harness.assign_user_role(alice_id, role_id).await;
+    let target_id = harness
+        .create_rbi_target(
+            "rec-portal",
+            "https://portal.corp.example/app",
+            RemoteBrowserTransferPolicy::default(),
+        )
+        .await;
+    harness.assign_target_role(target_id, role_id).await;
+
+    // 1. Start session and attach viewer so mock emits a valid JPEG frame.
+    let session_id = harness.create_session_ok(&alice_token, target_id).await;
+    let mut viewer_ws = harness.connect_ws(&alice_token, session_id).await.unwrap();
+    let _ = recv_until_connected_and_frame(&mut viewer_ws).await;
+
+    // Wait for the RemoteBrowser recording row to exist.
+    let recording = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(model) = Recording::Entity::find()
+                .filter(Recording::Column::Kind.eq(RecordingKind::RemoteBrowser))
+                .one(&harness.services.db)
+                .await
+                .unwrap()
+            {
+                return model;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("expected active RemoteBrowser recording row");
+    let rec_id = recording.id;
+
+    // 2. Non-admin user without RecordingsView is rejected on all recording endpoints.
+    for path in [
+        format!("/@warpgate/admin/api/recordings/{rec_id}"),
+        format!("/@warpgate/admin/api/recordings/{rec_id}/data"),
+        format!("/@warpgate/admin/api/recordings/{rec_id}/index"),
+    ] {
+        let resp = harness
+            .http_client
+            .get(format!("{}{path}", harness.base_url()))
+            .header("X-Warpgate-Token", &alice_token)
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            matches!(resp.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
+            "expected 401/403 for non-admin on {path}, got {}",
+            resp.status()
+        );
+    }
+    let mut unauth_ws_req = format!(
+        "ws://{}/@warpgate/admin/api/recordings/{rec_id}/stream",
+        harness.addr
+    )
+    .into_client_request()
+    .unwrap();
+    unauth_ws_req
+        .headers_mut()
+        .insert("X-Warpgate-Token", alice_token.parse().unwrap());
+    assert!(
+        tokio_tungstenite::connect_async(unauth_ws_req)
+            .await
+            .is_err(),
+        "expected non-admin WS /stream upgrade to be rejected"
+    );
+
+    // 3. Admin connects to live WS /stream while session is running.
+    let mut admin_ws_req = format!(
+        "ws://{}/@warpgate/admin/api/recordings/{rec_id}/stream",
+        harness.addr
+    )
+    .into_client_request()
+    .unwrap();
+    admin_ws_req
+        .headers_mut()
+        .insert("X-Warpgate-Token", harness.admin_token.parse().unwrap());
+    let (mut admin_ws, _) = tokio_tungstenite::connect_async(admin_ws_req).await.unwrap();
+
+    let first_msg = tokio::time::timeout(Duration::from_secs(3), admin_ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let start_val: Value = serde_json::from_str(first_msg.to_text().unwrap()).unwrap();
+    assert_eq!(start_val, json!({ "type": "start", "live": true }));
+
+    // 4. Trigger real EgressProxy egress_blocked -> must stream live as PolicyEvent.
+    let egress_sock = harness
+        .egress_dir
+        .join(format!("rbi-egress-{}.sock", session_id.0));
+    let mut egress_stream = UnixStream::connect(&egress_sock).await.unwrap();
+    egress_stream
+        .write_all(b"CONNECT disallowed.example.com:443 HTTP/1.1\r\nHost: disallowed.example.com:443\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = vec![0u8; 256];
+    let _ = egress_stream.read(&mut buf).await.unwrap();
+
+    let mut saw_live_data = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !saw_live_data {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !rem.is_zero(),
+            "timed out waiting for live egress_blocked data message"
+        );
+        let msg = tokio::time::timeout(rem, admin_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let val: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+        if val["type"] == "data"
+            && val["data"]["type"] == "policy_event"
+            && val["data"]["event"] == "egress_blocked"
+        {
+            saw_live_data = true;
+        }
+    }
+
+    // 5. Close session and expect live stream `{"type":"end"}`.
+    harness
+        .services
+        .close_sessions_for_target(target_id)
+        .await
+        .unwrap();
+    wait_for_ws_close_immediately(&mut viewer_ws, Duration::from_secs(3)).await;
+
+    let mut saw_end = false;
+    let end_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !saw_end {
+        let rem = end_deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!rem.is_zero(), "timed out waiting for live stream end message");
+        let msg = tokio::time::timeout(rem, admin_ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let val: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+        if val["type"] == "end" {
+            saw_end = true;
+        }
+    }
+    harness.wait_for_broker_empty().await;
+
+    // 6. Verify REST metadata (polling briefly for `ended` to be stamped after WS end),
+    // index.ndjson, and HTTP Range seek on data.ndjson.
+    let meta_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let meta_json: Value = loop {
+        let meta_resp = harness
+            .http_client
+            .get(format!(
+                "{}/@warpgate/admin/api/recordings/{rec_id}",
+                harness.base_url()
+            ))
+            .header("X-Warpgate-Token", &harness.admin_token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(meta_resp.status(), StatusCode::OK);
+        let json_val: Value = meta_resp.json().await.unwrap();
+        assert_eq!(json_val["kind"], "RemoteBrowser");
+        if json_val["ended"].is_string() {
+            break json_val;
+        }
+        assert!(
+            tokio::time::Instant::now() < meta_deadline,
+            "timed out waiting for recordings.ended to be populated: {json_val:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert!(meta_json["ended"].is_string());
+
+    let index_resp = harness
+        .http_client
+        .get(format!(
+            "{}/@warpgate/admin/api/recordings/{rec_id}/index",
+            harness.base_url()
+        ))
+        .header("X-Warpgate-Token", &harness.admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(index_resp.status(), StatusCode::OK);
+    let index_text = index_resp.text().await.unwrap();
+    let index_entries: Vec<Value> = index_text
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let kf_offset = index_entries
+        .iter()
+        .find_map(|e| {
+            (e["type"] == "keyframe")
+                .then(|| e["offset"].as_u64())
+                .flatten()
+        })
+        .expect("expected keyframe anchor in index.ndjson");
+    assert!(index_entries.iter().any(|e| e["type"] == "resize"));
+    assert!(
+        index_entries
+            .iter()
+            .any(|e| e["type"] == "event" && e["kind"] == "egress_blocked")
+    );
+    assert_eq!(index_entries.last().unwrap()["type"], "end");
+
+    let range_resp = harness
+        .http_client
+        .get(format!(
+            "{}/@warpgate/admin/api/recordings/{rec_id}/data",
+            harness.base_url()
+        ))
+        .header("X-Warpgate-Token", &harness.admin_token)
+        .header("Range", format!("bytes={kf_offset}-"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(range_resp.status(), StatusCode::PARTIAL_CONTENT);
+    let range_body = range_resp.text().await.unwrap();
+    let first_line = range_body.lines().next().unwrap();
+    let first_item: Value = serde_json::from_str(first_line).unwrap();
+    assert_eq!(first_item["type"], "image_frame");
+    assert_eq!(first_item["format"], "jpeg");
 
     harness.shutdown().await;
 }

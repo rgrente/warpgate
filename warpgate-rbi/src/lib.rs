@@ -61,8 +61,8 @@ pub use media::{
 pub use origin::{NormalizedOrigin, OriginAllowlist, OriginScheme, WildcardOrigin};
 pub use policy::{
     DEFAULT_CONNECT_TIMEOUT, DEFAULT_HEADER_READ_TIMEOUT, DEFAULT_HTTP_BODY_TIMEOUT,
-    DEFAULT_MAX_HEADER_BYTES, DEFAULT_TLS_HANDSHAKE_TIMEOUT, EgressPolicy, ResolvedEgressAuth,
-    ResolvedHttpAuthMode, SessionMetadata,
+    DEFAULT_MAX_HEADER_BYTES, DEFAULT_TLS_HANDSHAKE_TIMEOUT, EgressPolicy, PolicyEventSink,
+    ResolvedEgressAuth, ResolvedHttpAuthMode, SessionMetadata,
 };
 pub use protocol::{
     FrameFormat, KeyEventType, MouseButtonKind, RbiClientMessage, RbiServerMessage,
