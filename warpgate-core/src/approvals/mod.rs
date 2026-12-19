@@ -13,13 +13,13 @@
 //!
 use std::time::Duration;
 
-use sea_orm::sea_query::{Condition, ExprTrait};
+use sea_orm::sea_query::Condition;
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
 use time::OffsetDateTime;
 pub use warpgate_common::auth::ApprovalScope;
 use warpgate_common::auth::{WebApprovalMatchKey, WebApprovalScopeKey};
 use warpgate_common::authzen::AuthzenSubject;
-use warpgate_common::{Protocol, UserId, UserSessionId, WarpgateError};
+use warpgate_common::{Protocol, TargetId, UserId, UserSessionId, WarpgateError};
 use warpgate_db_entities::{Parameters, SessionApprovalRequest};
 
 use crate::auth_state_store::TIMEOUT;
@@ -47,10 +47,15 @@ pub enum ApprovalDecision {
     Rejected,
 }
 
-/// Look for a matching, still acceptable approval in the DB
+/// Look for a matching, still acceptable approval in the DB.
+///
+/// When `target_id` is `Some`, `ApprovalScope::Target` rows must also match
+/// that exact `target_id` so deleting and recreating a target under the same
+/// name cannot transfer a remembered admin approval.
 pub(crate) async fn approval_is_remembered(
     db: &DatabaseConnection,
     key: &WebApprovalMatchKey,
+    target_id: Option<TargetId>,
     grace: Duration,
 ) -> Result<bool, WarpgateError> {
     use SessionApprovalRequest::{ApprovalRequestStatus, Column};
@@ -63,12 +68,14 @@ pub(crate) async fn approval_is_remembered(
         // An untargeted flow stores an empty target name on its rows.
         WebApprovalScopeKey::Untargeted => "",
     };
+    let mut target_scope_cond = Condition::all()
+        .add(Column::Scope.eq(ApprovalScope::Target))
+        .add(Column::Target.eq(asked_target));
+    if let Some(tid) = target_id {
+        target_scope_cond = target_scope_cond.add(Column::TargetId.eq(tid));
+    }
     let scope_matches = Condition::any()
-        .add(
-            Column::Scope
-                .eq(ApprovalScope::Target)
-                .and(Column::Target.eq(asked_target)),
-        )
+        .add(target_scope_cond)
         .add(Column::Scope.eq(ApprovalScope::AllTargets));
 
     let rows = SessionApprovalRequest::Entity::find()

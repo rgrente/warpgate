@@ -225,6 +225,10 @@ impl DetailApi {
         )
         .await?;
 
+        services
+            .invalidate_target_approvals(target.id, Some(&target.name))
+            .await?;
+
         Ok(UpdateTargetResponse::Ok(Json(
             target.try_into().map_err(WarpgateError::from)?,
         )))
@@ -245,7 +249,10 @@ impl DetailApi {
         let services = admin.services();
         match store::delete(&services.db, Actor::Admin, id.0).await {
             Ok((target, admitted)) => {
-                audited(&admin, target).await;
+                let target = audited(&admin, target).await;
+                services
+                    .invalidate_target_approvals(target.id, Some(&target.name))
+                    .await?;
                 services.close_admitted_sessions(admitted).await?;
                 Ok(DeleteTargetResponse::Deleted)
             }

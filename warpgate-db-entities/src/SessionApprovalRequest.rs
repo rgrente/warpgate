@@ -9,7 +9,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 use warpgate_common::auth::{ApprovalKind, ApprovalScope};
 use warpgate_common::helpers::username::username_eq_ci;
-use warpgate_common::{NodeId, UserId, UserSessionId, WarpgateError};
+use warpgate_common::{NodeId, TargetId, UserId, UserSessionId, WarpgateError};
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy, Enum, EnumIter, DeriveActiveEnum, Serialize)]
 #[sea_orm(rs_type = "String", db_type = "String(StringLen::N(16))")]
@@ -66,6 +66,9 @@ pub struct Model {
     pub user_id: UserId,
     #[sea_orm(primary_key, auto_increment = false)]
     pub target: String,
+    /// Bound target UUID for admin approvals so remembered approvals and
+    /// proactive invalidations are never transferred across homonym targets.
+    pub target_id: Option<TargetId>,
     pub remote_address: Option<String>,
     /// only user approvals have these
     pub identification_string: Option<String>,
@@ -160,6 +163,7 @@ impl RequestAsk {
 pub struct NewRequest {
     pub session_id: UserSessionId,
     pub target: String,
+    pub target_id: Option<TargetId>,
     pub node_id: NodeId,
     pub protocol: String,
     pub username: String,
@@ -193,6 +197,7 @@ impl From<NewRequest> for ActiveModel {
             username: Set(request.username),
             user_id: Set(request.user_id),
             target: Set(request.target),
+            target_id: Set(request.target_id),
             remote_address: Set(request.remote_address),
             identification_string: Set(identification_string),
             match_digest: Set(request.match_digest),
@@ -536,21 +541,118 @@ pub async fn abandon_requests_for_session(
     abandon_each(db, Column::SessionId.eq(session_id).into_condition()).await
 }
 
+/// Clears a remembered approval's match digest and narrows its scope to `Once`
+/// so an approval whose post-approval revalidation failed cannot be reused via
+/// the grace period while preserving the audit decision row.
+pub async fn invalidate_remembered_approval(
+    db: &DatabaseConnection,
+    session_id: UserSessionId,
+    kind: ApprovalKind,
+    target: &str,
+) -> Result<u64, WarpgateError> {
+    let result = Entity::update_many()
+        .col_expr(Column::MatchDigest, Option::<String>::None.into())
+        .col_expr(Column::Scope, Some(ApprovalScope::Once).into())
+        .filter(Key::new(session_id, kind, target).into_condition())
+        .filter(Column::Status.eq(ApprovalRequestStatus::Approved))
+        .exec(db)
+        .await?;
+    Ok(result.rows_affected)
+}
+
+/// Invalidates remembered `ApprovalScope::Target` admin approvals for a target
+/// that was mutated or deleted. Matches both `target_id`-bound rows and legacy
+/// rows without `target_id` when `target_name` is provided.
+pub async fn invalidate_remembered_admin_approvals_for_target(
+    db: &DatabaseConnection,
+    target_id: TargetId,
+    target_name: Option<&str>,
+) -> Result<u64, WarpgateError> {
+    let mut target_cond = Condition::any().add(Column::TargetId.eq(target_id));
+    if let Some(name) = target_name {
+        target_cond = target_cond.add(Column::TargetId.is_null().and(Column::Target.eq(name)));
+    }
+    let result = Entity::update_many()
+        .col_expr(Column::MatchDigest, Option::<String>::None.into())
+        .col_expr(Column::Scope, Some(ApprovalScope::Once).into())
+        .filter(Column::Kind.eq(ApprovalKind::Admin))
+        .filter(Column::Status.eq(ApprovalRequestStatus::Approved))
+        .filter(Column::Scope.eq(ApprovalScope::Target))
+        .filter(target_cond)
+        .exec(db)
+        .await?;
+    Ok(result.rows_affected)
+}
+
+/// Proactively abandons pending admin approval requests for a target that was
+/// mutated or deleted, refunding any spent ticket uses.
+pub async fn abandon_pending_admin_requests_for_target(
+    db: &DatabaseConnection,
+    target_id: TargetId,
+    target_name: Option<&str>,
+) -> Result<u64, WarpgateError> {
+    let mut target_cond = Condition::any().add(Column::TargetId.eq(target_id));
+    if let Some(name) = target_name {
+        target_cond = target_cond.add(Column::TargetId.is_null().and(Column::Target.eq(name)));
+    }
+    abandon_each_counted(
+        db,
+        Condition::all()
+            .add(Column::Kind.eq(ApprovalKind::Admin))
+            .add(target_cond),
+    )
+    .await
+}
+
+/// Lists all currently pending admin approval requests.
+pub async fn pending_admin_requests(db: &DatabaseConnection) -> Result<Vec<Model>, WarpgateError> {
+    Ok(Entity::find()
+        .filter(Column::Kind.eq(ApprovalKind::Admin))
+        .filter(Column::Status.eq(ApprovalRequestStatus::Pending))
+        .all(db)
+        .await?)
+}
+
+/// Abandons a specific pending approval row (refunding any spent ticket use).
+pub async fn abandon_pending_row(
+    db: &DatabaseConnection,
+    row: &Model,
+) -> Result<bool, WarpgateError> {
+    settle_request_internal(
+        db,
+        row,
+        StatusTransition::from_pending(ApprovalRequestStatus::Abandoned),
+    )
+    .await
+}
+
 async fn abandon_each(db: &DatabaseConnection, which: Condition) -> Result<(), WarpgateError> {
+    abandon_each_counted(db, which).await?;
+    Ok(())
+}
+
+async fn abandon_each_counted(
+    db: &DatabaseConnection,
+    which: Condition,
+) -> Result<u64, WarpgateError> {
     let pending = Entity::find()
         .filter(which)
         .filter(Column::Status.eq(ApprovalRequestStatus::Pending))
         .all(db)
         .await?;
+    let mut count = 0u64;
     for row in pending {
-        settle_request_internal(
+        if settle_request_internal(
             db,
             &row,
             StatusTransition::from_pending(ApprovalRequestStatus::Abandoned),
         )
-        .await?;
+        .await?
+        {
+            count += 1;
+        }
     }
-    Ok(())
+    Ok(count)
 }
 
 fn undelivered_user_decisions() -> Select<Entity> {

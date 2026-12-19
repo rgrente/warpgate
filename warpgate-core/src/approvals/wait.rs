@@ -77,6 +77,7 @@ pub(super) async fn advertise_admin_request(
         SessionApprovalRequest::NewRequest {
             session_id: subject.session_id,
             target: subject.target_name.clone(),
+            target_id: subject.target_id,
             node_id,
             protocol: subject.protocol.to_string(),
             username: subject.user_info.username.clone(),

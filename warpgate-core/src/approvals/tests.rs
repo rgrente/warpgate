@@ -3,7 +3,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use sea_orm::ActiveValue::Set;
-use sea_orm::sea_query::{Expr, IntoCondition};
+use sea_orm::sea_query::{Expr, ExprTrait, IntoCondition};
 use sea_orm::{ColumnTrait, Database, DatabaseConnection, EntityTrait, QueryFilter};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -61,6 +61,7 @@ async fn advertise_row_on(
         SessionApprovalRequest::NewRequest {
             session_id,
             target: subject.target_name.clone(),
+            target_id: subject.target_id,
             node_id,
             protocol: subject.protocol.to_string(),
             username: subject.user_info.username.clone(),
@@ -87,6 +88,7 @@ fn plain_subject(target: &str) -> ApprovalSubject {
         },
         protocol: Protocol::Ssh,
         target_name: target.into(),
+        target_id: None,
         remote_ip: None,
         remember_by: RememberApprovalBy::Nothing,
         ticket_id: None,
@@ -1425,17 +1427,17 @@ async fn an_approval_only_login_is_remembered_on_the_empty_credential_set() {
         .unwrap()
     };
     assert!(
-        approval_is_remembered(&db, &empty_key("prod"), GRACE)
+        approval_is_remembered(&db, &empty_key("prod"), None, GRACE)
             .await
             .unwrap()
     );
     assert!(
-        approval_is_remembered(&db, &empty_key("staging"), GRACE)
+        approval_is_remembered(&db, &empty_key("staging"), None, GRACE)
             .await
             .unwrap()
     );
     assert!(
-        !approval_is_remembered(&db, &lookup_key("prod", [7u8; 32]), GRACE)
+        !approval_is_remembered(&db, &lookup_key("prod", [7u8; 32]), None, GRACE)
             .await
             .unwrap()
     );
@@ -1449,25 +1451,25 @@ async fn a_remembered_approval_requires_a_full_match() {
     remembered_approval(&db, "prod", [7u8; 32], ApprovalScope::Target).await;
 
     assert!(
-        approval_is_remembered(&db, &lookup_key("prod", [7u8; 32]), GRACE)
+        approval_is_remembered(&db, &lookup_key("prod", [7u8; 32]), None, GRACE)
             .await
             .unwrap()
     );
     // Another target is not covered.
     assert!(
-        !approval_is_remembered(&db, &lookup_key("staging", [7u8; 32]), GRACE)
+        !approval_is_remembered(&db, &lookup_key("staging", [7u8; 32]), None, GRACE)
             .await
             .unwrap()
     );
     // Different credentials are not covered.
     assert!(
-        !approval_is_remembered(&db, &lookup_key("prod", [9u8; 32]), GRACE)
+        !approval_is_remembered(&db, &lookup_key("prod", [9u8; 32]), None, GRACE)
             .await
             .unwrap()
     );
     // A zero grace is never fresh, so approval is required again.
     assert!(
-        !approval_is_remembered(&db, &lookup_key("prod", [7u8; 32]), Duration::ZERO,)
+        !approval_is_remembered(&db, &lookup_key("prod", [7u8; 32]), None, Duration::ZERO,)
             .await
             .unwrap()
     );
@@ -1486,7 +1488,7 @@ async fn a_remembered_approval_requires_a_full_match() {
     .unwrap();
 
     assert!(
-        !approval_is_remembered(&db, &other_kind, GRACE)
+        !approval_is_remembered(&db, &other_kind, None, GRACE)
             .await
             .unwrap()
     );
@@ -1498,19 +1500,19 @@ async fn an_all_targets_grant_covers_every_target() {
     remembered_approval(&db, "prod", [7u8; 32], ApprovalScope::AllTargets).await;
 
     assert!(
-        approval_is_remembered(&db, &lookup_key("prod", [7u8; 32]), GRACE)
+        approval_is_remembered(&db, &lookup_key("prod", [7u8; 32]), None, GRACE)
             .await
             .unwrap()
     );
     assert!(
-        approval_is_remembered(&db, &lookup_key("staging", [7u8; 32]), GRACE)
+        approval_is_remembered(&db, &lookup_key("staging", [7u8; 32]), None, GRACE)
             .await
             .unwrap()
     );
     // Approving every target is strictly broader than approving a portal
     // sign-in, so it subsumes an untargeted ask too.
     assert!(
-        approval_is_remembered(&db, &lookup_key("", [7u8; 32]), GRACE)
+        approval_is_remembered(&db, &lookup_key("", [7u8; 32]), None, GRACE)
             .await
             .unwrap()
     );
@@ -1525,12 +1527,12 @@ async fn an_untargeted_grant_is_its_own_bucket() {
     remembered_approval(&db, "", [7u8; 32], ApprovalScope::Target).await;
 
     assert!(
-        approval_is_remembered(&db, &lookup_key("", [7u8; 32]), GRACE)
+        approval_is_remembered(&db, &lookup_key("", [7u8; 32]), None, GRACE)
             .await
             .unwrap()
     );
     assert!(
-        !approval_is_remembered(&db, &lookup_key("prod", [7u8; 32]), GRACE)
+        !approval_is_remembered(&db, &lookup_key("prod", [7u8; 32]), None, GRACE)
             .await
             .unwrap()
     );
@@ -1542,7 +1544,7 @@ async fn a_once_approval_is_not_remembered() {
     remembered_approval(&db, "prod", [7u8; 32], ApprovalScope::Once).await;
 
     assert!(
-        !approval_is_remembered(&db, &lookup_key("prod", [7u8; 32]), GRACE)
+        !approval_is_remembered(&db, &lookup_key("prod", [7u8; 32]), None, GRACE)
             .await
             .unwrap()
     );
@@ -1557,7 +1559,7 @@ async fn only_an_approval_is_remembered() {
     let pending = UserSessionId(Uuid::new_v4());
     advertise_row(&db, pending, &remembered_subject("prod", [7u8; 32])).await;
     assert!(
-        !approval_is_remembered(&db, &lookup_key("prod", [7u8; 32]), GRACE)
+        !approval_is_remembered(&db, &lookup_key("prod", [7u8; 32]), None, GRACE)
             .await
             .unwrap()
     );
@@ -1575,7 +1577,7 @@ async fn only_an_approval_is_remembered() {
         .unwrap()
     );
     assert!(
-        !approval_is_remembered(&db, &lookup_key("prod", [7u8; 32]), GRACE)
+        !approval_is_remembered(&db, &lookup_key("prod", [7u8; 32]), None, GRACE)
             .await
             .unwrap()
     );

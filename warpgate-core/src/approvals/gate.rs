@@ -62,6 +62,7 @@ impl GatedConnection {
             user_info: authorization.user_info().clone(),
             protocol: authorization.protocol(),
             target_name: authorization.target().name.clone(),
+            target_id: Some(authorization.target().id),
             remote_ip: self.remote_ip,
             remember_by: self.credentials,
             ticket_id: authorization.ticket_id(),
@@ -75,13 +76,16 @@ pub enum Admission<O = warpgate_common::TargetOptions> {
     Admitted(AdmittedTarget<O>),
     Refused,
     Expired,
+    /// Post-approval revalidation denied the session before registering a
+    /// `TargetSession` or confirming the provisional `UserSession`.
+    Denied,
 }
 
 impl<O> Admission<O> {
     pub fn admitted(self) -> Result<AdmittedTarget<O>, WarpgateError> {
         match self {
             Self::Admitted(admitted) => Ok(admitted),
-            Self::Refused | Self::Expired => Err(WarpgateError::SessionNotApproved),
+            Self::Refused | Self::Expired | Self::Denied => Err(WarpgateError::SessionNotApproved),
         }
     }
 }
@@ -343,6 +347,25 @@ impl Services {
         let Some(grace) = self.admin_approval_grace_period().await? else {
             return Ok(false);
         };
-        approval_is_remembered(&self.db, &key, grace).await
+        approval_is_remembered(&self.db, &key, subject.target_id, grace).await
+    }
+
+    /// Invalidates a remembered admin approval on the given session/target row
+    /// when post-approval revalidation fails so it cannot bypass future gates.
+    pub async fn invalidate_remembered_admin_approval(
+        &self,
+        session_id: UserSessionId,
+        target_name: &str,
+    ) {
+        if let Err(error) = SessionApprovalRequest::invalidate_remembered_approval(
+            &self.db,
+            session_id,
+            ApprovalKind::Admin,
+            target_name,
+        )
+        .await
+        {
+            warn!(%error, %session_id, target = %target_name, "Failed to invalidate remembered admin approval after post-approval denial");
+        }
     }
 }
