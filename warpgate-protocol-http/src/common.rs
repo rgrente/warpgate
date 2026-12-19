@@ -423,7 +423,6 @@ pub async fn get_or_create_auth_state_for_request(
             ],
             client_ip,
             rate_limit_credential_type,
-            true,
         )
         .await?;
 

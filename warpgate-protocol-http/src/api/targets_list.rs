@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use poem::session::Session;
 use poem_openapi::param::Query;
@@ -6,14 +6,16 @@ use poem_openapi::payload::Json;
 use poem_openapi::{ApiResponse, Object, OpenApi};
 use sea_orm::EntityTrait;
 use serde::Serialize;
-use warpgate_common::{Target as TargetConfig, TargetOptions, WarpgateError};
+use warpgate_common::{Target as TargetConfig, TargetId, TargetOptions, WarpgateError};
 use warpgate_common_http::{RequestAuthorization, SessionAuthorization};
 use warpgate_core::ConfigProvider;
+use warpgate_core::authorization::TargetListError;
 use warpgate_db_entities::Target::fuzzy_filter_targets;
 use warpgate_db_entities::TargetGroup::BootstrapThemeColor;
 use warpgate_db_entities::{Target, TargetGroup};
 
 use crate::api::auth_scheme::AuthedSession;
+use crate::oidc_claims_provider::PoemHttpOidcClaimsProvider;
 
 pub struct Api;
 
@@ -70,64 +72,45 @@ impl Api {
 
         let all_targets: Vec<TargetConfig> = services.config_provider.list_targets().await?;
 
-        // Establish the complete locally authorized set before applying the
-        // attacker-controlled fuzzy query. Otherwise a query that hides every
-        // HTTP target could suppress a required PDP search and reveal whether
-        // a matching non-HTTP target exists.
-        let mut targets: Vec<&TargetConfig> = all_targets.iter().collect();
-
-        match &ctx.auth {
+        // Establish the complete authorized set before applying the
+        // attacker-controlled fuzzy query. Otherwise a query that hides targets
+        // could suppress a required PDP search and act as an existence oracle.
+        let visible_ids: HashSet<TargetId> = match &ctx.auth {
+            RequestAuthorization::AdminToken => HashSet::new(),
             RequestAuthorization::Session(SessionAuthorization::Ticket { target_id, .. }) => {
-                targets.retain(|t| t.id == *target_id);
-            }
-            RequestAuthorization::AdminToken => {
-                targets.clear();
+                if !services.authorizer.allows_ticket_access() {
+                    return Ok(target_list_error_response(&TargetListError::MissingIdentity));
+                }
+                all_targets
+                    .iter()
+                    .filter(|t| t.id == *target_id)
+                    .map(|t| t.id)
+                    .collect()
             }
             auth => {
-                if !warpgate_common::authzen::is_external_only_mode() {
-                    let authorized_ids = services
-                        .config_provider
-                        .authorized_target_ids(auth.user_id())
-                        .await?;
-                    targets.retain(|t| authorized_ids.contains(&t.id));
+                if all_targets.is_empty() {
+                    HashSet::new()
+                } else {
+                    let proof = PoemHttpOidcClaimsProvider::proof_source(session, auth);
+                    match services
+                        .authorizer
+                        .list_authorized_target_ids(
+                            &services.db,
+                            services.config_provider.as_ref(),
+                            auth.user_id(),
+                            &all_targets,
+                            &proof,
+                        )
+                        .await
+                    {
+                        Ok(ids) => ids,
+                        Err(TargetListError::Internal(err)) => return Err(err),
+                        Err(err) => return Ok(target_list_error_response(&err)),
+                    }
                 }
             }
-        }
+        };
 
-        // Do not require browser identity or contact the PDP when local
-        // authorization left no governed targets (e.g. admin-token or empty
-        // lists). Once any governed target is eligible, search failure fails
-        // the complete request before anything is exposed.
-        if has_governed_target(&targets) {
-            let candidates: Vec<warpgate_common::authzen::AuthzenTargetResource> = targets
-                .iter()
-                .filter_map(|target| {
-                    target_protocol(target).map(|protocol| {
-                        warpgate_common::authzen::AuthzenTargetResource {
-                            target_id: target.id.0,
-                            protocol,
-                        }
-                    })
-                })
-                .collect();
-            let authzen_ids =
-                match crate::authzen_admission::authorized_target_ids(session, &ctx, &candidates)
-                    .await
-                {
-                    Ok(ids) => ids,
-                    Err(error) => return Ok(authzen_error_response(&error)),
-                };
-            if let Some(authzen_ids) = authzen_ids {
-                targets.retain(|target| {
-                    !is_governed_target(target) || authzen_ids.contains(&target.id)
-                });
-            }
-        }
-
-        let visible_ids = targets
-            .iter()
-            .map(|target| target.id)
-            .collect::<std::collections::HashSet<_>>();
         let mut targets =
             fuzzy_filter_targets(&all_targets, &groups, search.as_deref().unwrap_or_default());
         targets.retain(|target| visible_ids.contains(&target.id));
@@ -166,46 +149,22 @@ impl Api {
     }
 }
 
-fn authzen_error_response(error: &crate::authzen_admission::ConfigError) -> GetTargetsResponse {
-    use crate::authzen_admission::ConfigError;
-
+fn target_list_error_response(error: &TargetListError) -> GetTargetsResponse {
     match error {
-        ConfigError::ExpiredIdentity | ConfigError::ChangedIdentity => {
+        TargetListError::ExpiredIdentity | TargetListError::ChangedIdentity => {
             GetTargetsResponse::Unauthorized(Json(
                 "OIDC session expired; please sign in again via SSO".into(),
             ))
         }
-        ConfigError::MissingIdentity => GetTargetsResponse::Forbidden(Json(
+        TargetListError::MissingIdentity => GetTargetsResponse::Forbidden(Json(
             "OIDC SSO authentication is required to list AuthZEN-governed targets".into(),
         )),
-        ConfigError::SearchFailed
-        | ConfigError::InvalidSearchTargetId
-        | ConfigError::MissingSearchEndpoint
-        | ConfigError::Env(_) => {
+        TargetListError::PdpUnavailable
+        | TargetListError::InvalidTargetId
+        | TargetListError::Internal(_) => {
             GetTargetsResponse::ServiceUnavailable(Json("Authorization PDP is unavailable".into()))
         }
     }
-}
-
-fn target_protocol(target: &TargetConfig) -> Option<warpgate_common::Protocol> {
-    match &target.options {
-        TargetOptions::Http(_) => Some(warpgate_common::Protocol::Http),
-        TargetOptions::Ssh(_) => Some(warpgate_common::Protocol::Ssh),
-        TargetOptions::MySql(_) => Some(warpgate_common::Protocol::MySql),
-        TargetOptions::Postgres(_) => Some(warpgate_common::Protocol::Postgres),
-        TargetOptions::Kubernetes(_) => Some(warpgate_common::Protocol::Kubernetes),
-        TargetOptions::Vnc(_) => Some(warpgate_common::Protocol::Vnc),
-        TargetOptions::Rdp(_) => Some(warpgate_common::Protocol::Rdp),
-        TargetOptions::RemoteBrowser(_) => Some(warpgate_common::Protocol::RemoteBrowser),
-    }
-}
-
-fn is_governed_target(target: &TargetConfig) -> bool {
-    target_protocol(target).is_some()
-}
-
-fn has_governed_target(targets: &[&TargetConfig]) -> bool {
-    targets.iter().any(|target| is_governed_target(target))
 }
 
 fn default_http_path(url: &str) -> Option<String> {
@@ -220,51 +179,7 @@ fn default_http_path(url: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use warpgate_common::{
-        Target as TargetConfig, TargetHTTPOptions, TargetOptions, TargetSSHOptions,
-    };
-
-    use super::{default_http_path, has_governed_target};
-
-    fn target(options: TargetOptions) -> TargetConfig {
-        TargetConfig {
-            id: Default::default(),
-            name: "target".into(),
-            description: String::new(),
-            allow_roles: vec![],
-            options,
-            rate_limit_bytes_per_second: None,
-            group_id: None,
-            ticket_max_duration_seconds: None,
-            ticket_requests_disabled: false,
-            ticket_require_approval: false,
-            require_approval: false,
-            ticket_max_uses: None,
-            provider: None,
-        }
-    }
-
-    #[test]
-    fn authzen_search_applies_to_all_governed_protocols() {
-        let ssh = target(TargetOptions::Ssh(
-            serde_json::from_str::<TargetSSHOptions>(r#"{"host":"ssh.example"}"#).unwrap(),
-        ));
-        let http = target(TargetOptions::Http(
-            serde_json::from_str::<TargetHTTPOptions>(r#"{"url":"https://http.example"}"#).unwrap(),
-        ));
-
-        let rbi = target(TargetOptions::RemoteBrowser(
-            serde_json::from_str::<warpgate_common::TargetRemoteBrowserOptions>(
-                r#"{"url":"https://app.example"}"#,
-            )
-            .unwrap(),
-        ));
-
-        assert!(!has_governed_target(&[]));
-        assert!(has_governed_target(&[&ssh]));
-        assert!(has_governed_target(&[&rbi]));
-        assert!(has_governed_target(&[&ssh, &http, &rbi]));
-    }
+    use super::default_http_path;
 
     #[test]
     fn extracts_default_http_path() {
@@ -292,29 +207,39 @@ mod tests {
 
     #[tokio::test]
     async fn authzen_target_list_errors_map_to_explicit_http_statuses() {
+        use std::sync::Arc;
+
         use poem::IntoResponse;
         use poem::http::StatusCode;
         use poem::session::Session;
+        use sea_orm::Database;
         use time::OffsetDateTime;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
-        use url::Url;
-        use warpgate_common::authzen::{
-            AuthzenEnvConfig, AuthzenEnvConfigError, AuthzenTargetVocabulary,
+        use warpgate_common::{
+            AuthorizationConfig, AuthorizationMode, AuthzenYamlConfig, PostQuantumPolicy, Secret,
+            UserId, UserSessionId,
         };
-        use warpgate_common::{AuthzenAuthScheme, Secret, UserId, UserSessionId};
         use warpgate_common_http::{RequestAuthorization, SessionAuthorization};
+        use warpgate_core::authorization::{TargetAuthorizer, TargetListError};
+        use warpgate_core::{CachedParameter, DatabaseConfigProvider};
 
-        use super::authzen_error_response;
-        use crate::authzen_admission::{ConfigError, search_target_ids};
+        use super::target_list_error_response;
+        use crate::oidc_claims_provider::PoemHttpOidcClaimsProvider;
 
-        async fn response_parts(error: &ConfigError) -> (StatusCode, String) {
-            let response = authzen_error_response(error).into_response();
+        async fn response_parts(error: &TargetListError) -> (StatusCode, String) {
+            let response = target_list_error_response(error).into_response();
             let status = response.status();
             let body_bytes = response.into_body().into_bytes().await.unwrap();
             let body: String = serde_json::from_slice(&body_bytes).unwrap();
             (status, body)
         }
+
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        let pq_cache = Arc::new(CachedParameter::new(db.clone(), |_| {
+            Box::pin(async { Ok(PostQuantumPolicy::default()) })
+        }));
+        let config_provider = DatabaseConfigProvider::new(&db, pq_cache);
 
         let user_id = UserId(uuid::Uuid::new_v4());
         let session_id = UserSessionId(uuid::Uuid::new_v4());
@@ -340,15 +265,27 @@ mod tests {
             });
             session.set("auth_sso_login_state", state_json.to_string());
         };
-        let make_config = |search_endpoint: Option<Url>| AuthzenEnvConfig {
-            endpoint: Url::parse("http://127.0.0.1:9/access/v1/evaluation").unwrap(),
-            search_endpoint,
-            evaluations_endpoint: None,
-            auth_scheme: AuthzenAuthScheme::Bearer,
-            bearer: Secret::new("secret".into()),
-            model: None,
-            vocabulary: AuthzenTargetVocabulary::new("connect", "target").unwrap(),
+        let make_authorizer = |base_url: &str| {
+            TargetAuthorizer::from_config(Some(&AuthorizationConfig {
+                mode: AuthorizationMode::External,
+                authzen: Some(AuthzenYamlConfig {
+                    evaluation_endpoint: format!("{base_url}/access/v1/evaluation"),
+                    resource_search_endpoint: Some(format!("{base_url}/access/v1/search/resource")),
+                    evaluations_endpoint: None,
+                    auth_scheme: Default::default(),
+                    bearer_token: Some(Secret::new("secret".into())),
+                    allow_insecure_http: true,
+                    action: "connect".into(),
+                    resource_type: "target".into(),
+                    native_approval_ttl_seconds: 600,
+                    headers: Default::default(),
+                    forward_claims: Vec::new(),
+                }),
+            }))
+            .unwrap()
         };
+
+        let authorizer = make_authorizer("http://127.0.0.1:9");
 
         // 1. OIDC session expired -> HTTP 401 Unauthorized.
         let expired_session = Session::default();
@@ -358,13 +295,12 @@ mod tests {
             OffsetDateTime::now_utc().unix_timestamp() - 1,
             serde_json::json!(["ops"]),
         );
-        let cfg = make_config(Some(
-            Url::parse("http://127.0.0.1:9/access/v1/search/resource").unwrap(),
-        ));
-        let err = search_target_ids(&expired_session, &session_auth, &cfg, &[])
+        let proof = PoemHttpOidcClaimsProvider::proof_source(&expired_session, &session_auth);
+        let err = authorizer
+            .list_authorized_target_ids(&db, &config_provider, user_id, &[], &proof)
             .await
             .unwrap_err();
-        assert!(matches!(err, ConfigError::ExpiredIdentity));
+        assert!(matches!(err, TargetListError::ExpiredIdentity));
         let (status, body) = response_parts(&err).await;
         assert_eq!(status, StatusCode::UNAUTHORIZED);
         assert_eq!(body, "OIDC session expired; please sign in again via SSO");
@@ -372,10 +308,12 @@ mod tests {
         // 2a. Local password user (missing SSO login state) -> HTTP 403 Forbidden.
         let local_session = Session::default();
         local_session.set(crate::session::SESSION_ID_SESSION_KEY, session_id);
-        let err = search_target_ids(&local_session, &session_auth, &cfg, &[])
+        let proof = PoemHttpOidcClaimsProvider::proof_source(&local_session, &session_auth);
+        let err = authorizer
+            .list_authorized_target_ids(&db, &config_provider, user_id, &[], &proof)
             .await
             .unwrap_err();
-        assert!(matches!(err, ConfigError::MissingIdentity));
+        assert!(matches!(err, TargetListError::MissingIdentity));
         let (status, body) = response_parts(&err).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(
@@ -395,14 +333,16 @@ mod tests {
             OffsetDateTime::now_utc().unix_timestamp() + 300,
             serde_json::json!(["ops"]),
         );
-        let err = search_target_ids(&valid_sso_session, &token_auth, &cfg, &[])
+        let proof = PoemHttpOidcClaimsProvider::proof_source(&valid_sso_session, &token_auth);
+        let err = authorizer
+            .list_authorized_target_ids(&db, &config_provider, user_id, &[], &proof)
             .await
             .unwrap_err();
-        assert!(matches!(err, ConfigError::MissingIdentity));
+        assert!(matches!(err, TargetListError::MissingIdentity));
         let (status, _) = response_parts(&err).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
 
-        // 2c. Missing authorization groups claim -> HTTP 403 Forbidden (fail-closed).
+        // 2c. Missing/malformed authorization groups claim -> HTTP 403 Forbidden (fail-closed).
         let no_groups_session = Session::default();
         no_groups_session.set(crate::session::SESSION_ID_SESSION_KEY, session_id);
         set_sso_state(
@@ -410,10 +350,12 @@ mod tests {
             OffsetDateTime::now_utc().unix_timestamp() + 300,
             serde_json::Value::Null,
         );
-        let err = search_target_ids(&no_groups_session, &session_auth, &cfg, &[])
+        let proof = PoemHttpOidcClaimsProvider::proof_source(&no_groups_session, &session_auth);
+        let err = authorizer
+            .list_authorized_target_ids(&db, &config_provider, user_id, &[], &proof)
             .await
             .unwrap_err();
-        assert!(matches!(err, ConfigError::MissingIdentity));
+        assert!(matches!(err, TargetListError::MissingIdentity));
         let (status, _) = response_parts(&err).await;
         assert_eq!(status, StatusCode::FORBIDDEN);
 
@@ -430,41 +372,28 @@ mod tests {
                 )
                 .await;
         });
-        let mut failing_cfg = make_config(Some(
-            Url::parse(&format!("http://{addr}/access/v1/search/resource")).unwrap(),
-        ));
-        failing_cfg.endpoint = Url::parse(&format!("http://{addr}/access/v1/evaluation")).unwrap();
-        let err = search_target_ids(&valid_sso_session, &session_auth, &failing_cfg, &[])
+        let failing_authorizer = make_authorizer(&format!("http://{addr}"));
+        let proof = PoemHttpOidcClaimsProvider::proof_source(&valid_sso_session, &session_auth);
+        let err = failing_authorizer
+            .list_authorized_target_ids(&db, &config_provider, user_id, &[], &proof)
             .await
             .unwrap_err();
         tokio::time::timeout(std::time::Duration::from_secs(5), server)
             .await
             .expect("mock PDP should have received the search request")
             .unwrap();
-        assert!(matches!(err, ConfigError::SearchFailed));
+        assert!(matches!(err, TargetListError::PdpUnavailable));
         let (status, body) = response_parts(&err).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body, "Authorization PDP is unavailable");
 
-        // 4a. Missing search/evaluations endpoint -> HTTP 503 Service Unavailable (fail-closed).
-        let missing_endpoint_cfg = make_config(None);
-        let err = search_target_ids(&valid_sso_session, &session_auth, &missing_endpoint_cfg, &[])
-            .await
-            .unwrap_err();
-        assert!(matches!(err, ConfigError::MissingSearchEndpoint));
-        let (status, body) = response_parts(&err).await;
+        // 4. ChangedIdentity -> HTTP 401; InvalidTargetId -> HTTP 503.
+        let (status, body) = response_parts(&TargetListError::ChangedIdentity).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert_eq!(body, "OIDC session expired; please sign in again via SSO");
+
+        let (status, body) = response_parts(&TargetListError::InvalidTargetId).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body, "Authorization PDP is unavailable");
-
-        // 4b. Invalid/incomplete config -> HTTP 503 Service Unavailable (fail-closed).
-        for env_error in [
-            AuthzenEnvConfigError::Incomplete,
-            AuthzenEnvConfigError::InvalidEndpoint,
-            AuthzenEnvConfigError::MissingSearchEndpoint,
-        ] {
-            let (status, body) = response_parts(&ConfigError::Env(env_error)).await;
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(body, "Authorization PDP is unavailable");
-        }
     }
 }

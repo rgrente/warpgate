@@ -195,7 +195,7 @@ pub struct TargetAuthorization<O = TargetOptions> {
 }
 
 impl TargetAuthorization {
-    pub fn new(
+    pub(crate) fn new(
         user_info: AuthStateUserInfo,
         target: Target,
         protocol: Protocol,
@@ -209,6 +209,18 @@ impl TargetAuthorization {
         }
     }
 
+    /// Test-only constructor for out-of-crate integration tests and benchmarks
+    /// (`M1.2`). Never compiled in production builds.
+    #[cfg(feature = "test-utils")]
+    pub fn new_for_test(
+        user_info: AuthStateUserInfo,
+        target: Target,
+        protocol: Protocol,
+        ticket_id: Option<Uuid>,
+    ) -> Self {
+        Self::new(user_info, target, protocol, ticket_id)
+    }
+
     pub fn narrow<O: TargetOptionsVariant>(self) -> Result<TargetAuthorization<O>, WarpgateError> {
         if O::PROTOCOL != self.protocol {
             return Err(WarpgateError::InvalidTarget);
@@ -218,6 +230,22 @@ impl TargetAuthorization {
             target: self.target.narrow()?,
             protocol: self.protocol,
             ticket_id: self.ticket_id,
+        })
+    }
+}
+
+impl<O: FromTargetOptions> TargetAuthorization<O> {
+    pub(crate) fn try_new_specific(
+        user_info: AuthStateUserInfo,
+        target: Target,
+        protocol: Protocol,
+        ticket_id: Option<Uuid>,
+    ) -> Result<Self, WarpgateError> {
+        Ok(Self {
+            user_info,
+            target: SpecificTarget::try_new(target)?,
+            protocol,
+            ticket_id,
         })
     }
 }
@@ -317,9 +345,9 @@ pub struct ExternalAuthorizationProof {
 }
 
 impl ExternalAuthorizationProof {
-    /// Mint a proof after a verified external AuthZEN `allow` decision for
-    /// `(user_id, target_id, protocol)`.
-    pub const fn from_verified_decision(
+    /// Mint a proof inside `warpgate-core::authorization` after a verified
+    /// external AuthZEN `allow` decision for `(user_id, target_id, protocol)`.
+    pub(crate) const fn from_verified_decision(
         user_id: UserId,
         target_id: TargetId,
         protocol: Protocol,
@@ -332,12 +360,12 @@ impl ExternalAuthorizationProof {
     }
 }
 
-/// A target authorization returned by [`authorize_for_target`] when
-/// `authorization.mode: external` is active (local `target_roles` bypassed).
+/// A target authorization returned by [`crate::TargetAuthorizer::prepare_target_authorization`]
+/// when `authorization.mode: external` is active (local `target_roles` bypassed).
 ///
 /// Cannot be handed to `start_target_session`, `admit_target_session`, or
-/// admin approval until an external AuthZEN evaluation confirms access and
-/// supplies a matching [`ExternalAuthorizationProof`].
+/// admin approval until [`crate::TargetAuthorizer::complete_external_authorization`]
+/// confirms external PDP access and supplies a matching [`ExternalAuthorizationProof`].
 pub struct PendingExternalAuthorization<O = TargetOptions> {
     user_info: AuthStateUserInfo,
     target: SpecificTarget<O>,
@@ -345,6 +373,14 @@ pub struct PendingExternalAuthorization<O = TargetOptions> {
 }
 
 impl PendingExternalAuthorization {
+    pub(crate) fn new(user_info: AuthStateUserInfo, target: Target, protocol: Protocol) -> Self {
+        Self {
+            user_info,
+            target: SpecificTarget::new(target),
+            protocol,
+        }
+    }
+
     pub fn narrow<O: TargetOptionsVariant>(
         self,
     ) -> Result<PendingExternalAuthorization<O>, WarpgateError> {
@@ -379,7 +415,7 @@ impl<O> PendingExternalAuthorization<O> {
     /// Consume a matching [`ExternalAuthorizationProof`] to promote this
     /// pending external authorization into a [`TargetAuthorization<O>`].
     /// Fails closed if the proof does not match `(user_id, target_id, protocol)`.
-    pub fn authorize_with_proof(
+    pub(crate) fn authorize_with_proof(
         self,
         proof: ExternalAuthorizationProof,
     ) -> Result<TargetAuthorization<O>, WarpgateError> {
@@ -456,7 +492,8 @@ impl<O> TargetAuthorizationDecision<O> {
     /// Resolve to a [`TargetAuthorization<O>`] using an optional external
     /// AuthZEN proof. Fails closed (`Ok(None)`) when `Self::PendingExternal`
     /// is given `None`, or `Err(InvalidTarget)` if the proof does not match.
-    pub fn into_authorized_with_proof(
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn into_authorized_with_proof(
         self,
         proof: Option<ExternalAuthorizationProof>,
     ) -> Result<Option<TargetAuthorization<O>>, WarpgateError> {
@@ -480,77 +517,7 @@ impl<O> TargetAuthorizationDecision<O> {
     }
 }
 
-/// Checks whether the user may access the target.
-///
-/// Takes the resolved [`Target`] rather than a name so the authorization and the
-/// subsequent connection are provably about the same row.
-///
-/// In `Local` and `Hybrid` modes, checks local `target_roles` and returns
-/// [`TargetAuthorizationDecision::Authorized`] or [`TargetAuthorizationDecision::Denied`].
-/// In `External` mode, returns [`TargetAuthorizationDecision::PendingExternal`],
-/// forcing callers to present an [`ExternalAuthorizationProof`] from an AuthZEN
-/// PDP before a [`TargetAuthorization`] can be obtained.
-pub async fn authorize_for_target<C: ConfigProvider + ?Sized>(
-    config_provider: &C,
-    identity: &AuthorizedIdentity,
-    target: Target,
-) -> Result<TargetAuthorizationDecision, WarpgateError> {
-    authorize_for_target_with_mode(
-        config_provider,
-        identity,
-        target,
-        warpgate_common::authzen::is_external_only_mode(),
-    )
-    .await
-}
-
-async fn authorize_for_target_with_mode<C: ConfigProvider + ?Sized>(
-    config_provider: &C,
-    identity: &AuthorizedIdentity,
-    target: Target,
-    external_only: bool,
-) -> Result<TargetAuthorizationDecision, WarpgateError> {
-    if external_only {
-        return Ok(TargetAuthorizationDecision::PendingExternal(
-            PendingExternalAuthorization {
-                user_info: identity.user_info.clone(),
-                target: SpecificTarget::new(target),
-                protocol: identity.protocol,
-            },
-        ));
-    }
-
-    let locally_allowed = config_provider
-        .authorize_target_by_id(identity.user_info.id, target.id)
-        .await?;
-    Ok(if locally_allowed {
-        TargetAuthorizationDecision::Authorized(TargetAuthorization {
-            user_info: identity.user_info.clone(),
-            target: SpecificTarget::new(target),
-            protocol: identity.protocol,
-            ticket_id: None,
-        })
-    } else {
-        TargetAuthorizationDecision::Denied
-    })
-}
-
-/// Resolves the target by name and checks authorization. A target that
-/// doesn't exist and one the user may not reach are the same
-/// [`TargetAuthorizationDecision::Denied`] here, so a caller can't be used as a
-/// target-existence oracle.
-pub async fn authorize_for_target_by_name<C: ConfigProvider + ?Sized>(
-    config_provider: &C,
-    identity: &AuthorizedIdentity,
-    target_name: &str,
-) -> Result<TargetAuthorizationDecision, WarpgateError> {
-    match config_provider.get_target_by_name(target_name).await? {
-        Some(target) => authorize_for_target(config_provider, identity, target).await,
-        None => Ok(TargetAuthorizationDecision::Denied),
-    }
-}
-
-pub async fn authorize_and_spend_ticket(
+pub(crate) async fn authorize_and_spend_ticket(
     db: &DatabaseConnection,
     login_protection: &LoginProtectionService,
     secret: &Secret<String>,
@@ -606,7 +573,7 @@ impl ValidatedTicket {
     }
 }
 
-pub async fn validate_ticket(
+pub(crate) async fn validate_ticket(
     db: &DatabaseConnection,
     login_protection: &LoginProtectionService,
     secret: &Secret<String>,

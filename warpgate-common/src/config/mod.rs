@@ -3,6 +3,7 @@ mod specific_target;
 mod target;
 mod warnings;
 
+use std::collections::BTreeMap;
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -11,8 +12,7 @@ use defaults::{
     _default_audit_retention, _default_cookie_max_age, _default_database_url, _default_false,
     _default_http_listen, _default_kubernetes_listen, _default_mysql_advertised_version,
     _default_mysql_listen, _default_postgres_listen, _default_rdp_listen, _default_recordings_path,
-    _default_retention, _default_session_max_age, _default_ssh_listen, _default_true,
-    _default_vnc_listen,
+    _default_retention, _default_session_max_age, _default_ssh_listen, _default_vnc_listen,
 };
 use poem::http::uri::Authority;
 use poem_openapi::{Object, Union};
@@ -967,12 +967,11 @@ impl Default for LogConfig {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Default, JsonSchema)]
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthorizationMode {
     #[default]
     Local,
-    Hybrid,
     External,
 }
 
@@ -1036,9 +1035,6 @@ pub struct AuthzenYamlConfig {
     pub auth_scheme: AuthzenAuthScheme,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub bearer_token_env: Option<String>,
-
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<String>")]
     pub bearer_token: Option<Secret<String>>,
 
@@ -1054,14 +1050,11 @@ pub struct AuthzenYamlConfig {
     #[serde(default = "_default_authzen_native_approval_ttl_secs")]
     pub native_approval_ttl_seconds: u64,
 
-    #[serde(default = "_default_true")]
-    pub deny_uncovered_protocols: bool,
-
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_id_header: Option<String>,
-
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_id: Option<String>,
+    /// Additional provider-specific HTTP headers sent on every AuthZEN request
+    /// (for example `Openfga-Authorization-Model-Id` or tenant routing headers).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[schemars(with = "BTreeMap<String, String>")]
+    pub headers: BTreeMap<String, Secret<String>>,
 
     /// Explicit allowlist of additional verified OIDC ID-token claim names
     /// (e.g. `["roles", "department"]` or `[{ name: "role", default: "" }]`)
@@ -1077,6 +1070,17 @@ pub struct AuthorizationConfig {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authzen: Option<AuthzenYamlConfig>,
+}
+
+impl AuthorizationConfig {
+    /// Fail-fast validation of the `authorization` block.
+    ///
+    /// In `mode: local`, no external client is constructed (unused `authzen`
+    /// blocks are reported via `WarpgateConfig::validate`).
+    /// In `mode: external`, validates the complete `authzen` configuration.
+    pub fn validate(&self) -> Result<(), crate::authzen::AuthorizationConfigError> {
+        crate::authzen::AuthzenSettings::from_authorization_config(self).map(|_| ())
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, JsonSchema)]
@@ -1176,18 +1180,27 @@ impl WarpgateConfig {
     }
 
     pub fn validate(&self) {
-        let Some(ext) = self.store.external_host.as_deref() else {
-            return;
-        };
-        let tip = "`external_host` takes a bare hostname - set the external port via the `http.external_port` instead.";
-        match self.external_host_name() {
-            None => emit_config_warning(format!(
-                "Your `external_host` config option is set to `{ext}`, which is not a hostname and will be ignored. {tip}"
-            )),
-            Some(host) if host != ext => emit_config_warning(format!(
-                "Your `external_host` config option is set to `{ext}` - only `{host}` will be used. {tip}"
-            )),
-            Some(_) => {}
+        if let Some(ext) = self.store.external_host.as_deref() {
+            let tip = "`external_host` takes a bare hostname - set the external port via the `http.external_port` instead.";
+            match self.external_host_name() {
+                None => emit_config_warning(format!(
+                    "Your `external_host` config option is set to `{ext}`, which is not a hostname and will be ignored. {tip}"
+                )),
+                Some(host) if host != ext => emit_config_warning(format!(
+                    "Your `external_host` config option is set to `{ext}` - only `{host}` will be used. {tip}"
+                )),
+                Some(_) => {}
+            }
+        }
+
+        if let Some(authz) = self.store.authorization.as_ref()
+            && authz.mode == AuthorizationMode::Local
+            && authz.authzen.is_some()
+        {
+            emit_config_warning(
+                "`authorization.authzen` is configured while `authorization.mode` is `local`; external AuthZEN authorization is inactive and `authorization.authzen` has no effect"
+                    .to_owned(),
+            );
         }
     }
 }

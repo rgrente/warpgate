@@ -2,7 +2,7 @@
   "openapi": "3.0.0",
   "info": {
     "title": "Warpgate HTTP proxy",
-    "version": "v0.32.0-102-gd51f67c7-modified"
+    "version": "v0.32.0-103-g32c01176-modified"
   },
   "servers": [
     {
@@ -1071,6 +1071,16 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -1109,6 +1119,16 @@
               "application/json; charset=utf-8": {
                 "schema": {
                   "$ref": "#/components/schemas/TicketRequestResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "type": "string"
                 }
               }
             }
@@ -1153,6 +1173,16 @@
               "application/json; charset=utf-8": {
                 "schema": {
                   "$ref": "#/components/schemas/ActivatedTicketModel"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "type": "string"
                 }
               }
             }
@@ -1210,6 +1240,16 @@
                 }
               }
             }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -1244,6 +1284,16 @@
         "responses": {
           "204": {
             "description": ""
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json; charset=utf-8": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
           },
           "404": {
             "description": ""
@@ -1945,6 +1995,14 @@
           }
         }
       },
+      "AuthorizationModeInfo": {
+        "type": "string",
+        "description": "Target authorization mode exposed to authenticated admins (`m2`).",
+        "enum": [
+          "local",
+          "external"
+        ]
+      },
       "BootstrapThemeColor": {
         "type": "string",
         "enum": [
@@ -2460,8 +2518,15 @@
             ]
           },
           "authorization_mode": {
-            "type": "string",
-            "description": "Target authorization mode (`local`, `hybrid`, `external`), exposed to\nauthenticated admins so the UI can reflect whether local access roles\nare active."
+            "description": "Target authorization mode (`local`, `external`), exposed to\nauthenticated admins so the UI can reflect whether local access roles\nare active.",
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/AuthorizationModeInfo"
+              },
+              {
+                "description": "Target authorization mode (`local`, `external`), exposed to\nauthenticated admins so the UI can reflect whether local access roles\nare active."
+              }
+            ]
           }
         }
       },

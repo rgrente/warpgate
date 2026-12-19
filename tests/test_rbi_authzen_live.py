@@ -64,26 +64,27 @@ def test_live_openfga_rbi_search_and_evaluation_gate(processes):
         extra_scopes=["groups"],
         roles_claim="groups",
     )
-    env = {
-        "WARPGATE_HTTP_AUTHZEN_REQUIRED": "true",
-        "WARPGATE_HTTP_AUTHZEN_ENDPOINT": live["AUTHZEN_LIVE_EVALUATION_ENDPOINT"],
-        "WARPGATE_HTTP_AUTHZEN_RESOURCE_SEARCH_ENDPOINT": live[
-            "AUTHZEN_LIVE_RESOURCE_SEARCH_ENDPOINT"
-        ],
-        "WARPGATE_HTTP_AUTHZEN_BEARER_TOKEN": live["AUTHZEN_LIVE_BEARER_TOKEN"],
+    authzen_cfg = {
+        "evaluation_endpoint": live["AUTHZEN_LIVE_EVALUATION_ENDPOINT"],
+        "resource_search_endpoint": live["AUTHZEN_LIVE_RESOURCE_SEARCH_ENDPOINT"],
+        "bearer_token": live["AUTHZEN_LIVE_BEARER_TOKEN"],
+        "allow_insecure_http": urlparse(live["AUTHZEN_LIVE_EVALUATION_ENDPOINT"]).scheme == "http",
     }
     if live["AUTHZEN_LIVE_MODEL_ID_HEADER"]:
-        env["WARPGATE_HTTP_AUTHZEN_MODEL_ID_HEADER"] = live[
-            "AUTHZEN_LIVE_MODEL_ID_HEADER"
-        ]
-        env["WARPGATE_HTTP_AUTHZEN_MODEL_ID"] = live["AUTHZEN_LIVE_MODEL_ID"]
-    if urlparse(live["AUTHZEN_LIVE_EVALUATION_ENDPOINT"]).scheme == "http":
-        env["WARPGATE_HTTP_AUTHZEN_ALLOW_INSECURE_HTTP"] = "true"
+        authzen_cfg["headers"] = {
+            live["AUTHZEN_LIVE_MODEL_ID_HEADER"]: live["AUTHZEN_LIVE_MODEL_ID"]
+        }
 
     wg = processes.start_wg(
         http_port=http_port,
-        config_patch={"sso_providers": [provider], "external_host": "127.0.0.1"},
-        env=env,
+        config_patch={
+            "sso_providers": [provider],
+            "external_host": "127.0.0.1",
+            "authorization": {
+                "mode": "external",
+                "authzen": authzen_cfg,
+            },
+        },
     )
     wait_port(wg.http_port, for_process=wg.process, recv=False)
     url = f"https://127.0.0.1:{wg.http_port}"
@@ -93,9 +94,7 @@ def test_live_openfga_rbi_search_and_evaluation_gate(processes):
     with admin_client(url) as api:
         users = [user for user in api.get_users() if user.username == "authzen-user"]
         assert len(users) == 1
-        role = api.create_role(sdk.RoleDataRequest(name=f"authzen-rbi-{uuid4()}"))
-        api.add_user_role(users[0].id, role.id)
-
+        # `mode: external` (m5): assign ZERO local roles — OpenFGA is the sole authority.
         allowed_id = _create_rbi_target(url, f"rbi-allowed-{uuid4()}")
         denied_id = _create_rbi_target(url, f"rbi-denied-{uuid4()}")
 
@@ -106,8 +105,6 @@ def test_live_openfga_rbi_search_and_evaluation_gate(processes):
             )
             assert cursor.rowcount == 1
             assert database.execute("PRAGMA foreign_key_check").fetchall() == []
-        api.add_target_role(str(live["target_id"]), role.id)
-        api.add_target_role(denied_id, role.id)
 
     # 1. Resource Search filters RemoteBrowser targets via OpenFGA
     listed = session.get(f"{url}/@warpgate/api/targets")

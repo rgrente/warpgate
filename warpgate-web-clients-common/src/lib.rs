@@ -34,6 +34,7 @@ use warpgate_common_http::auth::FullUserAuthorization;
 use warpgate_core::approvals::{
     Admission, GatedConnection, admit_target_session_with_revalidation,
 };
+use warpgate_core::authorization::AuthorizationProofSource;
 use warpgate_core::{
     AdmittedTarget, Services, SessionHandle, State, TargetAuthorization, UserSessionStateInit,
     WarpgateServerHandle,
@@ -463,11 +464,13 @@ pub type PostApprovalCheck =
     Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = bool> + Send>> + Send>;
 
 /// `connect` connects to target and relays until the backend is done
+#[allow(clippy::too_many_arguments)]
 pub async fn run_web_client_lifecycle<S, M, O, E, Fut>(
     session: &Arc<S>,
     registry: ClientManager<S>,
     services: &Services,
     authorization: TargetAuthorization<O>,
+    proof: Option<AuthorizationProofSource>,
     remote_address: Option<SocketAddr>,
     post_approval_check: PostApprovalCheck,
     connect: impl FnOnce(AdmittedTarget<O>) -> Fut,
@@ -483,7 +486,7 @@ pub async fn run_web_client_lifecycle<S, M, O, E, Fut>(
     // Cancellation drops the gate future, which withdraws the approval request.
     let admission = tokio::select! {
         () = cancel.cancelled() => None,
-        admission = admit(session, services, authorization, remote_address, post_approval_check) => Some(admission),
+        admission = admit(session, services, authorization, proof, remote_address, post_approval_check) => Some(admission),
     };
     let (reason, message) =
         resolve_admitted_lifecycle(session.id(), cancel, admission, connect).await;
@@ -562,6 +565,7 @@ async fn admit<M, O>(
     session: &WebSession<M>,
     services: &Services,
     authorization: TargetAuthorization<O>,
+    proof: Option<AuthorizationProofSource>,
     remote_address: Option<SocketAddr>,
     post_approval_check: PostApprovalCheck,
 ) -> Result<AdmissionOutcome<AdmittedTarget<O>>, WarpgateError>
@@ -577,11 +581,18 @@ where
             remote_ip: remote_address.map(|address| address.ip()),
             credentials: RememberApprovalBy::Nothing,
         },
+        proof,
         || async {
             session.set_phase(LiveSessionPhase::AwaitingApproval).await;
             Ok(())
         },
-        |_, _| async move { Ok(post_approval_check().await) },
+        |_, waited_for_approval| async move {
+            if waited_for_approval {
+                Ok(post_approval_check().await)
+            } else {
+                Ok(true)
+            }
+        },
     )
     .await
     .map(AdmissionOutcome::from)

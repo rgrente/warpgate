@@ -8,19 +8,18 @@ use serde::Deserialize;
 use tokio::sync::Mutex;
 use tracing::{Instrument, debug, info_span, warn};
 use warpgate_common::auth::AuthStateUserInfo;
-use warpgate_common::{Target, TargetHTTPOptions, WarpgateError};
+use warpgate_common::{Target, TargetHTTPOptions, TargetOptions, WarpgateError};
 use warpgate_common_http::auth::UnauthenticatedRequestContext;
 use warpgate_common_http::{
     AuthenticatedRequestContext, RequestAuthorization, SessionAuthorization, SessionKeepalive,
 };
-use warpgate_core::{
-    ConfigProvider, TargetAuthorization, TargetAuthorizationDecision, TargetSessionStart,
-    authorize_for_target,
-};
+use warpgate_core::authorization::AuthorizationProofSource;
+use warpgate_core::{ConfigProvider, TargetAuthorization, TargetSessionStart};
 
 use crate::approval_gate::resolve_admin_approval;
 use crate::client_cache::HttpClientCache;
 use crate::common::SessionExt;
+use crate::oidc_claims_provider::PoemHttpOidcClaimsProvider;
 use crate::proxy::{proxy_normal_request, proxy_websocket_request};
 use crate::session::SessionStore;
 
@@ -46,20 +45,20 @@ pub async fn catchall_endpoint(
     http_client_cache: Data<&HttpClientCache>,
     session_store: Data<&Arc<Mutex<SessionStore>>>,
 ) -> poem::Result<Response> {
-    let Some(RequestTarget {
-        authorization,
-        remember,
-    }) = get_target_for_request(req, &ctx).await?
-    else {
-        return Ok(target_select_redirect());
-    };
-
-    let Some(target_snapshot) = authorization.target().cloned() else {
-        return Ok(target_select_redirect());
+    let (authorization, proof, remember) = match get_target_for_request(req, session, &ctx).await? {
+        TargetSelection::Authorized {
+            authorization,
+            proof,
+            remember,
+        } => (authorization, proof, remember),
+        TargetSelection::None => return Ok(target_select_redirect()),
+        TargetSelection::Forbidden => {
+            return Err(poem::Error::from_status(poem::http::StatusCode::FORBIDDEN));
+        }
     };
 
     if remember {
-        session.set_target_name(target_snapshot.name.clone());
+        session.set_target_name(authorization.target().name.clone());
     }
 
     let RequestAuthorization::Session(_) = &ctx.auth else {
@@ -76,20 +75,6 @@ pub async fn catchall_endpoint(
             poem::Error::from_status(poem::http::StatusCode::INTERNAL_SERVER_ERROR)
         })?;
         (handle, close_rx)
-    };
-
-    // Evaluate AuthZEN before registering a target session or triggering an
-    // admin-approval wait so PDP-denied requests never create session records.
-    let proof = match crate::authzen_admission::evaluate_http(session, &ctx, &target_snapshot).await
-    {
-        crate::authzen_admission::WebClientAuthzenOutcome::Allowed(proof) => Some(proof),
-        crate::authzen_admission::WebClientAuthzenOutcome::Disabled => None,
-        crate::authzen_admission::WebClientAuthzenOutcome::Denied => {
-            return Err(poem::Error::from_status(poem::http::StatusCode::FORBIDDEN));
-        }
-    };
-    let Some(authorization) = authorization.into_authorized_with_proof(proof)? else {
-        return Err(poem::Error::from_status(poem::http::StatusCode::FORBIDDEN));
     };
 
     // start_target_session already sets/checks session user info
@@ -109,9 +94,8 @@ pub async fn catchall_endpoint(
         Ok(TargetSessionStart::Started(started)) => started,
         Err(error) => return Err(error.into()),
         Ok(TargetSessionStart::NeedsApproval(authorization)) => {
-            // Fail early, before we get to websocket — `resolve_admin_approval`
-            // revalidates target/RBAC + AuthZEN BEFORE registering `TargetSession`.
-            match resolve_admin_approval(req, session, &ctx, &handle, authorization).await? {
+            // Fail early, before we get to websocket
+            match resolve_admin_approval(req, &ctx, &handle, authorization, proof.as_ref()).await? {
                 Ok(started) => started,
                 Err(response) => return Ok(response),
             }
@@ -168,29 +152,27 @@ fn target_belongs_on_host(
     }
 }
 
-fn is_http_authorization(
-    authorization: TargetAuthorizationDecision,
-) -> Option<TargetAuthorizationDecision<TargetHTTPOptions>> {
-    match authorization.narrow() {
-        Ok(decision) if decision.target().is_some() => Some(decision),
-        _ => None,
-    }
-}
-
-struct RequestTarget {
-    authorization: TargetAuthorizationDecision<TargetHTTPOptions>,
-    /// Whether later requests that name no target should get this one. False
-    /// when something other than the user's choice fixes the target on every
-    /// request (its bound domain, or a ticket): remembering it would make the
-    /// main host proxy to it instead of showing the target list.
-    remember: bool,
+enum TargetSelection {
+    Authorized {
+        authorization: TargetAuthorization<TargetHTTPOptions>,
+        proof: Option<AuthorizationProofSource>,
+        /// Whether later requests that name no target should get this one. False
+        /// when something other than the user's choice fixes the target on every
+        /// request (its bound domain, or a ticket): remembering it would make the
+        /// main host proxy to it instead of showing the target list.
+        remember: bool,
+    },
+    None,
+    Forbidden,
 }
 
 async fn get_target_for_request(
     req: &Request,
+    session: &Session,
     ctx: &AuthenticatedRequestContext,
-) -> poem::Result<Option<RequestTarget>> {
-    let config_provider = ctx.services().config_provider.as_ref();
+) -> poem::Result<TargetSelection> {
+    let services = ctx.services();
+    let config_provider = services.config_provider.as_ref();
 
     // A ticket is bound to one target row, and it was authorized against that row
     // when the session was established. Resolving by id keeps the request from
@@ -204,11 +186,28 @@ async fn get_target_for_request(
         ..
     }) = &ctx.auth
     {
-        let Some(target) = config_provider.get_target_by_id(*target_id).await? else {
-            return Ok(None);
+        let Some(authorization) = services
+            .authorizer
+            .authorize_ticket_session::<TargetHTTPOptions, _>(
+                config_provider,
+                AuthStateUserInfo {
+                    id: *user_id,
+                    username: username.clone(),
+                },
+                *target_id,
+                *ticket_id,
+                crate::common::PROTOCOL_NAME,
+            )
+            .await?
+        else {
+            return Ok(if services.authorizer.allows_ticket_access() {
+                TargetSelection::None
+            } else {
+                TargetSelection::Forbidden
+            });
         };
 
-        if target.id != *target_id {
+        if authorization.target().id != *target_id {
             return Err(WarpgateError::InconsistentState(
                 "ticket session target does not match the ticket's target".into(),
             )
@@ -216,37 +215,34 @@ async fn get_target_for_request(
         }
 
         let request_host = ctx.trusted_hostname(req);
-        let host_owner = match (&request_host, bound_host(&target)) {
+        let host_owner = match (&request_host, bound_host(authorization.target())) {
             (Some(host), None) => config_provider.get_target_by_hostname(host).await?,
             _ => None,
         };
-        if !target_belongs_on_host(&target, request_host.as_deref(), host_owner.as_ref()) {
-            debug!(target=%target.name, host=?request_host, "Ticket target refused on this host");
-            return Ok(None);
+        if !target_belongs_on_host(
+            authorization.target(),
+            request_host.as_deref(),
+            host_owner.as_ref(),
+        ) {
+            debug!(
+                target=%authorization.target().name,
+                host=?request_host,
+                "Ticket target refused on this host"
+            );
+            return Ok(TargetSelection::None);
         }
 
-        return Ok(is_http_authorization(
-            TargetAuthorizationDecision::Authorized(TargetAuthorization::new(
-                AuthStateUserInfo {
-                    id: *user_id,
-                    username: username.clone(),
-                },
-                target,
-                crate::common::PROTOCOL_NAME,
-                *ticket_id,
-            )),
-        )
-        .map(|authorization| RequestTarget {
+        return Ok(TargetSelection::Authorized {
             authorization,
+            proof: None,
             remember: false,
-        }));
+        });
     }
 
     let RequestAuthorization::Session(SessionAuthorization::User { .. }) = &ctx.auth else {
-        return Ok(None);
+        return Ok(TargetSelection::None);
     };
 
-    let session = <&Session>::from_request_without_body(req).await?;
     let params: QueryParams = req.params()?;
 
     let request_host = ctx.trusted_hostname(req);
@@ -295,11 +291,15 @@ async fn get_target_for_request(
         // Reached only for a `SessionAuthorization::User` (ticket sessions are
         // handled separately above), so the session is the prior-auth evidence.
         let Some(full) = ctx.auth.as_full_user() else {
-            return Ok(None);
+            return Ok(TargetSelection::None);
         };
         let identity = full.identity(crate::common::PROTOCOL_NAME);
 
         let target = target.filter(|target| {
+            let is_http = matches!(target.options, TargetOptions::Http(_));
+            if !is_http {
+                return false;
+            }
             let belongs =
                 target_belongs_on_host(target, request_host.as_deref(), host_owner.as_ref());
             if !belongs {
@@ -308,15 +308,23 @@ async fn get_target_for_request(
             belongs
         });
 
-        if let Some(target) = target
-            && let Some(authorization) = is_http_authorization(
-                authorize_for_target(config_provider, &identity, target).await?,
-            )
-        {
-            return Ok(Some(RequestTarget {
-                authorization,
-                remember,
-            }));
+        if let Some(target) = target {
+            let proof = PoemHttpOidcClaimsProvider::proof_source(session, &ctx.auth);
+            if let Some(authorization) = services
+                .authorizer
+                .authorize_target(&services.db, config_provider, &identity, target, &proof)
+                .await?
+                && let Ok(authorization) = authorization.narrow::<TargetHTTPOptions>()
+            {
+                return Ok(TargetSelection::Authorized {
+                    authorization,
+                    proof: Some(proof),
+                    remember,
+                });
+            }
+            if services.authorizer.is_external() {
+                return Ok(TargetSelection::Forbidden);
+            }
         }
     }
 
@@ -326,7 +334,7 @@ async fn get_target_for_request(
         );
     }
 
-    Ok(None)
+    Ok(TargetSelection::None)
 }
 
 #[cfg(test)]

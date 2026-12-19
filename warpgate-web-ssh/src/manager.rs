@@ -6,6 +6,7 @@ use tokio::sync::mpsc::Receiver;
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, error, info_span, warn};
 use warpgate_common::{TargetSSHOptions, UserFacingReason, UserSessionId, WarpgateError};
+use warpgate_core::authorization::AuthorizationProofSource;
 use warpgate_core::{Services, TargetAuthorization};
 use warpgate_db_entities::Parameters;
 use warpgate_db_entities::Parameters::SshHostKeyVerificationMode;
@@ -42,6 +43,7 @@ impl WebSshClientManager {
         &self,
         services: &Services,
         authorization: TargetAuthorization,
+        proof: Option<AuthorizationProofSource>,
         remote_address: Option<SocketAddr>,
         post_approval_check: PostApprovalCheck,
     ) -> Result<UserSessionId, WarpgateError> {
@@ -93,6 +95,7 @@ impl WebSshClientManager {
             run_session(
                 session,
                 authorization,
+                proof,
                 remote_address,
                 post_approval_check,
                 event_rx,
@@ -108,9 +111,11 @@ impl WebSshClientManager {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_session(
     session: Arc<WebSshSession>,
     authorization: TargetAuthorization<TargetSSHOptions>,
+    proof: Option<AuthorizationProofSource>,
     remote_address: Option<SocketAddr>,
     post_approval_check: PostApprovalCheck,
     mut event_rx: Receiver<RCEvent>,
@@ -122,6 +127,7 @@ async fn run_session(
         registry,
         &services,
         authorization,
+        proof,
         remote_address,
         post_approval_check,
         |admitted| async {

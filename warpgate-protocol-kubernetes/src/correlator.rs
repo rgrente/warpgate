@@ -13,10 +13,8 @@ use warpgate_common::{
     UserSessionId, WarpgateError,
 };
 use warpgate_common_http::logging::get_client_ip;
-use warpgate_core::approvals::{
-    Admission, GatedConnection, ProtocolAuthzenOutcome, admit_target_session_with_revalidation,
-    evaluate_protocol_authzen,
-};
+use warpgate_core::approvals::{Admission, GatedConnection, admit_target_session};
+use warpgate_core::authorization::AuthorizationProofSource;
 use warpgate_core::recordings::SessionRecordings;
 use warpgate_core::{
     AdmittedTarget, AuthStateStore, Services, State, TargetAuthorization, TargetSessionStart,
@@ -270,25 +268,25 @@ pub struct RequestCorrelator {
 async fn recheck_kubernetes_authzen(
     joined: &CorrelatedSession,
     target: &Target,
-    user_id: UserId,
+    user_info: &AuthStateUserInfo,
     services: &Services,
 ) -> poem::Result<()> {
     let session_id = joined.0.lock().await.user_session_id();
-    match warpgate_core::approvals::evaluate_protocol_authzen(
-        &services.db,
-        session_id,
-        &target.name,
-        target.id,
-        warpgate_common::Protocol::Kubernetes,
-        user_id,
-    )
-    .await
-    {
-        warpgate_core::approvals::ProtocolAuthzenOutcome::Disabled
-        | warpgate_core::approvals::ProtocolAuthzenOutcome::Allowed(_) => Ok(()),
-        warpgate_core::approvals::ProtocolAuthzenOutcome::Denied => {
-            Err(poem::Error::from_status(poem::http::StatusCode::FORBIDDEN))
-        }
+    let proof = AuthorizationProofSource::NativeTargetApproval { session_id };
+    let allowed = services
+        .authorizer
+        .recheck_active_session(
+            &services.db,
+            user_info,
+            target,
+            crate::PROTOCOL_NAME,
+            &proof,
+        )
+        .await?;
+    if allowed {
+        Ok(())
+    } else {
+        Err(poem::Error::from_status(poem::http::StatusCode::FORBIDDEN))
     }
 }
 
@@ -316,7 +314,7 @@ pub async fn correlated_authorization(
     let max_age = session_max_age(services).await;
 
     if let Some(joined) = local_session(correlator, &key, max_age, services).await? {
-        recheck_kubernetes_authzen(&joined, target, user_info.id, services).await?;
+        recheck_kubernetes_authzen(&joined, target, &user_info, services).await?;
         return Ok(joined);
     }
 
@@ -324,7 +322,7 @@ pub async fn correlated_authorization(
 
     for _ in 0..MAX_PASSES {
         if let Some(joined) = local_session(correlator, &key, max_age, services).await? {
-            recheck_kubernetes_authzen(&joined, target, user_info.id, services).await?;
+            recheck_kubernetes_authzen(&joined, target, &user_info, services).await?;
             return Ok(joined);
         }
 
@@ -587,10 +585,8 @@ async fn join_admitted(
                 authorize_kubernetes_join(&user, target, services).await?
             }
             KubernetesIdentity::Ticket(ticket) => {
-                if warpgate_core::approvals::protocol_authzen_active()
-                    || warpgate_common::authzen::deny_uncovered_protocols()
-                {
-                    warn!("Kubernetes ticket join refused while AuthZEN is active");
+                if !services.authorizer.allows_ticket_access() {
+                    warn!("Kubernetes ticket join refused: external authorization mode is active");
                     return Err(unauthorized());
                 }
                 ticket.join().narrow()?
@@ -644,8 +640,6 @@ async fn open_session(
     } = local;
     let session_id = handle.lock().await.user_session_id();
 
-    let user_id = identity.user_info().id;
-    let target_for_recheck = target.clone();
     let resolved = match identity {
         // Closing the session cancels a pending web approval.
         KubernetesIdentity::User { user, .. } => closed
@@ -656,10 +650,8 @@ async fn open_session(
             .unwrap_or_else(|| Err(unauthorized())),
         // Doesn't block, so closing is only checked around admission below.
         KubernetesIdentity::Ticket(ticket) => {
-            if warpgate_core::approvals::protocol_authzen_active()
-                || warpgate_common::authzen::deny_uncovered_protocols()
-            {
-                warn!("Kubernetes ticket open_session refused while AuthZEN is active");
+            if !services.authorizer.allows_ticket_access() {
+                warn!("Kubernetes ticket open_session refused: external authorization mode is active");
                 Err(unauthorized())
             } else {
                 ticket
@@ -673,49 +665,34 @@ async fn open_session(
     };
     match resolved {
         Ok(resolved) => {
+            let proof = resolved.ticket_id().is_none().then_some(
+                AuthorizationProofSource::NativeTargetApproval { session_id },
+            );
             // Closing the session also cancels an admin-approval wait.
             let admission = tokio::select! {
                 biased;
                 () = closed.cancelled() => Err(WarpgateError::UserSessionEnded),
-                admission = admit_kubernetes_session(request, services, &handle, resolved) => admission,
+                admission = Box::pin(admit_kubernetes_session(request, services, &handle, resolved, proof)) => admission,
             };
             let admission = match admission {
                 Ok(Admission::Admitted(admitted)) => {
-                    // Re-evaluate AuthZEN after admin-approval resolution so a
-                    // delayed approval cannot admit a target whose PDP decision
-                    // has since been revoked.
-                    match warpgate_core::approvals::evaluate_protocol_authzen(
-                        &services.db,
-                        session_id,
-                        &target_for_recheck.name,
-                        target_for_recheck.id,
-                        warpgate_common::Protocol::Kubernetes,
-                        user_id,
-                    )
-                    .await
-                    {
-                        warpgate_core::approvals::ProtocolAuthzenOutcome::Allowed(_)
-                        | warpgate_core::approvals::ProtocolAuthzenOutcome::Disabled => {
-                            KubernetesSession::admit(&services.db, db_key, session_id, admitted.id())
-                                .await
-                                .map(|()| admitted)
-                        }
-                        warpgate_core::approvals::ProtocolAuthzenOutcome::Denied => {
-                            handle.lock().await.confirm();
-                            correlator
-                                .lock()
-                                .await
-                                .refusals
-                                .insert(key.clone(), Instant::now());
-                            Err(WarpgateError::SessionNotApproved)
-                        }
-                    }
+                    KubernetesSession::admit(&services.db, db_key, session_id, admitted.id())
+                        .await
+                        .map(|()| admitted)
                 }
-                Ok(Admission::Refused | Admission::Denied) => {
+                Ok(Admission::Refused) => {
                     // End the session instead of discarding it: waiters on other
                     // nodes read an ended session as refused, but a deleted one
                     // as abandoned, and would ask again.
                     handle.lock().await.confirm();
+                    correlator
+                        .lock()
+                        .await
+                        .refusals
+                        .insert(key.clone(), Instant::now());
+                    Err(WarpgateError::SessionNotApproved)
+                }
+                Ok(Admission::Denied) => {
                     correlator
                         .lock()
                         .await
@@ -755,16 +732,16 @@ async fn open_session(
     }
 }
 
-/// Start the target session, waiting for approval if needed, and revalidating
-/// target/identity/RBAC + AuthZEN before registering the `TargetSession`.
+/// Start the target session, waiting for approval if needed and revalidating
+/// via `services.authorizer` on delayed admin approval (`M2`, `I1`–`I5`).
 async fn admit_kubernetes_session(
     request: &Request,
     services: &Services,
     handle: &Arc<Mutex<WarpgateServerHandle>>,
     resolved: TargetAuthorization<TargetKubernetesOptions>,
+    proof: Option<AuthorizationProofSource>,
 ) -> Result<Admission<TargetKubernetesOptions>, WarpgateError> {
-    let session_id = handle.lock().await.user_session_id();
-    admit_target_session_with_revalidation(
+    admit_target_session(
         services,
         handle,
         resolved,
@@ -775,29 +752,8 @@ async fn admit_kubernetes_session(
             // k8s has no AuthState
             credentials: RememberApprovalBy::Nothing,
         },
+        proof,
         || async { Ok(()) },
-        |approved, waited| {
-            let target_name = approved.target().name.clone();
-            let target_id = approved.target().id;
-            let user_id = approved.user_info().id;
-            async move {
-                if !waited {
-                    return Ok(true);
-                }
-                Ok(!matches!(
-                    evaluate_protocol_authzen(
-                        &services.db,
-                        session_id,
-                        &target_name,
-                        target_id,
-                        warpgate_common::Protocol::Kubernetes,
-                        user_id,
-                    )
-                    .await,
-                    ProtocolAuthzenOutcome::Denied
-                ))
-            }
-        },
     )
     .await
 }

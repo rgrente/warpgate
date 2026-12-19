@@ -28,7 +28,7 @@ from .conftest import ProcessManager
 from .test_http_authzen import _oidc_user
 from .test_http_user_auth_oidc import _do_oidc_login, _make_sso_provider_config
 from .test_ssh_proto import common_args, setup_user_and_target
-from .util import alloc_port, wait_port
+from .util import alloc_port, open_wg_sqlite_db, wait_port
 
 
 class _PdpState:
@@ -126,19 +126,21 @@ def _counting_tcp_relay(upstream_port):
         thread.join(timeout=5)
 
 
-def _authzen_env(pdp_port, *, resource_search=False):
-    env = {
-        "WARPGATE_SSH_AUTHZEN_ENDPOINT": (
-            f"http://127.0.0.1:{pdp_port}/access/v1/evaluation"
-        ),
-        "WARPGATE_SSH_AUTHZEN_BEARER_TOKEN": "test-token",
-        "WARPGATE_SSH_AUTHZEN_ALLOW_INSECURE_HTTP": "true",
+def _authzen_config(pdp_port, *, native_approval_ttl_seconds=600):
+    return {
+        "mode": "external",
+        "authzen": {
+            "evaluation_endpoint": (
+                f"http://127.0.0.1:{pdp_port}/access/v1/evaluation"
+            ),
+            "resource_search_endpoint": (
+                f"http://127.0.0.1:{pdp_port}/access/v1/search/resource"
+            ),
+            "bearer_token": "test-token",
+            "allow_insecure_http": True,
+            "native_approval_ttl_seconds": native_approval_ttl_seconds,
+        },
     }
-    if resource_search:
-        env["WARPGATE_SSH_AUTHZEN_RESOURCE_SEARCH_ENDPOINT"] = (
-            f"http://127.0.0.1:{pdp_port}/access/v1/search/resource"
-        )
-    return env
 
 
 def _ssh(processes, wg, selector, timeout, *, password=None):
@@ -156,8 +158,8 @@ def _ssh(processes, wg, selector, timeout, *, password=None):
     return client.returncode, stdout, stderr
 
 
-def _start_password_fixture(processes, wg_c_ed25519_pubkey, env):
-    wg = processes.start_wg(env=env)
+def _start_password_fixture(processes, wg_c_ed25519_pubkey, config_patch=None):
+    wg = processes.start_wg(config_patch=config_patch)
     wait_port(wg.http_port, for_process=wg.process, recv=False)
     wait_port(wg.ssh_port, for_process=wg.process)
     user, target = setup_user_and_target(processes, wg, wg_c_ed25519_pubkey)
@@ -167,7 +169,7 @@ def _start_password_fixture(processes, wg_c_ed25519_pubkey, env):
 def test_unset_configuration_preserves_native_ssh_default(
     processes: ProcessManager, wg_c_ed25519_pubkey: Path, timeout
 ):
-    wg, user, target = _start_password_fixture(processes, wg_c_ed25519_pubkey, {})
+    wg, user, target = _start_password_fixture(processes, wg_c_ed25519_pubkey)
 
     code, stdout, _ = _ssh(
         processes, wg, f"{user.username}:{target.name}", timeout, password="123"
@@ -178,27 +180,47 @@ def test_unset_configuration_preserves_native_ssh_default(
 
 
 @pytest.mark.parametrize(
-    "env",
+    "bad_authz",
     [
-        {"WARPGATE_SSH_AUTHZEN_REQUIRED": "true"},
-        {"WARPGATE_SSH_AUTHZEN_REQUIRED": ""},
+        {"mode": "hybrid"},
+        {"mode": "external"},
         {
-            "WARPGATE_SSH_AUTHZEN_ENDPOINT": "",
-            "WARPGATE_SSH_AUTHZEN_BEARER_TOKEN": "",
+            "mode": "external",
+            "authzen": {
+                "evaluation_endpoint": "http://127.0.0.1:8080/access/v1/evaluation",
+                "bearer_token": "test-token",
+                "allow_insecure_http": True,
+            },
+        },
+        {
+            "mode": "external",
+            "authzen": {
+                "evaluation_endpoint": "http://127.0.0.1:8080/access/v1/evaluation",
+                "resource_search_endpoint": "http://127.0.0.1:8080/access/v1/search/resource",
+                "bearer_token": "",
+                "allow_insecure_http": True,
+            },
         },
     ],
-    ids=["required-without-config", "empty-required", "empty-endpoint-and-token"],
+    ids=[
+        "removed-hybrid-mode",
+        "external-without-authzen",
+        "missing-listing-endpoint",
+        "empty-bearer-token",
+    ],
 )
-def test_missing_or_empty_configuration_fails_closed(
-    processes: ProcessManager, wg_c_ed25519_pubkey: Path, timeout, env
+def test_invalid_authorization_configuration_fails_closed_at_startup(
+    processes: ProcessManager, bad_authz
 ):
-    wg, user, target = _start_password_fixture(processes, wg_c_ed25519_pubkey, env)
-
-    code, _, _ = _ssh(
-        processes, wg, f"{user.username}:{target.name}", timeout, password="123"
+    wg = processes.start_wg(
+        args=["check"],
+        config_patch={"authorization": bad_authz},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
     )
-
-    assert code != 0
+    _, stderr = wg.process.communicate(timeout=30)
+    assert wg.process.returncode != 0
+    assert stderr
 
 
 @pytest.mark.parametrize("authzen_enabled", [False, True], ids=["disabled-control", "enabled"])
@@ -209,7 +231,7 @@ def test_ticket_is_usable_only_when_authzen_is_disabled(
         wg, user, target = _start_password_fixture(
             processes,
             wg_c_ed25519_pubkey,
-            _authzen_env(pdp_port) if authzen_enabled else {},
+            {"authorization": _authzen_config(pdp_port)} if authzen_enabled else None,
         )
         url = f"https://localhost:{wg.http_port}"
         with admin_client(url) as api:
@@ -321,15 +343,25 @@ def _wait_for_new_ssh_session_id(url, username, previous_ids, timeout=10):
 
 def _assert_authzen_audit(url, *, decision=None, operational_reason=None):
     events = _audit_events(url)
-    decisions = [e for e in events if e.get("_type") == "SshAuthzenDecision1"]
+    decisions = [
+        e
+        for e in events
+        if e.get("_type") == "TargetAuthorizationDecision1"
+        and e.get("mode") == "external"
+        and e.get("protocol") == "ssh"
+    ]
     failures = [
-        e for e in events if e.get("_type") == "SshAuthzenOperationalFailure1"
+        e
+        for e in events
+        if e.get("_type") == "TargetAuthorizationOperationalFailure1"
+        and e.get("mode") == "external"
+        and e.get("protocol") == "ssh"
     ]
     if decision is not None:
-        assert any(e.get("decision") == decision for e in decisions)
+        assert any(e.get("decision") == decision for e in decisions), events
         assert failures == []
     else:
-        assert any(e.get("reason") == operational_reason for e in failures)
+        assert any(e.get("reason") == operational_reason for e in failures), events
         assert not any(e.get("decision") == "denied" for e in decisions)
 
 
@@ -373,8 +405,8 @@ def _wait_for_menu_entry(output, target_name, timeout):
 
 @pytest.mark.parametrize(
     "authzen_mode",
-    ["disabled", "enabled", "malformed"],
-    ids=["disabled-control", "enabled", "malformed"],
+    ["disabled", "enabled"],
+    ids=["local-control", "external"],
 )
 def test_browser_ssh_is_refused_when_authzen_is_not_disabled(
     processes: ProcessManager,
@@ -382,15 +414,14 @@ def test_browser_ssh_is_refused_when_authzen_is_not_disabled(
     timeout,
     authzen_mode,
 ):
-    """The web-SSH API must not bypass native SSH AuthZEN admission."""
+    """A password-only browser session must be refused in external authorization mode."""
     with _mock_pdp() as (pdp, pdp_port):
-        env = {
-            "disabled": {},
-            "enabled": _authzen_env(pdp_port),
-            # A partial configuration is still treated as enabled and fails closed.
-            "malformed": {"WARPGATE_SSH_AUTHZEN_REQUIRED": "true"},
-        }[authzen_mode]
-        wg = processes.start_wg(env=env)
+        config_patch = (
+            {"authorization": _authzen_config(pdp_port)}
+            if authzen_mode == "enabled"
+            else None
+        )
+        wg = processes.start_wg(config_patch=config_patch)
         wait_port(wg.http_port, for_process=wg.process, recv=False)
         url = f"https://localhost:{wg.http_port}"
 
@@ -479,14 +510,12 @@ def test_untargeted_menu_search_and_selection_evaluation(
     )
 
     with _mock_pdp() as (pdp, pdp_port):
+        config_patch = {"sso_providers": [provider], "external_host": "127.0.0.1"}
+        if authzen_enabled:
+            config_patch["authorization"] = _authzen_config(pdp_port)
         wg = processes.start_wg(
             http_port=http_port,
-            config_patch={"sso_providers": [provider], "external_host": "127.0.0.1"},
-            env=(
-                _authzen_env(pdp_port, resource_search=True)
-                if authzen_enabled
-                else {}
-            ),
+            config_patch=config_patch,
         )
         wait_port(wg.http_port, for_process=wg.process, recv=False)
         wait_port(wg.ssh_port, for_process=wg.process)
@@ -606,7 +635,7 @@ def test_untargeted_menu_search_and_selection_evaluation(
             assert [path for path, _, _ in requests] == [
                 "/access/v1/search/resource",
                 "/access/v1/evaluation",
-            ] + (["/access/v1/evaluation"] if evaluation_decision else [])
+            ]
             assert all(authorization == "Bearer test-token" for _, _, authorization in requests)
             search, *evaluations = [body for _, body, _ in requests]
             subject = {
@@ -658,8 +687,11 @@ def test_native_menu_cannot_select_target_excluded_by_pdp_search(
     with _mock_pdp() as (pdp, pdp_port):
         wg = processes.start_wg(
             http_port=http_port,
-            config_patch={"sso_providers": [provider], "external_host": "127.0.0.1"},
-            env=_authzen_env(pdp_port, resource_search=True),
+            config_patch={
+                "sso_providers": [provider],
+                "external_host": "127.0.0.1",
+                "authorization": _authzen_config(pdp_port),
+            },
         )
         wait_port(wg.http_port, for_process=wg.process, recv=False)
         wait_port(wg.ssh_port, for_process=wg.process)
@@ -766,11 +798,16 @@ def test_native_menu_cannot_select_target_excluded_by_pdp_search(
         ]
 
 
-@pytest.mark.parametrize("revocation", ["local", "pdp"])
+@pytest.mark.parametrize(
+    ("authz_mode", "revocation"),
+    [("local", "local"), ("external", "pdp")],
+    ids=["local-role-revoked", "external-pdp-revoked"],
+)
 def test_menu_jit_rechecks_local_and_authzen_before_backend_dial(
     processes: ProcessManager,
     wg_c_ed25519_pubkey: Path,
     timeout,
+    authz_mode,
     revocation,
 ):
     """Revocation during the JIT wait must win over the admin's approval."""
@@ -789,10 +826,12 @@ def test_menu_jit_rechecks_local_and_authzen_before_backend_dial(
     )
 
     with _mock_pdp() as (pdp, pdp_port):
+        config_patch = {"sso_providers": [provider], "external_host": "127.0.0.1"}
+        if authz_mode == "external":
+            config_patch["authorization"] = _authzen_config(pdp_port)
         wg = processes.start_wg(
             http_port=http_port,
-            config_patch={"sso_providers": [provider], "external_host": "127.0.0.1"},
-            env=_authzen_env(pdp_port, resource_search=True),
+            config_patch=config_patch,
         )
         wait_port(wg.http_port, for_process=wg.process, recv=False)
         wait_port(wg.ssh_port, for_process=wg.process)
@@ -874,15 +913,27 @@ def test_menu_jit_rechecks_local_and_authzen_before_backend_dial(
                     pending = wait_for_pending_approval(api, target.name, user.username)
                     if revocation == "local":
                         api.delete_target_role(target.id, role.id)
+                        # Role revocation may already cancel the pending approval
+                        # request asynchronously; if it is still pending, approving
+                        # it must still fail Revalidate-Before-Register.
+                        try:
+                            api.approve_session(
+                                pending.id,
+                                sdk.ApproveSessionRequest(
+                                    scope=sdk.ApprovalScope.ONCE, target=pending.target
+                                ),
+                            )
+                        except sdk.exceptions.NotFoundException:
+                            pass
                     else:
                         with pdp.lock:
                             pdp.decision = False
-                    api.approve_session(
-                        pending.id,
-                        sdk.ApproveSessionRequest(
-                            scope=sdk.ApprovalScope.ONCE, target=pending.target
-                        ),
-                    )
+                        api.approve_session(
+                            pending.id,
+                            sdk.ApproveSessionRequest(
+                                scope=sdk.ApprovalScope.ONCE, target=pending.target
+                            ),
+                        )
 
                 client.wait(timeout=timeout)
                 reader.join(timeout=timeout)
@@ -907,17 +958,19 @@ def test_menu_jit_rechecks_local_and_authzen_before_backend_dial(
                 f"backend_dials={backend_dials}, pdp_requests={pdp_requests!r}"
             )
             assert backend_dials == 0, evidence
-            assert len(evaluations) == (1 if revocation == "local" else 2), evidence
+            assert len(evaluations) == (0 if authz_mode == "local" else 2), evidence
 
 
-def test_disabled_authzen_menu_preserves_admitted_target_during_jit_update(
+def test_local_mode_menu_denies_mutated_or_revoked_target_during_jit_wait(
     processes: ProcessManager,
     wg_c_ed25519_pubkey: Path,
     timeout,
 ):
-    """Disabled AuthZEN retains the capability admitted before JIT approval."""
+    """Revalidate-Before-Register (MEA-38 I1..I3): mutating target options or
+    revoking local roles during JIT admin approval wait in `mode: local` must
+    deny the connection before dialing either backend."""
     http_port = alloc_port()
-    wg = processes.start_wg(http_port=http_port, env={})
+    wg = processes.start_wg(http_port=http_port)
     wait_port(wg.http_port, for_process=wg.process, recv=False)
     wait_port(wg.ssh_port, for_process=wg.process)
     url = f"https://127.0.0.1:{wg.http_port}"
@@ -988,14 +1041,18 @@ def test_disabled_authzen_menu_preserves_admitted_target_during_jit_update(
                         options=sdk.TargetOptions(options),
                     ),
                 )
-                api.approve_session(
-                    pending.id,
-                    sdk.ApproveSessionRequest(
-                        scope=sdk.ApprovalScope.ONCE, target=pending.target
-                    ),
-                )
+                # Role revocation may already cancel the pending approval request;
+                # if still pending, approving it must still fail Revalidate-Before-Register.
+                try:
+                    api.approve_session(
+                        pending.id,
+                        sdk.ApproveSessionRequest(
+                            scope=sdk.ApprovalScope.ONCE, target=pending.target
+                        ),
+                    )
+                except sdk.exceptions.NotFoundException:
+                    pass
 
-            client.stdin.write(b"echo disabled-baseline-ok\nexit\n")
             client.stdin.close()
             client.wait(timeout=timeout)
             reader.join(timeout=timeout)
@@ -1012,12 +1069,9 @@ def test_disabled_authzen_menu_preserves_admitted_target_during_jit_update(
             f"returncode={client.returncode}, stdout={bytes(output)!r}, "
             f"stderr={client_stderr!r}, "
             f"admitted_backend_dials={admitted_backend_dials}, "
-            f"refreshed_backend_dials={refreshed_backend_dials}, "
-            f"admitted_backend_port={admitted_backend_port}, "
-            f"updated_backend_port={updated_backend_port}"
+            f"refreshed_backend_dials={refreshed_backend_dials}"
         )
-        assert b"disabled-baseline-ok" in output, evidence
-        assert refreshed_backend_dials == 1, evidence
+        assert refreshed_backend_dials == 0, evidence
         assert admitted_backend_dials == 0, evidence
 
 
@@ -1057,8 +1111,11 @@ def test_ssh_authzen_rechecks_fresh_approval_and_rejects_cached_approval(
     with _mock_pdp() as (pdp, pdp_port):
         wg = processes.start_wg(
             http_port=http_port,
-            config_patch={"sso_providers": [provider], "external_host": "127.0.0.1"},
-            env=_authzen_env(pdp_port),
+            config_patch={
+                "sso_providers": [provider],
+                "external_host": "127.0.0.1",
+                "authorization": _authzen_config(pdp_port),
+            },
         )
         wait_port(wg.http_port, for_process=wg.process, recv=False)
         wait_port(wg.ssh_port, for_process=wg.process)
@@ -1072,20 +1129,11 @@ def test_ssh_authzen_rechecks_fresh_approval_and_rejects_cached_approval(
         wait_port(backend_port)
         with _counting_tcp_relay(backend_port) as backend:
             with admin_client(url) as api:
-                # Remembered web approvals are disabled by default.  Enable the
-                # grace window explicitly so the Target-scoped first decision
-                # can match the second approval-only login.  Both attempts use
-                # the same empty stored-credential set and IPv4 loopback below,
-                # matching every component of WebApprovalMatchKey.
                 api.update_parameters(
                     sdk.ParameterUpdate(web_approval_grace_period_seconds=300)
                 )
                 assert api.get_parameters().web_approval_grace_period_seconds == 300
                 user = next(u for u in api.get_users() if u.username == "authzen-user")
-                role = api.create_role(
-                    sdk.RoleDataRequest(name=f"authzen-ssh-{uuid4()}")
-                )
-                api.add_user_role(user.id, role.id)
                 api.update_user(
                     user.id,
                     sdk.UserDataRequest(
@@ -1117,7 +1165,6 @@ def test_ssh_authzen_rechecks_fresh_approval_and_rejects_cached_approval(
                         ),
                     )
                 )
-                api.add_target_role(target.id, role.id)
 
             stream = create_connection(
                 url.replace("https:", "wss:")
@@ -1137,12 +1184,14 @@ def test_ssh_authzen_rechecks_fresh_approval_and_rejects_cached_approval(
                     "/dev/null",
                     "-o",
                     "PreferredAuthentications=keyboard-interactive",
+                    "-o",
+                    "NumberOfPasswordPrompts=1",
                     "ls",
                     "/bin/sh",
                     stderr=subprocess.PIPE,
                 )
 
-            def connect_with_fresh_approval(scope="Once"):
+            def connect_with_fresh_approval(scope="Once", expect_accept=True):
                 previous_session_ids = _ssh_session_ids(url, user.username)
                 client = start_connection()
                 auth_request_id = stream.recv()
@@ -1159,15 +1208,31 @@ def test_ssh_authzen_rechecks_fresh_approval_and_rejects_cached_approval(
                 approved.raise_for_status()
                 client.stdin.write(b"\r\n")
                 stdout, stderr = client.communicate(timeout=timeout)
-                session_id = _wait_for_new_ssh_session_id(
-                    url, user.username, previous_session_ids, timeout
+                if expect_accept:
+                    session_id = _wait_for_new_ssh_session_id(
+                        url, user.username, previous_session_ids, timeout
+                    )
+                    assert session_id == str(state_body["id"])
+                else:
+                    session_id = str(state_body["id"])
+                return session_id, client.returncode, stdout, stderr
+
+            def connect_with_remembered_approval(expect_accept=True):
+                previous_session_ids = _ssh_session_ids(url, user.username)
+                client = start_connection()
+                stdout, stderr = client.communicate(timeout=timeout)
+                session_id = (
+                    _wait_for_new_ssh_session_id(
+                        url, user.username, previous_session_ids, timeout
+                    )
+                    if expect_accept
+                    else None
                 )
-                assert session_id == str(state_body["id"])
                 return session_id, client.returncode, stdout, stderr
 
             try:
                 first_session_id, first_code, first_stdout, _ = (
-                    connect_with_fresh_approval(first_scope)
+                    connect_with_fresh_approval(first_scope, expect_accept=True)
                 )
                 assert first_code == 0
                 assert first_stdout == b"/bin/sh\n"
@@ -1178,16 +1243,31 @@ def test_ssh_authzen_rechecks_fresh_approval_and_rejects_cached_approval(
                     pdp.status = second_status
                     pdp.decision = second_decision
 
-                # Required AuthZEN must request fresh approval even when a prior
-                # target-scoped approval would normally match the cache.
-                second_session_id, second_code, _, _ = connect_with_fresh_approval()
-                assert (second_code == 0) == (second_status == 200 and second_decision)
-                assert second_session_id != first_session_id
+                expect_second_accept = second_status == 200 and second_decision
+                # Within `min(web_approval_grace_period_seconds, native_approval_ttl_seconds)`,
+                # a remembered Target-scoped approval reuses the verified OIDC claims
+                # without prompting in the browser, while STILL re-evaluating the PDP
+                # before dialing the backend.
+                if uses_cached_approval:
+                    second_session_id, second_code, second_stdout, _ = (
+                        connect_with_remembered_approval(
+                            expect_accept=expect_second_accept
+                        )
+                    )
+                    if expect_second_accept:
+                        assert second_stdout == b"/bin/sh\n"
+                else:
+                    second_session_id, second_code, _, _ = connect_with_fresh_approval(
+                        expect_accept=expect_second_accept
+                    )
+                assert (second_code == 0) == expect_second_accept
+                if second_session_id is not None:
+                    assert second_session_id != first_session_id
             finally:
                 stream.close()
 
             with backend.count_lock:
-                assert backend.connection_count == (2 if second_status == 200 and second_decision else 1)
+                assert backend.connection_count == (2 if expect_second_accept else 1)
 
             with admin_client(url) as api:
                 ssh_sessions = [
@@ -1195,8 +1275,11 @@ def test_ssh_authzen_rechecks_fresh_approval_and_rejects_cached_approval(
                     for session in api.get_sessions(username=user.username).items
                     if session.protocol == "SSH"
                 ]
-            assert len(ssh_sessions) == 2
-            assert len({session.id for session in ssh_sessions}) == 2
+            # AuthZEN denies unauthorized SSH logins at auth time before `commit_login`
+            # binds `username` to the session, so only accepted logins appear here.
+            expected_sessions = 2 if expect_second_accept else 1
+            assert len(ssh_sessions) == expected_sessions
+            assert len({session.id for session in ssh_sessions}) == expected_sessions
 
         expected_request = (
             "/access/v1/evaluation",
@@ -1233,3 +1316,144 @@ def test_ssh_authzen_rechecks_fresh_approval_and_rejects_cached_approval(
             _assert_authzen_audit(url, decision="denied")
         else:
             _assert_authzen_audit(url, operational_reason="policy evaluation failed")
+
+
+def test_ssh_authzen_prompts_fresh_approval_when_native_ttl_expires_before_grace(
+    processes: ProcessManager,
+    wg_c_ed25519_pubkey: Path,
+    timeout,
+):
+    """M3: when `web_approval_grace_period_seconds` exceeds `native_approval_ttl_seconds`
+    and the prior approval is older than `native_approval_ttl_seconds`, Warpgate must NOT
+    bypass into a PDP denial lockout — it must prompt for a fresh browser web approval."""
+    http_port = alloc_port()
+    oidc_port = processes.start_oidc_server(
+        http_port,
+        extra_scopes=["groups"],
+        extra_identity_resources=[{"Name": "groups", "ClaimTypes": ["groups"]}],
+        users_override=_oidc_user(["ops"]),
+    )
+    provider = _make_sso_provider_config(
+        oidc_port,
+        auto_create_users=True,
+        extra_scopes=["groups"],
+        roles_claim="groups",
+    )
+
+    with _mock_pdp() as (pdp, pdp_port):
+        wg = processes.start_wg(
+            http_port=http_port,
+            config_patch={
+                "sso_providers": [provider],
+                "external_host": "127.0.0.1",
+                "authorization": _authzen_config(
+                    pdp_port, native_approval_ttl_seconds=60
+                ),
+            },
+        )
+        wait_port(wg.http_port, for_process=wg.process, recv=False)
+        wait_port(wg.ssh_port, for_process=wg.process)
+        url = f"https://127.0.0.1:{wg.http_port}"
+        browser, response = _do_oidc_login(url, oidc_port)
+        assert response.status_code // 100 == 3
+
+        backend_port = processes.start_ssh_server(
+            trusted_keys=[wg_c_ed25519_pubkey.read_text()]
+        )
+        wait_port(backend_port)
+        with _counting_tcp_relay(backend_port) as backend:
+            with admin_client(url) as api:
+                api.update_parameters(
+                    sdk.ParameterUpdate(web_approval_grace_period_seconds=300)
+                )
+                user = next(u for u in api.get_users() if u.username == "authzen-user")
+                api.update_user(
+                    user.id,
+                    sdk.UserDataRequest(
+                        username=user.username,
+                        credential_policy=sdk.UserRequireCredentialsPolicy(
+                            ssh=[sdk.CredentialKind.WEBUSERAPPROVAL]
+                        ),
+                    ),
+                )
+                target = api.create_target(
+                    sdk.TargetDataRequest(
+                        name=f"ssh-ttl-{uuid4()}",
+                        require_approval=False,
+                        ticket_requests_disabled=False,
+                        ticket_require_approval=False,
+                        options=sdk.TargetOptions(
+                            sdk.TargetOptionsTargetSSHOptions(
+                                kind="Ssh",
+                                allow_insecure_algos=False,
+                                host="127.0.0.1",
+                                port=backend.server_address[1],
+                                username="root",
+                                auth=sdk.SSHTargetAuth(
+                                    sdk.SSHTargetAuthSshTargetPublicKeyAuth(
+                                        kind="PublicKey"
+                                    )
+                                ),
+                            )
+                        ),
+                    )
+                )
+
+            stream = create_connection(
+                url.replace("https:", "wss:")
+                + "/@warpgate/api/auth/web-auth-requests/stream",
+                cookie=_cookie_header(browser),
+                sslopt={"cert_reqs": ssl.CERT_NONE, "check_hostname": False},
+                timeout=timeout,
+            )
+
+            def connect_with_fresh_approval(scope="Target"):
+                client = processes.start_ssh_client(
+                    f"{user.username}:{target.name}@127.0.0.1",
+                    "-4",
+                    "-p",
+                    str(wg.ssh_port),
+                    "-i",
+                    "/dev/null",
+                    "-o",
+                    "PreferredAuthentications=keyboard-interactive",
+                    "ls",
+                    "/bin/sh",
+                    stderr=subprocess.PIPE,
+                )
+                auth_request_id = stream.recv()
+                approved = browser.post(
+                    f"{url}/@warpgate/api/auth/state/{auth_request_id}/approve",
+                    json={"scope": scope},
+                )
+                approved.raise_for_status()
+                client.stdin.write(b"\r\n")
+                stdout, _ = client.communicate(timeout=timeout)
+                return client.returncode, stdout
+
+            try:
+                code1, out1 = connect_with_fresh_approval("Target")
+                assert code1 == 0
+                assert out1 == b"/bin/sh\n"
+
+                # Age the approval row by 120s: still within the 300s grace window,
+                # but older than `native_approval_ttl_seconds = 60`.
+                with open_wg_sqlite_db(wg.config_path) as database:
+                    database.execute(
+                        "UPDATE session_approval_requests "
+                        "SET consumed_at = datetime(consumed_at, '-120 seconds'), "
+                        "resolved_at = datetime(resolved_at, '-120 seconds')"
+                    )
+                    database.commit()
+
+                # Must prompt for fresh web approval rather than bypassing into PDP denial.
+                code2, out2 = connect_with_fresh_approval("Once")
+                assert code2 == 0
+                assert out2 == b"/bin/sh\n"
+            finally:
+                stream.close()
+
+            with backend.count_lock:
+                assert backend.connection_count == 2
+        with pdp.lock:
+            assert len(pdp.requests) == 2

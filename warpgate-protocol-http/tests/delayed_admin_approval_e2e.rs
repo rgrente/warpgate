@@ -60,15 +60,10 @@ use warpgate_rbi_broker::{
     handle_single_shot_handshake_stream,
 };
 
-// Serialize tests because `Services::new` updates the process-global AuthZEN runtime config.
+// Each `Services` instance owns an isolated `Arc<TargetAuthorizer>` with zero
+// process-global AuthZEN state; keep a lightweight harness lock only for shared
+// tracing subscriber registration within a single test binary.
 static AUTHZ_TEST_LOCK: std::sync::LazyLock<Mutex<()>> = std::sync::LazyLock::new(|| Mutex::new(()));
-
-struct RuntimeAuthzGuard;
-impl Drop for RuntimeAuthzGuard {
-    fn drop(&mut self) {
-        warpgate_common::authzen::set_runtime_authorization_config(None);
-    }
-}
 
 // ---------------------------------------------------------------------------
 // Audit event capture layer
@@ -426,7 +421,6 @@ enum ClientAuth {
 
 struct DelayedApprovalHarness {
     _lock: MutexGuard<'static, ()>,
-    _authz_guard: RuntimeAuthzGuard,
     _tmp: TempDir,
     addr: SocketAddr,
     services: Services,
@@ -443,7 +437,6 @@ struct DelayedApprovalHarness {
 impl DelayedApprovalHarness {
     async fn start(mode: AuthorizationMode, initial_pdp: PdpBehavior) -> Self {
         let lock = AUTHZ_TEST_LOCK.lock().await;
-        let authz_guard = RuntimeAuthzGuard;
 
         let pdp = if mode == AuthorizationMode::Local {
             None
@@ -468,18 +461,15 @@ impl DelayedApprovalHarness {
             mode,
             authzen: Some(AuthzenYamlConfig {
                 evaluation_endpoint: p.eval_url(),
-                resource_search_endpoint: None,
+                resource_search_endpoint: Some(format!("http://{}/access/v1/search/resource", p.addr)),
                 evaluations_endpoint: None,
                 auth_scheme: AuthzenAuthScheme::Bearer,
-                bearer_token_env: None,
                 bearer_token: Some(Secret::new("test-pdp-secret".into())),
                 allow_insecure_http: true,
                 action: "connect".into(),
                 resource_type: "target".into(),
                 native_approval_ttl_seconds: 300,
-                deny_uncovered_protocols: true,
-                model_id_header: None,
-                model_id: None,
+                headers: BTreeMap::new(),
                 forward_claims: vec![],
             }),
         });
@@ -533,7 +523,6 @@ impl DelayedApprovalHarness {
 
         Self {
             _lock: lock,
-            _authz_guard: authz_guard,
             _tmp: tmp,
             addr,
             services,
@@ -1050,44 +1039,22 @@ async fn da_01_local_role_revoked_during_approval_wait_is_denied_cleanly() {
 // ===========================================================================
 
 #[tokio::test(flavor = "current_thread")]
-async fn da_02_hybrid_role_revoked_while_pdp_allows_is_denied_cleanly() {
-    let audit = CapturedAuditEvents::default();
-    let _sub = tracing::subscriber::set_default(Registry::default().with(audit.clone()));
-    let h = DelayedApprovalHarness::start(AuthorizationMode::Hybrid, PdpBehavior::Allow).await;
-
-    let alice_id = h.create_user("alice").await;
-    let expires = OffsetDateTime::now_utc().unix_timestamp() + 300;
-    let (alice_auth, _, _) = h
-        .create_cookie_session_with_oidc(alice_id, "alice", expires)
-        .await;
-    let role_id = h.create_role("rbi-hybrid").await;
-    h.assign_user_role(alice_id, role_id).await;
-    let target_id = h
-        .create_rbi_target("rbi-da02", default_rbi_options("https://app.corp.example/"), true)
-        .await;
-    h.assign_target_role(target_id, role_id).await;
-
-    let session_id = h.create_rbi_session(&alice_auth, target_id).await;
-    h.wait_for_pending_approval(session_id, "rbi-da02").await;
-
-    // Revoke local role while mock PDP still returns allow.
-    h.revoke_user_role(alice_id, role_id).await;
-    let approve_status = h.admin_approve(session_id, "rbi-da02").await;
-    h.wait_for_rbi_session_settled(session_id).await;
-
-    let db = h.db_snapshot(session_id).await;
-    print_evidence(
-        "DA-02",
-        "hybrid",
-        "revoke_local_role_pdp_allow",
-        approve_status,
-        &h,
-        &db,
-        &audit,
-        target_id,
+async fn da_02_removed_hybrid_mode_fails_closed_at_startup() {
+    // `mode: hybrid` was removed in the binary `local` / `external` refactoring;
+    // deserializing a YAML config with `mode: hybrid` must fail closed at startup.
+    let parsed: Result<AuthorizationConfig, _> = serde_json::from_value(json!({
+        "mode": "hybrid",
+        "authzen": {
+            "evaluation_endpoint": "http://127.0.0.1:8080/access/v1/evaluation",
+            "resource_search_endpoint": "http://127.0.0.1:8080/access/v1/search/resource",
+            "bearer_token": "secret",
+            "allow_insecure_http": true
+        }
+    }));
+    assert!(
+        parsed.is_err(),
+        "[DA-02] removed `mode: hybrid` must be rejected fail-closed at startup"
     );
-    assert_clean_denial("DA-02", &h, &db, &audit, target_id).await;
-    h.shutdown().await;
 }
 
 // ===========================================================================
@@ -1253,80 +1220,88 @@ async fn da_05_local_target_url_mutated_during_approval_wait_is_denied_cleanly()
 // ===========================================================================
 
 #[tokio::test(flavor = "current_thread")]
-async fn da_06_hybrid_target_options_hardened_during_approval_wait_is_denied_cleanly() {
+async fn da_06_target_options_hardened_during_approval_wait_is_denied_cleanly() {
     let audit = CapturedAuditEvents::default();
     let _sub = tracing::subscriber::set_default(Registry::default().with(audit.clone()));
-    let h = DelayedApprovalHarness::start(AuthorizationMode::Hybrid, PdpBehavior::Allow).await;
+    for mode in [AuthorizationMode::Local, AuthorizationMode::External] {
+        let h = DelayedApprovalHarness::start(mode, PdpBehavior::Allow).await;
 
-    let alice_id = h.create_user("alice").await;
-    let expires = OffsetDateTime::now_utc().unix_timestamp() + 300;
-    let (alice_auth, _, _) = h
-        .create_cookie_session_with_oidc(alice_id, "alice", expires)
-        .await;
-    let role_id = h.create_role("rbi-hybrid").await;
-    h.assign_user_role(alice_id, role_id).await;
+        let alice_id = h.create_user("alice").await;
+        let alice_auth = if mode == AuthorizationMode::Local {
+            h.create_user_token(alice_id, "alice").await
+        } else {
+            let expires = OffsetDateTime::now_utc().unix_timestamp() + 300;
+            h.create_cookie_session_with_oidc(alice_id, "alice", expires)
+                .await
+                .0
+        };
 
-    let initial_opts = TargetRemoteBrowserOptions {
-        url: "https://app.corp.example/".into(),
-        allowed_origins: vec!["https://cdn.corp.example".into()],
-        allow_private_egress: true,
-        tls: Tls {
-            verify: false,
-            ..Tls::default()
-        },
-        transfer_policy: RemoteBrowserTransferPolicy {
-            clipboard: RemoteBrowserClipboardMode::Bidirectional,
-            upload: true,
-            download: true,
-            print: true,
-        },
-        session_limits: RemoteBrowserSessionLimits::default(),
-    };
-    let target_id = h.create_rbi_target("rbi-da06", initial_opts, true).await;
-    h.assign_target_role(target_id, role_id).await;
+        let initial_opts = TargetRemoteBrowserOptions {
+            url: "https://app.corp.example/".into(),
+            allowed_origins: vec!["https://cdn.corp.example".into()],
+            allow_private_egress: true,
+            tls: Tls {
+                verify: false,
+                ..Tls::default()
+            },
+            transfer_policy: RemoteBrowserTransferPolicy {
+                clipboard: RemoteBrowserClipboardMode::Bidirectional,
+                upload: true,
+                download: true,
+                print: true,
+            },
+            session_limits: RemoteBrowserSessionLimits::default(),
+        };
+        let target_id = h.create_rbi_target("rbi-da06", initial_opts, true).await;
+        if mode == AuthorizationMode::Local {
+            let role_id = h.create_role("rbi-local-da06").await;
+            h.assign_user_role(alice_id, role_id).await;
+            h.assign_target_role(target_id, role_id).await;
+        }
 
-    let session_id = h.create_rbi_session(&alice_auth, target_id).await;
-    h.wait_for_pending_approval(session_id, "rbi-da06").await;
+        let session_id = h.create_rbi_session(&alice_auth, target_id).await;
+        h.wait_for_pending_approval(session_id, "rbi-da06").await;
 
-    // Tighten target options during the wait (remove allowed_origins, disable private egress,
-    // harden transfer_policy, enable tls.verify).
-    let hardened_opts = TargetOptions::RemoteBrowser(TargetRemoteBrowserOptions {
-        url: "https://app.corp.example/".into(),
-        allowed_origins: vec![],
-        allow_private_egress: false,
-        tls: Tls {
-            verify: true,
-            ..Tls::default()
-        },
-        transfer_policy: RemoteBrowserTransferPolicy::default(),
-        session_limits: RemoteBrowserSessionLimits::default(),
-    });
-    Target::Entity::update_many()
-        .col_expr(
-            Target::Column::Options,
-            sea_orm::sea_query::Expr::value(serde_json::to_value(&hardened_opts).unwrap()),
-        )
-        .filter(Target::Column::Id.eq(target_id))
-        .exec(&h.services.db)
-        .await
-        .unwrap();
+        // Tighten target options during the wait (remove allowed_origins, disable private egress,
+        // harden transfer_policy, enable tls.verify).
+        let hardened_opts = TargetOptions::RemoteBrowser(TargetRemoteBrowserOptions {
+            url: "https://app.corp.example/".into(),
+            allowed_origins: vec![],
+            allow_private_egress: false,
+            tls: Tls {
+                verify: true,
+                ..Tls::default()
+            },
+            transfer_policy: RemoteBrowserTransferPolicy::default(),
+            session_limits: RemoteBrowserSessionLimits::default(),
+        });
+        Target::Entity::update_many()
+            .col_expr(
+                Target::Column::Options,
+                sea_orm::sea_query::Expr::value(serde_json::to_value(&hardened_opts).unwrap()),
+            )
+            .filter(Target::Column::Id.eq(target_id))
+            .exec(&h.services.db)
+            .await
+            .unwrap();
 
-    let approve_status = h.admin_approve(session_id, "rbi-da06").await;
-    h.wait_for_rbi_session_settled(session_id).await;
+        let approve_status = h.admin_approve(session_id, "rbi-da06").await;
+        h.wait_for_rbi_session_settled(session_id).await;
 
-    let db = h.db_snapshot(session_id).await;
-    print_evidence(
-        "DA-06",
-        "hybrid",
-        "mutate_origins_egress_transfer_tls",
-        approve_status,
-        &h,
-        &db,
-        &audit,
-        target_id,
-    );
-    assert_clean_denial("DA-06", &h, &db, &audit, target_id).await;
-    h.shutdown().await;
+        let db = h.db_snapshot(session_id).await;
+        print_evidence(
+            "DA-06",
+            &format!("{mode:?}"),
+            "mutate_origins_egress_transfer_tls",
+            approve_status,
+            &h,
+            &db,
+            &audit,
+            target_id,
+        );
+        assert_clean_denial("DA-06", &h, &db, &audit, target_id).await;
+        h.shutdown().await;
+    }
 }
 
 // ===========================================================================
@@ -1368,9 +1343,10 @@ async fn da_07_external_pdp_deny_during_wait_denies_without_l17_side_effects() {
         target_id,
     );
     assert_clean_denial("DA-07", &h, &db, &audit, target_id).await;
-    assert!(
-        h.pdp.as_ref().unwrap().seen_requests().len() >= 2,
-        "[DA-07] PDP must be evaluated both pre- and post-approval"
+    assert_eq!(
+        h.pdp.as_ref().unwrap().seen_requests().len(),
+        2,
+        "[DA-07] PDP must be evaluated exactly twice (pre- and post-approval, M2)"
     );
     h.shutdown().await;
 }
@@ -1527,10 +1503,9 @@ async fn da_10_no_wait_control_allows_immediately_across_modes() {
     let _sub = tracing::subscriber::set_default(Registry::default().with(audit.clone()));
     for mode in [
         AuthorizationMode::Local,
-        AuthorizationMode::Hybrid,
         AuthorizationMode::External,
     ] {
-        let h = DelayedApprovalHarness::start(mode.clone(), PdpBehavior::Allow).await;
+        let h = DelayedApprovalHarness::start(mode, PdpBehavior::Allow).await;
 
         let alice_id = h.create_user("alice").await;
         let auth = if mode == AuthorizationMode::Local {
@@ -1571,6 +1546,13 @@ async fn da_10_no_wait_control_allows_immediately_across_modes() {
         assert_eq!(h.runtime.spawn_count(), 1, "[DA-10/{mode:?}] must allow");
         assert_eq!(db.target_sessions_total, 1);
         assert_eq!(audit.count_target_session_started(target_id), 1);
+        if mode == AuthorizationMode::External {
+            assert_eq!(
+                h.pdp.as_ref().unwrap().seen_requests().len(),
+                1,
+                "[DA-10/External] immediate admission without wait must invoke PDP exactly once (M2)"
+            );
+        }
 
         h.rbi_manager.remove_session(session_id).await;
         h.shutdown().await;
@@ -1871,7 +1853,7 @@ impl DbAuthTransport for MockPostgresTransport {
 async fn da_13_native_postgres_denied_remembered_approval_is_not_reused_and_homonym_isolated() {
     let audit = CapturedAuditEvents::default();
     let _sub = tracing::subscriber::set_default(Registry::default().with(audit.clone()));
-    let h = DelayedApprovalHarness::start(AuthorizationMode::Hybrid, PdpBehavior::Allow).await;
+    let h = DelayedApprovalHarness::start(AuthorizationMode::External, PdpBehavior::Allow).await;
 
     // Enable admin approval grace period so ApprovalScope::Target can be remembered.
     let params = Parameters::Entity::get(&h.services.db).await.unwrap();

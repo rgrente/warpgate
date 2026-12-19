@@ -18,6 +18,7 @@ use uuid::Uuid;
 use warpgate_common::{
     Protocol, RemoteBrowserClipboardMode, TargetRemoteBrowserOptions, UserSessionId, WarpgateError,
 };
+use warpgate_core::authorization::AuthorizationProofSource;
 use warpgate_core::{AdmittedTarget, Services, TargetAuthorization};
 use warpgate_db_entities::Target::TargetKind;
 use warpgate_rbi_broker::{
@@ -950,6 +951,7 @@ impl RbiClientManager {
         &self,
         services: &Services,
         authorization: TargetAuthorization,
+        proof: Option<AuthorizationProofSource>,
         remote_address: Option<SocketAddr>,
         viewport: Option<(u16, u16)>,
         post_approval_check: PostApprovalCheck,
@@ -1006,6 +1008,7 @@ impl RbiClientManager {
             run_session(
                 session,
                 authorization,
+                proof,
                 remote_address,
                 viewport,
                 post_approval_check,
@@ -1026,6 +1029,7 @@ impl RbiClientManager {
 async fn run_session(
     session: Arc<RbiSession>,
     authorization: TargetAuthorization<TargetRemoteBrowserOptions>,
+    proof: Option<AuthorizationProofSource>,
     remote_address: Option<SocketAddr>,
     requested_viewport: Option<(u16, u16)>,
     post_approval_check: PostApprovalCheck,
@@ -1040,6 +1044,7 @@ async fn run_session(
         registry,
         &services,
         authorization,
+        proof,
         remote_address,
         post_approval_check,
         |admitted| async move {

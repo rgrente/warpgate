@@ -9,7 +9,6 @@
 use std::sync::Arc;
 
 use http::StatusCode;
-use poem::session::Session;
 use poem::{IntoResponse, Request, Response};
 use tokio::sync::Mutex;
 use warpgate_common::TargetHTTPOptions;
@@ -18,20 +17,21 @@ use warpgate_common_http::internal_page::internal_page;
 use warpgate_common_http::logging::get_client_ip_addr;
 use warpgate_common_http::{AuthenticatedRequestContext, insert_security_headers};
 use warpgate_core::approvals::{GatedConnection, PolledGate};
+use warpgate_core::authorization::AuthorizationProofSource;
 use warpgate_core::{AdmittedTarget, TargetAuthorization, WarpgateServerHandle};
 
 const RETRY_AFTER_SECONDS: u32 = 3;
 
 /// Start an approval process if needed (idempotent), poll for status once, and
-/// revalidate target/identity/RBAC + AuthZEN BEFORE registering `TargetSession`
-/// so a post-approval denial never creates a phantom `TargetSession` row or
-/// emits `TargetSessionStarted`.
+/// revalidate target/identity/authorization via `services.authorizer` BEFORE
+/// registering `TargetSession` so a post-approval denial never creates a
+/// phantom `TargetSession` row or emits `TargetSessionStarted` (`I1`, `M2`).
 pub async fn resolve_admin_approval(
     req: &Request,
-    session: &Session,
     ctx: &AuthenticatedRequestContext,
     handle: &Arc<Mutex<WarpgateServerHandle>>,
     authorization: TargetAuthorization<TargetHTTPOptions>,
+    proof: Option<&AuthorizationProofSource>,
 ) -> poem::Result<Result<AdmittedTarget<TargetHTTPOptions>, Response>> {
     let services = ctx.services();
     let target_name = authorization.target().name.clone();
@@ -53,8 +53,17 @@ pub async fn resolve_admin_approval(
 
     Ok(match gate {
         PolledGate::Approved(approved) => {
-            if !services.revalidate_target_authorization(&approved).await?
-                || !crate::authzen_admission::allows(session, ctx, approved.target()).await
+            if !services
+                .authorizer
+                .revalidate_target_authorization(
+                    services,
+                    approved.user_info(),
+                    approved.target(),
+                    approved.protocol(),
+                    approved.ticket_id(),
+                    proof,
+                )
+                .await?
             {
                 services
                     .invalidate_remembered_admin_approval(session_id, &approved.target().name)

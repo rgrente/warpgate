@@ -21,11 +21,11 @@ use warpgate_common::helpers::net::PreAuth;
 use warpgate_common::{TargetId, TargetSSHOptions, UserSessionId, WarpgateError};
 use warpgate_common_http::ext::construct_external_url;
 use warpgate_core::approvals::{GateOutcome, GatedConnection};
+use warpgate_core::authorization::AuthorizationProofSource;
 use warpgate_core::recordings::TrafficConnectionParams;
 use warpgate_core::{
-    AdmittedTarget, ApprovedTarget, AuthorizedIdentity, ConfigProvider, Services,
-    TargetAuthorization, TargetAuthorizationDecision, TargetSessionStart, WarpgateServerHandle,
-    authorize_for_target,
+    AdmittedTarget, ApprovedTarget, ConfigProvider, Services, TargetAuthorization,
+    TargetSessionStart, WarpgateServerHandle,
 };
 
 use super::auth::Authenticator;
@@ -76,6 +76,7 @@ pub enum Event {
     AdminApprovalPending,
     AdminApprovalResolved {
         approved: Option<ApprovedTarget<TargetSSHOptions>>,
+        waited_for_approval: bool,
     },
 }
 
@@ -88,8 +89,7 @@ pub enum TrafficRecorderKey {
 pub struct ServerSession {
     pub id: UserSessionId,
     user_info: Option<AuthStateUserInfo>,
-    authorized_identity: Option<AuthorizedIdentity>,
-    authzen_proof_kind: Option<crate::authzen_admission::SessionProofKind>,
+    auth_proof: Option<AuthorizationProofSource>,
     channels: ChannelRegistry,
     /// Client-side events for channel ids no registered channel carries yet.
     /// They can only refer to a server-initiated open whose
@@ -159,8 +159,7 @@ impl ServerSession {
         let mut this = Self {
             id,
             user_info: None,
-            authorized_identity: None,
-            authzen_proof_kind: None,
+            auth_proof: None,
             channels: ChannelRegistry::new(),
             deferred_server_events: vec![],
             rc_tx: rc_handles.command_tx.clone(),
@@ -373,6 +372,8 @@ impl ServerSession {
         let credentials = self.remember_approval_by.clone();
 
         tokio::spawn(async move {
+            let waited = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let waited_flag = waited.clone();
             let gate = services.require_admin_approval(
                 authorization,
                 session_id,
@@ -381,6 +382,7 @@ impl ServerSession {
                     credentials,
                 },
                 || async move {
+                    waited_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                     let _ = notify_sender.send_once(Event::AdminApprovalPending).await;
                     Ok::<_, WarpgateError>(())
                 },
@@ -397,47 +399,16 @@ impl ServerSession {
                 ),
             };
             let _ = event_sender
-                .send_once(Event::AdminApprovalResolved { approved })
+                .send_once(Event::AdminApprovalResolved {
+                    approved,
+                    waited_for_approval: waited.load(std::sync::atomic::Ordering::SeqCst),
+                })
                 .await;
         });
     }
 
     /// The dial consumes the capability minted when the target session started.
     async fn connect_remote(&mut self, admitted: AdmittedTarget<TargetSSHOptions>) -> Result<()> {
-        let target = admitted.target();
-        let authzen_allowed = match self.authzen_proof_kind {
-            Some(crate::authzen_admission::SessionProofKind::UntargetedMenu) => {
-                if crate::authzen_admission::menu_admission_checks_required() {
-                    self.menu_capability_is_current(&admitted).await
-                        && crate::authzen_admission::allows_menu_selection(
-                            &self.services.db,
-                            self.id,
-                            target.id.0,
-                            &target.name,
-                            admitted.user_info(),
-                        )
-                        .await
-                        && self.menu_capability_is_current(&admitted).await
-                } else {
-                    true
-                }
-            }
-            Some(crate::authzen_admission::SessionProofKind::NamedTarget) | None => {
-                crate::authzen_admission::allows(
-                    &self.services.db,
-                    self.id,
-                    target.id.0,
-                    &target.name,
-                    admitted.user_info(),
-                )
-                .await
-            }
-        };
-        if !authzen_allowed {
-            warn!(target_id = %target.id, "SSH connection denied by AuthZEN admission");
-            self.close(CloseReason::Notice("Access denied")).await;
-            anyhow::bail!("SSH connection denied by AuthZEN admission");
-        }
         let ssh_chain = resolve_approved_ssh_chain(&self.services, admitted).await?;
 
         let visual_chain = self.make_visual_connection_chain(&ssh_chain[..]).await?;
@@ -448,36 +419,6 @@ impl ServerSession {
         self.emit_pty_output(b"\r\n")?;
         self.service_output.start_progress(visual_chain).await;
         Ok(())
-    }
-
-    async fn menu_capability_is_current(
-        &self,
-        admitted: &AdmittedTarget<TargetSSHOptions>,
-    ) -> bool {
-        let Some(identity) = self.authorized_identity.as_ref() else {
-            return false;
-        };
-        if identity.id != admitted.user_info().id {
-            return false;
-        }
-
-        let config_provider = self.services.config_provider.as_ref();
-        let current = match config_provider.get_target_by_id(admitted.target().id).await {
-            Ok(Some(target)) => target,
-            Ok(None) | Err(_) => return false,
-        };
-        let current_target = match authorize_for_target(config_provider, identity, current).await {
-            Ok(TargetAuthorizationDecision::Authorized(authorization)) => {
-                authorization.target().clone()
-            }
-            Ok(TargetAuthorizationDecision::PendingExternal(pending)) => pending.target().clone(),
-            Ok(TargetAuthorizationDecision::Denied) | Err(_) => return false,
-        };
-
-        // Full equality is intentionally conservative: options, name,
-        // approval/rate-limit policy and all other capability-bearing target
-        // attributes must still describe exactly what the administrator saw.
-        &current_target == admitted.target()
     }
 
     async fn make_visual_connection_chain(
@@ -527,57 +468,43 @@ impl ServerSession {
 
     /// `false` if the user may not open the target
     async fn enter_selected_target(&mut self, target_id: TargetId) -> Result<bool> {
-        let Some(identity) = self.target.menu_identity() else {
+        let Some(identity) = self.target.menu_identity().cloned() else {
             return Ok(false);
         };
         // The menu may have been open for a long time: role, approval
         // requirement, connection options or the target's very
         // existence may have changed since, so authorize the current row.
         let config_provider = self.services.config_provider.as_ref();
-        let decision = match config_provider.get_target_by_id(target_id).await? {
-            Some(target) => authorize_for_target(config_provider, identity, target)
-                .await?
-                .narrow::<TargetSSHOptions>()
-                .ok()
-                .unwrap_or(TargetAuthorizationDecision::Denied),
-            None => TargetAuthorizationDecision::Denied,
+        let Some(target) = config_provider.get_target_by_id(target_id).await? else {
+            warn!(
+                "Target {} not found for user {}",
+                target_id, identity.username
+            );
+            return Ok(false);
         };
-        let Some(target_name) = decision.target().map(|t| t.name.clone()) else {
+        let proof = AuthorizationProofSource::NativeMenuApproval {
+            session_id: self.id,
+        };
+        let Some(authorization) = self
+            .services
+            .authorizer
+            .authorize_target(&self.services.db, config_provider, &identity, target, &proof)
+            .await?
+        else {
             warn!(
                 "Target {} not authorized for user {}",
                 target_id, identity.username
             );
             return Ok(false);
         };
-        let identity_snapshot = identity.clone();
-        let user_info = self
-            .user_info
-            .as_ref()
-            .ok_or(WarpgateError::InconsistentState(
-                "No authenticated user".into(),
-            ))?;
-        let proof = match crate::authzen_admission::evaluate_menu_selection(
-            &self.services.db,
-            self.id,
-            target_id.0,
-            &target_name,
-            user_info,
-        )
-        .await
-        {
-            crate::authzen_admission::SshAuthzenOutcome::Allowed(proof) => Some(proof),
-            crate::authzen_admission::SshAuthzenOutcome::Disabled => None,
-            crate::authzen_admission::SshAuthzenOutcome::Denied => {
-                self.close(CloseReason::Notice("Access denied")).await;
-                return Ok(false);
-            }
-        };
-        let Some(authorization) = decision.into_authorized_with_proof(proof)? else {
-            self.close(CloseReason::Notice("Access denied")).await;
+        let Ok(authorization) = authorization.narrow::<TargetSSHOptions>() else {
+            warn!(
+                "Target {} is not an SSH target for user {}",
+                target_id, identity.username
+            );
             return Ok(false);
         };
-        self.authorized_identity = Some(identity_snapshot);
-        self.authzen_proof_kind = Some(crate::authzen_admission::SessionProofKind::UntargetedMenu);
+        self.auth_proof = Some(proof);
         let started = self
             .server_handle
             .lock()
@@ -678,7 +605,10 @@ impl ServerSession {
                         "Waiting for an administrator to approve this session...",
                     )?;
                 }
-                Event::AdminApprovalResolved { approved } => {
+                Event::AdminApprovalResolved {
+                    approved,
+                    waited_for_approval,
+                } => {
                     if !self.target.is_awaiting_approval() {
                         // The user has aborted the wait by now
                         return Ok(());
@@ -689,68 +619,44 @@ impl ServerSession {
                         return Ok(());
                     };
                     // Revalidate identity, target snapshot equality, local RBAC
-                    // (`local`/`hybrid`), and AuthZEN BEFORE registering
-                    // `TargetSession` so a post-approval denial never emits
-                    // `TargetSessionStarted` or leaves a remembered approval
-                    // eligible for grace-period reuse.
-                    let core_ok = self
-                        .services
-                        .revalidate_target_authorization(&approved)
-                        .await
-                        .unwrap_or(false);
-                    let authzen_ok = if core_ok {
-                        let target = approved.target();
-                        match self.authzen_proof_kind {
-                            Some(crate::authzen_admission::SessionProofKind::UntargetedMenu) => {
-                                if crate::authzen_admission::menu_admission_checks_required() {
-                                    crate::authzen_admission::allows_menu_selection(
-                                        &self.services.db,
-                                        self.id,
-                                        target.id.0,
-                                        &target.name,
-                                        approved.user_info(),
-                                    )
-                                    .await
-                                        && self
-                                            .services
-                                            .revalidate_target_authorization(&approved)
-                                            .await
-                                            .unwrap_or(false)
-                                } else {
-                                    true
-                                }
-                            }
-                            Some(crate::authzen_admission::SessionProofKind::NamedTarget)
-                            | None => {
-                                crate::authzen_admission::allows(
-                                    &self.services.db,
-                                    self.id,
-                                    target.id.0,
-                                    &target.name,
-                                    approved.user_info(),
-                                )
-                                .await
-                            }
-                        }
-                    } else {
-                        false
-                    };
-                    if !core_ok || !authzen_ok {
-                        warn!(
-                            target_id = %approved.target().id,
-                            core_ok,
-                            authzen_ok,
-                            "SSH connection denied by post-approval revalidation"
-                        );
-                        self.services
-                            .invalidate_remembered_admin_approval(
-                                self.id,
-                                &approved.target().name,
+                    // (`local`) or AuthZEN (`external`) BEFORE registering
+                    // `TargetSession` when the session waited for approval (`MEA-38` `I1`–`I5`, `M2`).
+                    if waited_for_approval {
+                        let proof = self.auth_proof.clone().or_else(|| {
+                            approved.ticket_id().is_none().then_some(
+                                AuthorizationProofSource::NativeTargetApproval {
+                                    session_id: self.id,
+                                },
                             )
-                            .await;
-                        self.close(CloseReason::Notice("Access denied by authorization policy"))
-                            .await;
-                        return Ok(());
+                        });
+                        let revalidated = self
+                            .services
+                            .authorizer
+                            .revalidate_target_authorization(
+                                &self.services,
+                                approved.user_info(),
+                                approved.target(),
+                                approved.protocol(),
+                                approved.ticket_id(),
+                                proof.as_ref(),
+                            )
+                            .await
+                            .unwrap_or(false);
+                        if !revalidated {
+                            warn!(
+                                target_id = %approved.target().id,
+                                "SSH connection denied by post-approval revalidation"
+                            );
+                            self.services
+                                .invalidate_remembered_admin_approval(
+                                    self.id,
+                                    &approved.target().name,
+                                )
+                                .await;
+                            self.close(CloseReason::Notice("Access denied by authorization policy"))
+                                .await;
+                            return Ok(());
+                        }
                     }
                     let entered = self.enter_approved_target(approved).await;
                     self.connect_entered(entered).await;

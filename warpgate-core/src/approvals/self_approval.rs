@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use sea_orm::DatabaseConnection;
 use tokio::sync::Mutex;
@@ -11,6 +12,7 @@ use warpgate_db_entities::SessionApprovalRequest::{
 };
 
 use super::*;
+use crate::authorization::TargetAuthorizer;
 use crate::cluster::{Cluster, ClusterNotification};
 use crate::services::Services;
 
@@ -24,15 +26,41 @@ fn needs_web_approval(state: &AuthState) -> bool {
 pub async fn try_web_approval_bypass(
     db: &DatabaseConnection,
     cluster: &Arc<Cluster>,
+    authorizer: &TargetAuthorizer,
     state_arc: &Arc<Mutex<AuthState>>,
 ) -> Result<bool, WarpgateError> {
     let Some(grace) = web_approval_grace_period(db).await? else {
         return Ok(false);
     };
-    let Some(key) = state_arc.lock().await.web_approval_match_key() else {
-        return Ok(false);
+    let (key, user_id, target_name, protocol) = {
+        let state = state_arc.lock().await;
+        let Some(key) = state.web_approval_match_key() else {
+            return Ok(false);
+        };
+        (
+            key,
+            state.user_info().id,
+            state.target_name().to_owned(),
+            state.protocol(),
+        )
     };
-    if !approval_is_remembered(db, &key, None, grace).await? {
+    let effective_grace = if authorizer.is_external() {
+        let ttl = authorizer.native_approval_ttl().unwrap_or(Duration::ZERO);
+        grace.min(ttl)
+    } else {
+        grace
+    };
+    if effective_grace.is_zero() {
+        return Ok(false);
+    }
+    if !approval_is_remembered(db, &key, None, effective_grace).await? {
+        return Ok(false);
+    }
+    if authorizer.is_external()
+        && !authorizer
+            .has_fresh_native_oidc_proof(db, user_id, &target_name, protocol, effective_grace)
+            .await?
+    {
         return Ok(false);
     }
 

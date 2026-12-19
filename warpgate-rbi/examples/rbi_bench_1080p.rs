@@ -423,7 +423,7 @@ async fn main() {
             ticket_max_uses: None,
             provider: None,
         };
-        let auth = TargetAuthorization::new(
+        let auth = TargetAuthorization::new_for_test(
             AuthStateUserInfo {
                 id: user_id,
                 username: username.clone(),
@@ -438,6 +438,7 @@ async fn main() {
             .create_session(
                 &services,
                 auth,
+                None,
                 None,
                 Some((args.width, args.height)),
                 Box::new(|| Box::pin(async { true })),

@@ -1,22 +1,17 @@
 use std::net::IpAddr;
 use std::sync::Arc;
 
-use sea_orm::EntityTrait;
-use time::OffsetDateTime;
 use tokio::sync::Mutex;
 use tracing::warn;
-use uuid::Uuid;
-use warpgate_common::auth::{ApprovalKind, AuthStateUserInfo, RememberApprovalBy};
-use warpgate_common::{FromTargetOptions, Protocol, Target, UserSessionId, WarpgateError};
+use warpgate_common::auth::{ApprovalKind, RememberApprovalBy};
+use warpgate_common::{FromTargetOptions, UserSessionId, WarpgateError};
+use warpgate_db_entities::SessionApprovalRequest;
 use warpgate_db_entities::SessionApprovalRequest::{Advertised, mark_consumed};
-use warpgate_db_entities::{SessionApprovalRequest, Ticket, User};
 
 use super::*;
+use crate::authorization::AuthorizationProofSource;
 use crate::cluster::ClusterNotification;
-use crate::config_providers::{
-    ApprovedTarget, AuthorizedIdentity, ConfigProvider, TargetAuthorization,
-    TargetAuthorizationDecision, authorize_for_target,
-};
+use crate::config_providers::{ApprovedTarget, TargetAuthorization};
 use crate::protocols::AdmittedTarget;
 use crate::services::Services;
 use crate::WarpgateServerHandle;
@@ -96,14 +91,16 @@ impl<O> Admission<O> {
     }
 }
 
-/// Start a target session, waiting for approval if needed, and revalidate
-/// identity, target snapshot, and local authorization before registering the
-/// `TargetSession` row or confirming a provisional `UserSession`.
+/// Start a target session, waiting for admin approval if needed, and revalidate
+/// identity, target snapshot, and authorization via `services.authorizer` on
+/// `waited_for_approval` before registering the `TargetSession` row or
+/// confirming a provisional `UserSession` (`M2`, `MEA-38` `I1`–`I5`).
 pub async fn admit_target_session<O, F, Fut>(
     services: &Services,
     handle: &Arc<Mutex<WarpgateServerHandle>>,
     authorization: TargetAuthorization<O>,
     connection: GatedConnection,
+    proof: Option<AuthorizationProofSource>,
     notify_waiting: F,
 ) -> Result<Admission<O>, WarpgateError>
 where
@@ -116,33 +113,41 @@ where
         handle,
         authorization,
         connection,
+        proof,
         notify_waiting,
         |_, _| async { Ok(true) },
     )
     .await
 }
 
-/// Like [`admit_target_session`], plus a protocol-specific post-approval
-/// revalidation callback (`revalidate(&approved, waited_for_approval)`).
+/// Like [`admit_target_session`], plus a protocol-specific non-AuthZEN
+/// post-approval revalidation callback (`extra_revalidate(&approved, waited_for_approval)`).
 ///
-/// Strict ordering invariant (Revalidate-Before-Register):
-/// 1. Stamp session identity and check whether admin approval is required
-///    without inserting a `TargetSession` row or confirming the handle.
-/// 2. Wait for admin approval if needed.
-/// 3. Revalidate current user existence/lockout, reloaded target equality, and
-///    local RBAC (`local`/`hybrid`) or ticket validity, followed by `revalidate`.
-/// 4. On any denial, invalidate any remembered approval so it cannot be reused
-///    via grace period, leave the handle provisional (no `TargetSession` row,
-///    no `TargetSessionStarted` audit event), and return `Admission::Denied`.
-/// 5. Only after all checks succeed, register the `TargetSession` row and
+/// Strict ordering invariant (*Revalidate-Before-Register*, `I1`–`I5`, `M2`):
+/// 1. Stamp session identity and evaluate `needs_approval` without inserting a
+///    `TargetSession` row or confirming the handle.
+/// 2. Wait for admin approval if needed, tracking `waited_for_approval`.
+/// 3. When `waited_for_approval == true`, run
+///    `services.authorizer.revalidate_target_authorization(..., proof.as_ref())`
+///    (rechecking user existence/lockout, target equality, ticket validity /
+///    local RBAC / fresh OIDC + PDP decision). Gating on `waited_for_approval`
+///    avoids doubling PDP calls on remembered admin-approval grace-period hits.
+/// 4. Run `extra_revalidate(&approved, waited_for_approval)` for protocol-only
+///    invariants (e.g. parent HTTP session liveness and `web_clients_enabled`).
+/// 5. On any denial, invalidate any remembered admin approval (when
+///    `needs_approval`), leave the handle provisional (`discard_if_provisional`
+///    cleans up `UserSession`), and return `Admission::Denied`.
+/// 6. Only after all checks succeed, register the `TargetSession` row and
 ///    confirm the handle.
+#[allow(clippy::too_many_arguments)]
 pub async fn admit_target_session_with_revalidation<O, F, Fut, R, RFut>(
     services: &Services,
     handle: &Arc<Mutex<WarpgateServerHandle>>,
     authorization: TargetAuthorization<O>,
     connection: GatedConnection,
+    proof: Option<AuthorizationProofSource>,
     notify_waiting: F,
-    revalidate: R,
+    extra_revalidate: R,
 ) -> Result<Admission<O>, WarpgateError>
 where
     O: FromTargetOptions + Send + Sync,
@@ -194,13 +199,23 @@ where
         (ApprovedTarget::new(authorization), false)
     };
 
-    if needs_approval {
-        let core_allowed = services.revalidate_target_authorization(&approved).await?;
+    if waited_for_approval {
+        let core_allowed = services
+            .authorizer
+            .revalidate_target_authorization(
+                services,
+                approved.user_info(),
+                approved.target(),
+                approved.protocol(),
+                approved.ticket_id(),
+                proof.as_ref(),
+            )
+            .await?;
         if !core_allowed {
             warn!(
                 %session_id,
                 target_id = %approved.target().id,
-                "Session denied by post-approval target/identity/RBAC revalidation"
+                "Session denied by post-approval target/identity/authorization revalidation"
             );
             services
                 .invalidate_remembered_admin_approval(session_id, &approved.target().name)
@@ -209,7 +224,7 @@ where
         }
     }
 
-    let custom_allowed = match revalidate(&approved, waited_for_approval).await {
+    let extra_allowed = match extra_revalidate(&approved, waited_for_approval).await {
         Ok(allowed) => allowed,
         Err(error) => {
             warn!(
@@ -225,11 +240,11 @@ where
             return Err(error);
         }
     };
-    if !custom_allowed {
+    if !extra_allowed {
         warn!(
             %session_id,
             target_id = %approved.target().id,
-            "Session denied by post-approval policy revalidation"
+            "Session denied by post-approval protocol revalidation"
         );
         if needs_approval {
             services
@@ -457,105 +472,6 @@ impl Services {
         .await
         {
             warn!(%error, %session_id, target = %target_name, "Failed to invalidate remembered admin approval after post-approval denial");
-        }
-    }
-
-    /// Revalidates a pre-wait [`TargetAuthorization`] snapshot against current
-    /// database state: user existence & lockout, reloaded target existence &
-    /// strict equality with the approved snapshot, and current local RBAC
-    /// (`local`/`hybrid`) or ticket validity.
-    ///
-    /// In `external` mode, local `target_roles` are not authoritative and this
-    /// returns `Ok(true)` once user and target snapshot equality pass; callers
-    /// must pair this with a fresh AuthZEN PDP evaluation.
-    pub async fn revalidate_target_authorization<O>(
-        &self,
-        authorization: &TargetAuthorization<O>,
-    ) -> Result<bool, WarpgateError> {
-        self.revalidate_target_authorization_snapshot(
-            authorization.user_info(),
-            authorization.target(),
-            authorization.protocol(),
-            authorization.ticket_id(),
-        )
-        .await
-    }
-
-    /// Snapshot-based form of [`Self::revalidate_target_authorization`] for
-    /// callers holding the captured user info and target snapshot separately.
-    pub async fn revalidate_target_authorization_snapshot(
-        &self,
-        user_info: &AuthStateUserInfo,
-        snapshot_target: &Target,
-        protocol: Protocol,
-        ticket_id: Option<Uuid>,
-    ) -> Result<bool, WarpgateError> {
-        let Some(user) = User::Entity::find_by_id(user_info.id)
-            .one(&self.db)
-            .await?
-        else {
-            return Ok(false);
-        };
-
-        if self
-            .login_protection
-            .check_user_locked(&user.username)
-            .await?
-            .is_some()
-        {
-            return Ok(false);
-        }
-
-        let Some(current_target) = self
-            .config_provider
-            .get_target_by_id(snapshot_target.id)
-            .await?
-        else {
-            return Ok(false);
-        };
-
-        // Full equality is intentionally conservative: URL, allowed_origins,
-        // transfer_policy, allow_private_egress, tls, name, approval policy,
-        // rate limit, and all other capability-bearing attributes must still
-        // match exactly what was authorized and approved.
-        if &current_target != snapshot_target {
-            return Ok(false);
-        }
-
-        if let Some(ticket_id) = ticket_id {
-            let Some(ticket) = Ticket::Entity::find_by_id(ticket_id)
-                .one(&self.db)
-                .await?
-            else {
-                return Ok(false);
-            };
-            if ticket.target_id != snapshot_target.id || ticket.user_id != user_info.id {
-                return Ok(false);
-            }
-            if ticket
-                .expiry
-                .is_some_and(|expiry| expiry <= OffsetDateTime::now_utc())
-            {
-                return Ok(false);
-            }
-            if ticket.origin == Ticket::TicketOrigin::RoleAccess
-                && !warpgate_common::authzen::is_external_only_mode()
-                && !self
-                    .config_provider
-                    .authorize_target_by_id(user_info.id, snapshot_target.id)
-                    .await?
-            {
-                return Ok(false);
-            }
-            return Ok(true);
-        }
-
-        let identity = AuthorizedIdentity::for_authenticated_session(user_info.clone(), protocol);
-        match authorize_for_target(self.config_provider.as_ref(), &identity, current_target).await?
-        {
-            TargetAuthorizationDecision::Authorized(_)
-            | TargetAuthorizationDecision::PendingExternal(_) => Ok(true),
-            TargetAuthorizationDecision::Denied => Ok(false),
         }
     }
 }

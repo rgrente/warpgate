@@ -12,6 +12,7 @@ use warpgate_common::helpers::net::PreAuth;
 use warpgate_common::helpers::username::username_eq_ci;
 use warpgate_common::{Protocol, User, UserSessionId, WarpgateError};
 
+use crate::authorization::TargetAuthorizer;
 use crate::cluster::{Cluster, ClusterNotification};
 use crate::login_protection::LoginProtectionService;
 use crate::{ConfigProvider, ConfigProviderEnum};
@@ -161,6 +162,7 @@ async fn wait_for_auth_completion_within(
 pub struct ApprovalRequestSink {
     pub db: DatabaseConnection,
     pub cluster: Arc<Cluster>,
+    pub authorizer: Arc<TargetAuthorizer>,
 }
 
 pub struct AuthStateStore {
@@ -284,7 +286,6 @@ impl AuthStateStore {
         policy: Box<dyn CredentialPolicy + Sync + Send>,
         remote_ip: Option<IpAddr>,
         pre_auth: Option<PreAuth>,
-        allow_web_approval_bypass: bool,
     ) -> Arc<Mutex<AuthState>> {
         // The auth state is identified by its session id, so a cross-node web
         // approval can resolve the owning node straight from the `user_sessions`
@@ -327,21 +328,22 @@ impl AuthStateStore {
                     continue;
                 };
 
-                // Bypass before advertising when the protocol permits remembered
-                // approvals. Some admission modes require fresh per-session proof.
-                if allow_web_approval_bypass {
-                    match crate::approvals::try_web_approval_bypass(
-                        &sink.db,
-                        &sink.cluster,
-                        &watched,
-                    )
-                    .await
-                    {
-                        Ok(true) => continue,
-                        Ok(false) => {}
-                        Err(error) => {
-                            error!(%error, "Failed to check for a remembered web approval");
-                        }
+                // Bypass before advertising when a remembered approval is valid
+                // (in external mode, `try_web_approval_bypass` also verifies a
+                // fresh, unexpired OIDC claims snapshot within
+                // `min(web_approval_grace_period, native_approval_ttl)`).
+                match crate::approvals::try_web_approval_bypass(
+                    &sink.db,
+                    &sink.cluster,
+                    &sink.authorizer,
+                    &watched,
+                )
+                .await
+                {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(error) => {
+                        error!(%error, "Failed to check for a remembered web approval");
                     }
                 }
 
@@ -462,7 +464,6 @@ mod tests {
             Box::new(RequireWebApproval),
             None,
             None,
-            true,
         )
     }
 

@@ -147,7 +147,7 @@ fn make_rbi_target(name: &str, url: &str) -> Target {
 }
 
 fn make_rbi_auth(user_id: UserId, username: &str, target: Target) -> TargetAuthorization {
-    TargetAuthorization::new(
+    TargetAuthorization::new_for_test(
         AuthStateUserInfo {
             id: user_id,
             username: username.to_owned(),
@@ -1307,6 +1307,7 @@ async fn rbi_client_manager_enforces_admission_cross_user_denial_and_capacity_li
             &services,
             make_rbi_auth(alice_id, "alice", target.clone()),
             None,
+            None,
             Some((1280, 720)),
             allow_post_approval_check(),
         )
@@ -1389,6 +1390,7 @@ async fn rbi_client_manager_enforces_admission_cross_user_denial_and_capacity_li
             make_rbi_auth(alice_id, "alice", target.clone()),
             None,
             None,
+            None,
             allow_post_approval_check(),
         )
         .await
@@ -1402,6 +1404,7 @@ async fn rbi_client_manager_enforces_admission_cross_user_denial_and_capacity_li
             make_rbi_auth(bob_id, "bob", target.clone()),
             None,
             None,
+            None,
             allow_post_approval_check(),
         )
         .await
@@ -1413,6 +1416,7 @@ async fn rbi_client_manager_enforces_admission_cross_user_denial_and_capacity_li
         .create_session(
             &services,
             make_rbi_auth(charlie_id, "charlie", target),
+            None,
             None,
             None,
             allow_post_approval_check(),
@@ -1457,6 +1461,7 @@ async fn manager_distinguishes_disconnect_grace_expiry_from_admin_revocation() {
         .create_session(
             &services,
             make_rbi_auth(user_a, "grace-user", target.clone()),
+            None,
             None,
             None,
             allow_post_approval_check(),
@@ -1523,6 +1528,7 @@ async fn manager_distinguishes_disconnect_grace_expiry_from_admin_revocation() {
         .create_session(
             &services,
             make_rbi_auth(user_b, "revoked-user", target),
+            None,
             None,
             None,
             allow_post_approval_check(),
@@ -1875,6 +1881,7 @@ async fn manager_polls_target_get_targets_repeatedly_until_delayed_page_attaches
         .create_session(
             &services,
             make_rbi_auth(user_id, "delayed-user", target),
+            None,
             None,
             Some((1280, 720)),
             allow_post_approval_check(),
@@ -2319,6 +2326,7 @@ async fn manager_enforces_allowed_origins_on_navigate_and_forwards_nav_and_curso
         .create_session(
             &services,
             make_rbi_auth(user_id, "nav-user", target),
+            None,
             None,
             Some((1280, 720)),
             allow_post_approval_check(),
@@ -3366,6 +3374,7 @@ async fn manager_streams_wrbi_v2_h264_with_gop_shedding_and_automatic_v1_fallbac
             &services,
             make_rbi_auth(user_id, "wrbi-v2-user", target),
             None,
+            None,
             Some((1280, 720)),
             allow_post_approval_check(),
         )
@@ -3603,6 +3612,7 @@ async fn manager_h264_outbox_saturation_and_cursor_eviction_preserve_gop_integri
         .create_session(
             &services,
             make_rbi_auth(user_id, "wrbi-gop-user", target),
+            None,
             None,
             Some((1280, 720)),
             allow_post_approval_check(),
@@ -4868,6 +4878,7 @@ async fn manager_broker_transports_fails_closed_and_remote_client_drop_closes_co
         .create_session(
             &services,
             make_rbi_auth(user_id, "alice", target),
+            None,
             None,
             None,
             allow_post_approval_check(),

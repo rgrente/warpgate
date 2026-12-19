@@ -122,12 +122,16 @@ enum CreateTicketRequestResponse {
 enum GetTicketRequestsResponse {
     #[oai(status = 200)]
     Ok(Json<Vec<TicketRequestModel>>),
+    #[oai(status = 403)]
+    Forbidden(Json<String>),
 }
 
 #[derive(ApiResponse)]
 enum GetTicketRequestResponse {
     #[oai(status = 200)]
     Ok(Json<TicketRequestResponse>),
+    #[oai(status = 403)]
+    Forbidden(Json<String>),
     #[oai(status = 404)]
     NotFound,
 }
@@ -136,6 +140,8 @@ enum GetTicketRequestResponse {
 enum GetMyTicketsResponse {
     #[oai(status = 200)]
     Ok(Json<Vec<MyTicketModel>>),
+    #[oai(status = 403)]
+    Forbidden(Json<String>),
 }
 
 #[derive(ApiResponse)]
@@ -143,6 +149,8 @@ enum GetMyTicketsResponse {
 enum ActivateTicketRequestResponse {
     #[oai(status = 200)]
     Ok(Json<ActivatedTicketModel>),
+    #[oai(status = 403)]
+    Forbidden(Json<String>),
     #[oai(status = 404)]
     NotFound,
     #[oai(status = 409)]
@@ -155,6 +163,8 @@ enum ActivateTicketRequestResponse {
 enum DeleteMyTicketResponse {
     #[oai(status = 204)]
     Deleted,
+    #[oai(status = 403)]
+    Forbidden(Json<String>),
     #[oai(status = 404)]
     NotFound,
 }
@@ -171,6 +181,12 @@ impl Api {
         ctx: AuthedSession,
         body: Json<CreateTicketRequestBody>,
     ) -> Result<CreateTicketRequestResponse, WarpgateError> {
+        if !ctx.services().authorizer.allows_ticket_access() {
+            return Ok(CreateTicketRequestResponse::Forbidden(Json(
+                "Self-service tickets are disabled in external authorization mode".into(),
+            )));
+        }
+
         if is_ticket_session(&ctx) {
             return Ok(CreateTicketRequestResponse::Forbidden(Json(
                 "Ticket-authenticated sessions cannot request new tickets".into(),
@@ -227,6 +243,11 @@ impl Api {
         &self,
         ctx: FullUser,
     ) -> Result<GetTicketRequestsResponse, WarpgateError> {
+        if !ctx.services().authorizer.allows_ticket_access() {
+            return Ok(GetTicketRequestsResponse::Forbidden(Json(
+                "Self-service tickets are disabled in external authorization mode".into(),
+            )));
+        }
         let db = &ctx.services().db;
         let user_model = &ctx.user;
 
@@ -272,6 +293,11 @@ impl Api {
         ctx: FullUser,
         id: Path<Uuid>,
     ) -> Result<GetTicketRequestResponse, WarpgateError> {
+        if !ctx.services().authorizer.allows_ticket_access() {
+            return Ok(GetTicketRequestResponse::Forbidden(Json(
+                "Self-service tickets are disabled in external authorization mode".into(),
+            )));
+        }
         let db = &ctx.services().db;
         let user_model = &ctx.user;
 
@@ -298,6 +324,11 @@ impl Api {
         ctx: FullUser,
         id: Path<Uuid>,
     ) -> Result<ActivateTicketRequestResponse, WarpgateError> {
+        if !ctx.services().authorizer.allows_ticket_access() {
+            return Ok(ActivateTicketRequestResponse::Forbidden(Json(
+                "Self-service tickets are disabled in external authorization mode".into(),
+            )));
+        }
         match activate_ticket_request(&ctx.services().db, id.0, ctx.user.id).await {
             Ok(activated) => Ok(ActivateTicketRequestResponse::Ok(Json(
                 ActivatedTicketModel {
@@ -328,6 +359,11 @@ impl Api {
         &self,
         ctx: FullUser,
     ) -> Result<GetMyTicketsResponse, WarpgateError> {
+        if !ctx.services().authorizer.allows_ticket_access() {
+            return Ok(GetMyTicketsResponse::Forbidden(Json(
+                "Self-service tickets are disabled in external authorization mode".into(),
+            )));
+        }
         let db = &ctx.services().db;
         let user_model = &ctx.user;
 
@@ -369,6 +405,11 @@ impl Api {
         ctx: FullUser,
         id: Path<Uuid>,
     ) -> Result<DeleteMyTicketResponse, WarpgateError> {
+        if !ctx.services().authorizer.allows_ticket_access() {
+            return Ok(DeleteMyTicketResponse::Forbidden(Json(
+                "Self-service tickets are disabled in external authorization mode".into(),
+            )));
+        }
         let db = &ctx.services().db;
         let user_model = &ctx.user;
 

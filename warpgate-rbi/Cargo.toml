@@ -48,5 +48,5 @@ tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 tokio-tungstenite.workspace = true
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "registry"] }
-warpgate-core = { path = "../warpgate-core", features = ["sqlite"] }
+warpgate-core = { path = "../warpgate-core", features = ["sqlite", "test-utils"] }
 warpgate-db-migrations = { path = "../warpgate-db-migrations", features = ["sqlite"] }
