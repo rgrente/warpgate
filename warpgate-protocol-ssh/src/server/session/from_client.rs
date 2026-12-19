@@ -886,7 +886,7 @@ mod tests {
             pg_target.clone(),
         ];
 
-        // Hybrid/local mode: both local RBAC and SSH protocol filter apply.
+        // Local mode: both local RBAC and SSH protocol filter apply.
         let local_ids = HashSet::from([ssh_allowed.id, http_target.id, pg_target.id]);
         let candidates = ssh_menu_candidates(all.clone(), Some(&local_ids), "alice");
         assert_eq!(candidates.len(), 1);

@@ -436,7 +436,7 @@ impl<O> PendingExternalAuthorization<O> {
 
 /// Outcome of [`authorize_for_target`] / [`authorize_for_target_by_name`].
 ///
-/// In `Local` and `Hybrid` modes, local RBAC has already verified access and
+/// In `Local` mode, local RBAC has already verified access and
 /// [`Self::Authorized`] carries a ready [`TargetAuthorization`].
 ///
 /// In `External` mode, local `target_roles` are bypassed; returning
