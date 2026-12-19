@@ -9,19 +9,19 @@ context: |
   - Personal fork: `rgrente/warpgate` (`origin`). All active work, branches, and specs are versioned and pushed here.
   - Strict PR isolation: ZERO OpenSpec artifacts (`openspec/`, `.openspec*`, or `.gitignore` entries) may ever be written or committed in application code branches (`rgrente/warpgate`, `rgrente/warpgate-portal`, etc.).
   - Trajectoire C (`v0.32.0+` — primary active fork convergence lineage):
-    - `integration/v032` (`b6e07328`): unified `v0.32.0+` baseline combining YAML-only binary (`local` | `external`) centralized `TargetAuthorizer` (`authzen-core-refactoring`), RBI (`remote-browser-access`, `rbi-wrbi-v2`, `remote-rbi-broker`), host-side egress credential/mTLS injection (`rbi-egress-auth`, Lot `2.1`), ECH fail-closed hardening (`MEA-37`), delayed admin-approval revalidation (`MEA-38`), same-origin/logout revocation (`MEA-39`), and Debian 13 guest supply-chain baseline (`MEA-40`).
+    - `integration/v032` (`0637c94d`): unified `v0.32.0+` baseline combining YAML-only binary (`local` | `external`) centralized `TargetAuthorizer` (`authzen-core-refactoring`), RBI Vague 3 (`remote-browser-access`, `rbi-wrbi-v2`, `remote-rbi-broker`), complete RBI Vague 2 PAM differentiation (`rbi-egress-auth` Lot `2.1` @ `b6e07328`, `rbi-session-recording` Lot `2.2` @ `5c845509` + `m00116`, `rbi-file-transfer-sas` Lot `2.3` @ `0637c94d`), ECH fail-closed hardening (`MEA-37`), delayed admin-approval revalidation (`MEA-38`), same-origin/logout revocation (`MEA-39`), and Debian 13 guest supply-chain baseline (`MEA-40` / Lot `2.3` guest `sha256:c42fe5d9...`).
     - `feat/authzen-v032-rebased` (`7beba0a8`): standalone `v0.32.0+` refactored AuthZEN branch on `origin/main` (`4d0ccb5e`).
-    - Active RBI Vague 2 PAM changes branched from `integration/v032` (`b6e07328`): `rbi-session-recording` (Lot `2.2`) and `rbi-file-transfer-sas` (Lot `2.3`); subsequent waves tracked in `ROADMAP.md`.
+    - RBI Vague 2 PAM (`2.1`–`2.3`) is complete, converged on `integration/v032` (`0637c94d`), verified in MVP (`MEA-112`), and archived; next candidate streams are RBI Vague 1 (`1.1` / `1.2` in `ROADMAP.md`) or empirical topology/HA measurements in `stack-kubernetes-integration`.
   - Lignée A (`v0.32.0+` — standalone feature stacks & frozen upstream reference):
     - Frozen AuthZEN Draft PR #3090 on `warp-tech/warpgate`: `feat/oidc-claims-snapshot` -> `feat/authzen-client-and-config` -> `feat/authzen-http-admission` -> `feat/authzen-native-admission` (`bbe91c9b`, untouched; passive watch in `UPSTREAM_AUTHZEN_TRACKING.md`).
     - Standalone RBI stack: `feat/remote-browser-access` (`f536122a`) -> `feat/rbi-wrbi-v2` (`fa6b67ea`) -> `feat/rbi-remote-broker` (`151c4abf`).
   - Legacy Lignée B (`v0.31.1` — historical / temporary live container mount):
     - `integration/stack` (`04b0c6d7`, retained temporarily while mounted by `/warpgate-rbi-integration`) and `poc/authzen` (`75914f92`, superseded).
-  - Companion external UI repo: `/srv/data/projects/warpgate-portal` (`rgrente/warpgate-portal` `master` @ `700b808`, `portal-ui` capability).
+  - Companion external UI repo: `/srv/data/projects/warpgate-portal` (`rgrente/warpgate-portal` `master` @ `db22aef`, `portal-ui` capability).
 
   Specification layout:
-  - `openspec/specs/` holds canonical, implemented capability specifications (promoted via `openspec archive`): `authzen-core-refactoring`, `portal-ui`, `remote-browser-access`, `rbi-wrbi-v2`, `remote-rbi-broker`, `rbi-egress-auth`.
-  - `openspec/changes/` holds ONLY active / in-progress proposals, designs, delta specs, and tasks (`rbi-session-recording`, `rbi-file-transfer-sas`, `stack-kubernetes-integration`).
+  - `openspec/specs/` holds canonical, implemented capability specifications (promoted via `openspec archive`): `authzen-core-refactoring`, `portal-ui`, `remote-browser-access`, `rbi-wrbi-v2`, `remote-rbi-broker`, `rbi-egress-auth`, `rbi-session-recording`, `rbi-file-transfer-sas`.
+  - `openspec/changes/` holds ONLY active / in-progress proposals, designs, delta specs, and tasks (`stack-kubernetes-integration`; future RBI Vague 1 `1.1`/`1.2` queued in `ROADMAP.md`).
   - `openspec/changes/archive/` preserves completed (or explicitly superseded) historical changes.
 
 rules:
