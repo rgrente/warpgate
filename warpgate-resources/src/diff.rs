@@ -458,4 +458,72 @@ mod tests {
         assert!(!fields.iter().any(|field| field.path == "spec.description"));
         assert!(!format!("{fields:?}").contains("secret"));
     }
+
+    #[test]
+    fn remote_browser_egress_auth_diff_masks_inline_secrets_and_cert_pem_keeps_metadata() {
+        let cert_a = "-----BEGIN CERTIFICATE-----\nCERT-A-SECRET-SUBJECT\n-----END CERTIFICATE-----";
+        let cert_b = "-----BEGIN CERTIFICATE-----\nCERT-B-SECRET-SUBJECT\n-----END CERTIFICATE-----";
+        let rbi_row = |user: &str, pass: &str, cert: &str, key: &str| Row::<TargetSpec> {
+            id: Uuid::nil(),
+            name: "rbi-app".into(),
+            provider: None,
+            live: serde_json::from_value(json!({
+                "options": {
+                    "remote_browser": {
+                        "url": "https://app.internal.example",
+                        "egress_auth": {
+                            "http": {
+                                "kind": "basic",
+                                "username": user,
+                                "password": pass,
+                            },
+                            "client_certificate": {
+                                "certificate": cert,
+                                "private_key": key,
+                            }
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        };
+
+        let before = rbi_row("svc-a", "old-pass-123", cert_a, "old-key-pem");
+        let after = rbi_row(
+            "svc-b",
+            "new-pass-456",
+            cert_b,
+            "secret://vault-prod/kv/rbi#key",
+        );
+
+        let changes = planned(&before, &after);
+        let debug_out = format!("{changes:?}");
+        assert!(!debug_out.contains("old-pass-123"));
+        assert!(!debug_out.contains("new-pass-456"));
+        assert!(!debug_out.contains("old-key-pem"));
+        assert!(!debug_out.contains("CERT-A-SECRET-SUBJECT"));
+        assert!(!debug_out.contains("CERT-B-SECRET-SUBJECT"));
+
+        // Basic.username stays visible; password and certificate PEM are marked as Credential;
+        // external secret:// reference is NOT blanked in redaction.
+        let username_change = changes
+            .iter()
+            .find(|c| c.path == "spec.options.remote_browser.egress_auth.http.username")
+            .unwrap();
+        assert!(!username_change.credential);
+        assert_eq!(username_change.from, Some(json!("svc-a")));
+        assert_eq!(username_change.to, Some(json!("svc-b")));
+
+        let password_change = changes
+            .iter()
+            .find(|c| c.path == "spec.options.remote_browser.egress_auth.http.password")
+            .unwrap();
+        assert!(password_change.credential);
+
+        let cert_change = changes
+            .iter()
+            .find(|c| c.path == "spec.options.remote_browser.egress_auth.client_certificate.certificate")
+            .unwrap();
+        assert!(cert_change.credential);
+    }
 }

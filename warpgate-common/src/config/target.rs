@@ -1,15 +1,18 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
+use poem::http::{HeaderName, HeaderValue};
 use poem_openapi::registry::{MetaSchemaRef, Registry};
 use poem_openapi::types::{IsObjectType, ParseError, ParseFromJSON, ParseResult, ToJSON, Type};
 use poem_openapi::{Enum, Object, Union};
 use rustls::{ClientConfig, RootCertStore};
+use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use warpgate_tls::{
     RustlsSetupError, ServerVerification, TlsCryptoLevel, TlsMode, add_pem_certificates,
-    configure_tls_connector,
+    configure_tls_connector, set_client_certificate,
 };
 
 use super::defaults::{
@@ -349,6 +352,116 @@ impl Default for RemoteBrowserSessionLimits {
     }
 }
 
+pub const MAX_EGRESS_AUTH_HEADERS: usize = 16;
+pub const MAX_EGRESS_MTLS_CERT_BYTES: usize = 262_144;
+pub const FORBIDDEN_EGRESS_AUTH_HEADERS: &[&str] = &[
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "proxy-authorization",
+    "proxy-authenticate",
+    "te",
+    "trailer",
+    "trailers",
+    "upgrade",
+    "http2-settings",
+    "sec-websocket-key",
+    "sec-websocket-version",
+    "sec-websocket-accept",
+    "sec-websocket-extensions",
+    "sec-websocket-protocol",
+    "expect",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "forwarded",
+];
+
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Default, Object, JsonSchema)]
+#[serde(default)]
+pub struct RemoteBrowserEgressAuth {
+    // Plain comment and NO `#[oai(default)]`: either wraps the Union in allOf,
+    // which typescript-fetch misgenerates.
+    pub http: RemoteBrowserHttpAuth,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_certificate: Option<RemoteBrowserMtlsAuth>,
+}
+
+impl RemoteBrowserEgressAuth {
+    pub const fn is_configured(&self) -> bool {
+        !matches!(self.http, RemoteBrowserHttpAuth::None(_)) || self.client_certificate.is_some()
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Union, JsonSchema)]
+#[serde(tag = "kind")]
+#[oai(discriminator_name = "kind", one_of)]
+pub enum RemoteBrowserHttpAuth {
+    #[serde(rename = "none")]
+    None(RemoteBrowserHttpNoneAuth),
+    #[serde(rename = "basic")]
+    Basic(RemoteBrowserBasicAuth),
+    #[serde(rename = "bearer")]
+    Bearer(RemoteBrowserBearerAuth),
+    #[serde(rename = "headers")]
+    Headers(RemoteBrowserCustomHeadersAuth),
+}
+
+impl Default for RemoteBrowserHttpAuth {
+    fn default() -> Self {
+        Self::None(RemoteBrowserHttpNoneAuth::default())
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Default, Object, JsonSchema)]
+pub struct RemoteBrowserHttpNoneAuth {}
+
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Default, Object, JsonSchema)]
+#[serde(default)]
+pub struct RemoteBrowserBasicAuth {
+    pub username: String,
+    pub password: MaybeSecretRef,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Default, Object, JsonSchema)]
+#[serde(default)]
+pub struct RemoteBrowserBearerAuth {
+    pub token: MaybeSecretRef,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Default, Object, JsonSchema)]
+#[serde(default)]
+pub struct RemoteBrowserInjectedHeader {
+    pub name: String,
+    pub value: MaybeSecretRef,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Default, Object, JsonSchema)]
+#[serde(default)]
+pub struct RemoteBrowserCustomHeadersAuth {
+    pub headers: Vec<RemoteBrowserInjectedHeader>,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Object, JsonSchema)]
+pub struct RemoteBrowserMtlsAuth {
+    #[schemars(with = "String")]
+    #[oai(validator(max_length = 262144))]
+    pub certificate: Secret<String>,
+    pub private_key: MaybeSecretRef,
+}
+
+impl Default for RemoteBrowserMtlsAuth {
+    fn default() -> Self {
+        Self {
+            certificate: Secret::new(String::new()),
+            private_key: MaybeSecretRef::default(),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Default, Object, JsonSchema)]
 #[serde(default)]
 pub struct TargetRemoteBrowserOptions {
@@ -368,6 +481,9 @@ pub struct TargetRemoteBrowserOptions {
 
     #[oai(default)]
     pub session_limits: RemoteBrowserSessionLimits,
+
+    #[oai(default)]
+    pub egress_auth: RemoteBrowserEgressAuth,
 }
 
 // `#[serde(default)]` sits on the container, not on each field, so that
@@ -999,7 +1115,21 @@ impl TargetSecrets for TargetRdpOptions {
 
 impl TargetSecrets for TargetRemoteBrowserOptions {
     fn secrets_mut(&mut self) -> Vec<&mut MaybeSecretRef> {
-        vec![]
+        let mut slots = Vec::new();
+        match &mut self.egress_auth.http {
+            RemoteBrowserHttpAuth::None(_) => {}
+            RemoteBrowserHttpAuth::Basic(auth) => slots.push(&mut auth.password),
+            RemoteBrowserHttpAuth::Bearer(auth) => slots.push(&mut auth.token),
+            RemoteBrowserHttpAuth::Headers(auth) => {
+                for header in &mut auth.headers {
+                    slots.push(&mut header.value);
+                }
+            }
+        }
+        if let Some(mtls) = &mut self.egress_auth.client_certificate {
+            slots.push(&mut mtls.private_key);
+        }
+        slots
     }
 }
 
@@ -1019,6 +1149,123 @@ fn redact_url_userinfo(raw: &mut String) {
     }
 }
 
+pub fn validate_egress_basic_username(username: &str) -> Result<(), String> {
+    if username
+        .bytes()
+        .any(|b| b == b':' || b == b'\r' || b == b'\n' || b == b'\0')
+    {
+        return Err(
+            "basic auth username must not contain ':', CR, LF, or NUL characters".to_owned(),
+        );
+    }
+    Ok(())
+}
+
+pub fn validate_egress_basic_credentials(username: &str, password: &str) -> Result<(), String> {
+    validate_egress_basic_username(username)?;
+    if password
+        .bytes()
+        .any(|b| b == b'\r' || b == b'\n' || b == b'\0')
+    {
+        return Err("basic auth password must not contain CR, LF, or NUL characters".to_owned());
+    }
+    if username.is_empty() && password.is_empty() {
+        return Err("basic auth requires a non-empty username or password".to_owned());
+    }
+    Ok(())
+}
+
+pub fn validate_egress_bearer_token(token: &str) -> Result<(), String> {
+    if token.trim().is_empty() {
+        return Err("bearer token must not be empty".to_owned());
+    }
+    if !token.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(
+            "bearer token must contain only visible ASCII characters without whitespace or control bytes"
+                .to_owned(),
+        );
+    }
+    Ok(())
+}
+
+pub fn validate_egress_header_name(name: &str) -> Result<HeaderName, String> {
+    let parsed = HeaderName::from_bytes(name.as_bytes())
+        .map_err(|_| format!("invalid HTTP header name '{name}'"))?;
+    if FORBIDDEN_EGRESS_AUTH_HEADERS.contains(&parsed.as_str()) {
+        return Err(format!(
+            "HTTP header '{}' is forbidden in egress authentication",
+            parsed.as_str()
+        ));
+    }
+    Ok(parsed)
+}
+
+pub fn validate_egress_header_value(value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err("custom header value must not be empty".to_owned());
+    }
+    if value
+        .bytes()
+        .any(|b| b == b'\r' || b == b'\n' || b == b'\0' || (b != b'\t' && !(0x20..=0x7e).contains(&b)))
+    {
+        return Err(
+            "custom header value must contain only visible ASCII characters, spaces, or tabs"
+                .to_owned(),
+        );
+    }
+    HeaderValue::from_str(value)
+        .map_err(|_| "custom header value is not a valid RFC 9110 header value".to_owned())?;
+    Ok(())
+}
+
+pub fn validate_egress_mtls_certificate_pem(
+    cert_pem: &str,
+) -> Result<Vec<CertificateDer<'static>>, String> {
+    if cert_pem.len() > MAX_EGRESS_MTLS_CERT_BYTES {
+        return Err(format!(
+            "client certificate PEM exceeds maximum size of {MAX_EGRESS_MTLS_CERT_BYTES} bytes"
+        ));
+    }
+    if cert_pem.trim().is_empty() {
+        return Err("client certificate PEM must not be empty".to_owned());
+    }
+    let has_private_key_header = cert_pem.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed.starts_with("-----BEGIN ") && trimmed.contains("PRIVATE KEY")
+    });
+    if has_private_key_header || PrivateKeyDer::from_pem_slice(cert_pem.as_bytes()).is_ok() {
+        return Err(
+            "client certificate field must not contain a PEM private key; place the private key in private_key"
+                .to_owned(),
+        );
+    }
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("invalid client certificate PEM: {e}"))?;
+    if certs.is_empty() {
+        return Err("client certificate PEM contains no valid X.509 certificates".to_owned());
+    }
+    Ok(certs)
+}
+
+pub fn validate_egress_mtls_pair(
+    cert_pem: &str,
+    key_pem: &str,
+    crypto_level: TlsCryptoLevel,
+) -> Result<Vec<CertificateDer<'static>>, String> {
+    let certs = validate_egress_mtls_certificate_pem(cert_pem)?;
+    if key_pem.trim().is_empty() {
+        return Err("client certificate private key must not be empty".to_owned());
+    }
+    let _ = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
+        .map_err(|e| format!("invalid client private key PEM: {e}"))?;
+    let mut cfg = configure_tls_connector(ServerVerification::Skip, crypto_level)
+        .map_err(|e| format!("failed to initialize TLS config for mTLS validation: {e}"))?;
+    set_client_certificate(&mut cfg, cert_pem.as_bytes(), key_pem.as_bytes())
+        .map_err(|e| format!("client certificate and private key do not match or are invalid: {e}"))?;
+    Ok(certs)
+}
+
 impl TargetRemoteBrowserOptions {
     pub fn redact_credentials(&mut self) {
         // Redact auth from the URL and allowed origins, mirroring
@@ -1027,6 +1274,120 @@ impl TargetRemoteBrowserOptions {
         for origin in &mut self.allowed_origins {
             redact_url_userinfo(origin);
         }
+        if let Some(mtls) = &mut self.egress_auth.client_certificate {
+            mtls.certificate = Secret::new(String::new());
+        }
+    }
+
+    pub fn validate_egress_auth(&self) -> Result<(), String> {
+        if !self.egress_auth.is_configured() {
+            return Ok(());
+        }
+
+        let parsed_url = url::Url::parse(&self.url)
+            .map_err(|e| format!("invalid target URL for egress authentication: {e}"))?;
+        if parsed_url.scheme() != "https" || !parsed_url.has_host() {
+            return Err("egress authentication requires an https:// target URL".to_owned());
+        }
+        if self.tls.mode == TlsMode::Disabled {
+            return Err(
+                "egress authentication cannot be enabled when target TLS mode is disabled"
+                    .to_owned(),
+            );
+        }
+
+        match &self.egress_auth.http {
+            RemoteBrowserHttpAuth::None(_) => {}
+            RemoteBrowserHttpAuth::Basic(auth) => {
+                validate_egress_basic_username(&auth.username)?;
+                match &auth.password {
+                    MaybeSecretRef::Inline(stored) => {
+                        let revealed = stored
+                            .reveal()
+                            .map_err(|e| format!("failed to decrypt basic auth password: {e}"))?;
+                        validate_egress_basic_credentials(&auth.username, revealed.expose_secret())?;
+                    }
+                    MaybeSecretRef::Reference(_) => {}
+                    MaybeSecretRef::Malformed(_) => {
+                        return Err(
+                            "malformed secret reference in basic auth password".to_owned(),
+                        );
+                    }
+                }
+            }
+            RemoteBrowserHttpAuth::Bearer(auth) => match &auth.token {
+                MaybeSecretRef::Inline(stored) => {
+                    let revealed = stored
+                        .reveal()
+                        .map_err(|e| format!("failed to decrypt bearer token: {e}"))?;
+                    validate_egress_bearer_token(revealed.expose_secret())?;
+                }
+                MaybeSecretRef::Reference(_) => {}
+                MaybeSecretRef::Malformed(_) => {
+                    return Err("malformed secret reference in bearer token".to_owned());
+                }
+            },
+            RemoteBrowserHttpAuth::Headers(auth) => {
+                if auth.headers.is_empty() || auth.headers.len() > MAX_EGRESS_AUTH_HEADERS {
+                    return Err(format!(
+                        "custom headers auth requires between 1 and {MAX_EGRESS_AUTH_HEADERS} headers"
+                    ));
+                }
+                let mut seen = HashSet::with_capacity(auth.headers.len());
+                for header in &auth.headers {
+                    let parsed_name = validate_egress_header_name(&header.name)?;
+                    if !seen.insert(parsed_name.as_str().to_owned()) {
+                        return Err(format!(
+                            "duplicate custom header '{}' (header names are case-insensitive)",
+                            parsed_name.as_str()
+                        ));
+                    }
+                    match &header.value {
+                        MaybeSecretRef::Inline(stored) => {
+                            let revealed = stored.reveal().map_err(|e| {
+                                format!(
+                                    "failed to decrypt value for custom header '{}': {e}",
+                                    parsed_name.as_str()
+                                )
+                            })?;
+                            validate_egress_header_value(revealed.expose_secret())?;
+                        }
+                        MaybeSecretRef::Reference(_) => {}
+                        MaybeSecretRef::Malformed(_) => {
+                            return Err(format!(
+                                "malformed secret reference in custom header '{}'",
+                                parsed_name.as_str()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(mtls) = &self.egress_auth.client_certificate {
+            let cert_pem = mtls.certificate.expose_secret();
+            validate_egress_mtls_certificate_pem(cert_pem)?;
+            match &mtls.private_key {
+                MaybeSecretRef::Inline(stored) => {
+                    let revealed = stored
+                        .reveal()
+                        .map_err(|e| format!("failed to decrypt client private key: {e}"))?;
+                    validate_egress_mtls_pair(
+                        cert_pem,
+                        revealed.expose_secret(),
+                        self.tls.crypto_level,
+                    )?;
+                }
+                MaybeSecretRef::Reference(_) => {}
+                MaybeSecretRef::Malformed(_) => {
+                    return Err(
+                        "malformed secret reference in client certificate private key".to_owned(),
+                    );
+                }
+            }
+        }
+
+        Ok(())
     }
 }
 
@@ -1472,6 +1833,39 @@ mod tests {
             certificate: "c".to_string().into(),
             private_key: secret(),
         });
+        let mut rbi_basic: TargetRemoteBrowserOptions =
+            serde_json::from_str(r#"{"url":"https://app.example.com"}"#).unwrap();
+        rbi_basic.egress_auth.http =
+            super::RemoteBrowserHttpAuth::Basic(super::RemoteBrowserBasicAuth {
+                username: "svc".into(),
+                password: secret(),
+            });
+        let mut rbi_bearer: TargetRemoteBrowserOptions =
+            serde_json::from_str(r#"{"url":"https://app.example.com"}"#).unwrap();
+        rbi_bearer.egress_auth.http =
+            super::RemoteBrowserHttpAuth::Bearer(super::RemoteBrowserBearerAuth {
+                token: secret(),
+            });
+        let mut rbi_headers_and_mtls: TargetRemoteBrowserOptions =
+            serde_json::from_str(r#"{"url":"https://app.example.com"}"#).unwrap();
+        rbi_headers_and_mtls.egress_auth = super::RemoteBrowserEgressAuth {
+            http: super::RemoteBrowserHttpAuth::Headers(super::RemoteBrowserCustomHeadersAuth {
+                headers: vec![
+                    super::RemoteBrowserInjectedHeader {
+                        name: "X-Api-Key".into(),
+                        value: secret(),
+                    },
+                    super::RemoteBrowserInjectedHeader {
+                        name: "X-Tenant".into(),
+                        value: secret(),
+                    },
+                ],
+            }),
+            client_certificate: Some(super::RemoteBrowserMtlsAuth {
+                certificate: "c".to_string().into(),
+                private_key: secret(),
+            }),
+        };
 
         for mut options in [
             TargetOptions::Ssh(ssh),
@@ -1485,6 +1879,9 @@ mod tests {
             TargetOptions::RemoteBrowser(
                 serde_json::from_str(r#"{"url":"https://app.example.com"}"#).unwrap(),
             ),
+            TargetOptions::RemoteBrowser(rbi_basic),
+            TargetOptions::RemoteBrowser(rbi_bearer),
+            TargetOptions::RemoteBrowser(rbi_headers_and_mtls),
         ] {
             let rendered = serde_json::to_value(&options).unwrap();
             assert_eq!(
@@ -1653,6 +2050,7 @@ mod tests {
                     height: 1440,
                 }),
             },
+            egress_auth: super::RemoteBrowserEgressAuth::default(),
         });
 
         let json = serde_json::to_string(&options).unwrap();
@@ -1707,6 +2105,384 @@ mod tests {
             };
             options.redact_credentials();
             assert_eq!(options.url, redacted, "{url}");
+        }
+    }
+
+    fn generate_test_cert_and_key() -> (String, String) {
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let params = rcgen::CertificateParams::new(vec!["client.internal".to_owned()]).unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        (cert.pem(), key.serialize_pem())
+    }
+
+    #[test]
+    fn remote_browser_egress_auth_defaults_and_openapi_discriminator() {
+        use poem_openapi::types::{ParseFromJSON, ToJSON};
+
+        use super::{
+            RemoteBrowserBasicAuth, RemoteBrowserBearerAuth, RemoteBrowserCustomHeadersAuth,
+            RemoteBrowserEgressAuth, RemoteBrowserHttpAuth, RemoteBrowserInjectedHeader,
+        };
+
+        let opts: TargetRemoteBrowserOptions =
+            serde_json::from_str(r#"{"url":"https://app.example.com"}"#).unwrap();
+        assert!(!opts.egress_auth.is_configured());
+        assert_eq!(opts.egress_auth, RemoteBrowserEgressAuth::default());
+
+        // Serde uses lowercase discriminators; OpenAPI uses PascalCase discriminators.
+        for (auth, serde_kind, oai_kind) in [
+            (RemoteBrowserHttpAuth::default(), "none", "None"),
+            (
+                RemoteBrowserHttpAuth::Basic(RemoteBrowserBasicAuth {
+                    username: "svc".into(),
+                    password: MaybeSecretRef::Inline("pw".to_owned().into()),
+                }),
+                "basic",
+                "Basic",
+            ),
+            (
+                RemoteBrowserHttpAuth::Bearer(RemoteBrowserBearerAuth {
+                    token: MaybeSecretRef::Inline("tok-123".to_owned().into()),
+                }),
+                "bearer",
+                "Bearer",
+            ),
+            (
+                RemoteBrowserHttpAuth::Headers(RemoteBrowserCustomHeadersAuth {
+                    headers: vec![RemoteBrowserInjectedHeader {
+                        name: "X-Api-Key".into(),
+                        value: MaybeSecretRef::Inline("val-1".to_owned().into()),
+                    }],
+                }),
+                "headers",
+                "Headers",
+            ),
+        ] {
+            let serde_val = serde_json::to_value(&auth).unwrap();
+            assert_eq!(serde_val["kind"], serde_kind);
+            let roundtrip: RemoteBrowserHttpAuth = serde_json::from_value(serde_val).unwrap();
+            assert_eq!(roundtrip, auth);
+
+            let oai_val = auth.to_json().unwrap();
+            assert_eq!(oai_val["kind"], oai_kind);
+            let oai_rt = RemoteBrowserHttpAuth::parse_from_json(Some(oai_val)).unwrap();
+            assert_eq!(oai_rt, auth);
+        }
+    }
+
+    #[test]
+    fn remote_browser_egress_auth_redaction_and_secret_references() {
+        use super::{
+            RemoteBrowserBasicAuth, RemoteBrowserCustomHeadersAuth, RemoteBrowserEgressAuth,
+            RemoteBrowserHttpAuth, RemoteBrowserInjectedHeader, RemoteBrowserMtlsAuth,
+            TargetSecrets,
+        };
+
+        let (cert_pem, key_pem) = generate_test_cert_and_key();
+
+        // Inline secrets + mTLS cert must be redacted while Basic.username and header names survive.
+        let mut opts = TargetRemoteBrowserOptions {
+            url: "https://app.example.com".into(),
+            egress_auth: RemoteBrowserEgressAuth {
+                http: RemoteBrowserHttpAuth::Basic(RemoteBrowserBasicAuth {
+                    username: "breakglass-svc".into(),
+                    password: MaybeSecretRef::Inline("super-secret-pass".to_owned().into()),
+                }),
+                client_certificate: Some(RemoteBrowserMtlsAuth {
+                    certificate: cert_pem.clone().into(),
+                    private_key: MaybeSecretRef::Inline(key_pem.clone().into()),
+                }),
+            },
+            ..Default::default()
+        };
+        let target_opts = TargetOptions::RemoteBrowser(opts.clone());
+        assert!(target_opts.secret_references().is_empty());
+        let redacted = serde_json::to_value(target_opts.redacted()).unwrap();
+        let rbi = &redacted["remote_browser"];
+        assert_eq!(rbi["egress_auth"]["http"]["username"], "breakglass-svc");
+        assert_eq!(rbi["egress_auth"]["http"]["password"], "");
+        assert_eq!(rbi["egress_auth"]["client_certificate"]["certificate"], "");
+        assert_eq!(rbi["egress_auth"]["client_certificate"]["private_key"], "");
+        let rendered = redacted.to_string();
+        assert!(!rendered.contains("super-secret-pass"));
+        assert!(!rendered.contains("BEGIN CERTIFICATE"));
+        assert!(!rendered.contains("BEGIN PRIVATE KEY"));
+
+        // External secret:// references survive redaction and are collected by secret_references(),
+        // while inline/malformed header values are cleared and header names are preserved.
+        opts.egress_auth = RemoteBrowserEgressAuth {
+            http: RemoteBrowserHttpAuth::Headers(RemoteBrowserCustomHeadersAuth {
+                headers: vec![
+                    RemoteBrowserInjectedHeader {
+                        name: "X-Api-Key".into(),
+                        value: reference(),
+                    },
+                    RemoteBrowserInjectedHeader {
+                        name: "X-Legacy".into(),
+                        value: MaybeSecretRef::Malformed(MALFORMED.into()),
+                    },
+                ],
+            }),
+            client_certificate: Some(RemoteBrowserMtlsAuth {
+                certificate: cert_pem.into(),
+                private_key: reference(),
+            }),
+        };
+        let target_opts = TargetOptions::RemoteBrowser(opts);
+        let refs = target_opts.secret_references();
+        assert_eq!(refs.len(), 2);
+        assert!(refs.iter().all(|r| r.to_string() == REFERENCE));
+
+        let redacted = serde_json::to_value(target_opts.redacted()).unwrap();
+        let headers = &redacted["remote_browser"]["egress_auth"]["http"]["headers"];
+        assert_eq!(headers[0]["name"], "X-Api-Key");
+        assert_eq!(headers[0]["value"], REFERENCE);
+        assert_eq!(headers[1]["name"], "X-Legacy");
+        assert_eq!(headers[1]["value"], "");
+        assert_eq!(
+            redacted["remote_browser"]["egress_auth"]["client_certificate"]["certificate"],
+            ""
+        );
+        assert_eq!(
+            redacted["remote_browser"]["egress_auth"]["client_certificate"]["private_key"],
+            REFERENCE
+        );
+
+        // Encrypting inline secrets does not fail and mutates slots via TargetSecrets.
+        target_opts.clone().secrets_mut();
+    }
+
+    #[test]
+    fn remote_browser_egress_auth_validation_rules_and_encrypted_envelope() {
+        use super::{
+            FORBIDDEN_EGRESS_AUTH_HEADERS, RemoteBrowserBasicAuth, RemoteBrowserBearerAuth,
+            RemoteBrowserCustomHeadersAuth, RemoteBrowserEgressAuth, RemoteBrowserHttpAuth,
+            RemoteBrowserInjectedHeader, RemoteBrowserMtlsAuth,
+        };
+
+        let (cert_pem, key_pem) = generate_test_cert_and_key();
+        let (other_cert_pem, _) = generate_test_cert_and_key();
+
+        // Plaintext HTTP target rejected when egress_auth is configured.
+        let mut http_target = TargetRemoteBrowserOptions {
+            url: "http://app.internal".into(),
+            egress_auth: RemoteBrowserEgressAuth {
+                http: RemoteBrowserHttpAuth::Bearer(RemoteBrowserBearerAuth {
+                    token: MaybeSecretRef::Inline("tok123".to_owned().into()),
+                }),
+                client_certificate: None,
+            },
+            ..Default::default()
+        };
+        assert!(http_target.validate_egress_auth().is_err());
+
+        // TlsMode::Disabled rejected even on https:// URL.
+        http_target.url = "https://app.internal".into();
+        http_target.tls.mode = TlsMode::Disabled;
+        assert!(http_target.validate_egress_auth().is_err());
+        http_target.tls.mode = TlsMode::Required;
+        assert!(http_target.validate_egress_auth().is_ok());
+
+        // Basic auth validation: colon, CRLF/NUL, empty credentials rejected.
+        for (user, pass, expect_ok) in [
+            ("svc", "secret", true),
+            ("svc", "", true),
+            ("", "secret", true),
+            ("", "", false),
+            ("bad:user", "secret", false),
+            ("bad\r\nuser", "secret", false),
+            ("svc", "bad\npass", false),
+            ("svc", "bad\0pass", false),
+        ] {
+            let opts = TargetRemoteBrowserOptions {
+                url: "https://app.internal".into(),
+                egress_auth: RemoteBrowserEgressAuth {
+                    http: RemoteBrowserHttpAuth::Basic(RemoteBrowserBasicAuth {
+                        username: user.into(),
+                        password: MaybeSecretRef::Inline(pass.to_owned().into()),
+                    }),
+                    client_certificate: None,
+                },
+                ..Default::default()
+            };
+            assert_eq!(opts.validate_egress_auth().is_ok(), expect_ok, "{user:?}/{pass:?}");
+        }
+
+        // Bearer validation: empty, whitespace, CTL rejected.
+        for (tok, expect_ok) in [
+            ("eyJhbGciOiJIUzI1NiJ9.payload.sig", true),
+            ("", false),
+            ("   ", false),
+            ("has space", false),
+            ("bad\r\ntok", false),
+            ("bad\0tok", false),
+        ] {
+            let opts = TargetRemoteBrowserOptions {
+                url: "https://app.internal".into(),
+                egress_auth: RemoteBrowserEgressAuth {
+                    http: RemoteBrowserHttpAuth::Bearer(RemoteBrowserBearerAuth {
+                        token: MaybeSecretRef::Inline(tok.to_owned().into()),
+                    }),
+                    client_certificate: None,
+                },
+                ..Default::default()
+            };
+            assert_eq!(opts.validate_egress_auth().is_ok(), expect_ok, "{tok:?}");
+        }
+
+        // Custom headers validation: count 1..=16, case-insensitive uniqueness, forbidden blocklist, CR/LF/NUL.
+        let empty_headers = TargetRemoteBrowserOptions {
+            url: "https://app.internal".into(),
+            egress_auth: RemoteBrowserEgressAuth {
+                http: RemoteBrowserHttpAuth::Headers(RemoteBrowserCustomHeadersAuth {
+                    headers: vec![],
+                }),
+                client_certificate: None,
+            },
+            ..Default::default()
+        };
+        assert!(empty_headers.validate_egress_auth().is_err());
+
+        let too_many_headers = TargetRemoteBrowserOptions {
+            url: "https://app.internal".into(),
+            egress_auth: RemoteBrowserEgressAuth {
+                http: RemoteBrowserHttpAuth::Headers(RemoteBrowserCustomHeadersAuth {
+                    headers: (0..17)
+                        .map(|i| RemoteBrowserInjectedHeader {
+                            name: format!("X-Header-{i}"),
+                            value: MaybeSecretRef::Inline("val".to_owned().into()),
+                        })
+                        .collect(),
+                }),
+                client_certificate: None,
+            },
+            ..Default::default()
+        };
+        assert!(too_many_headers.validate_egress_auth().is_err());
+
+        let dup_headers = TargetRemoteBrowserOptions {
+            url: "https://app.internal".into(),
+            egress_auth: RemoteBrowserEgressAuth {
+                http: RemoteBrowserHttpAuth::Headers(RemoteBrowserCustomHeadersAuth {
+                    headers: vec![
+                        RemoteBrowserInjectedHeader {
+                            name: "X-Api-Key".into(),
+                            value: MaybeSecretRef::Inline("a".to_owned().into()),
+                        },
+                        RemoteBrowserInjectedHeader {
+                            name: "x-api-key".into(),
+                            value: MaybeSecretRef::Inline("b".to_owned().into()),
+                        },
+                    ],
+                }),
+                client_certificate: None,
+            },
+            ..Default::default()
+        };
+        assert!(dup_headers.validate_egress_auth().is_err());
+
+        for forbidden in FORBIDDEN_EGRESS_AUTH_HEADERS {
+            let opts = TargetRemoteBrowserOptions {
+                url: "https://app.internal".into(),
+                egress_auth: RemoteBrowserEgressAuth {
+                    http: RemoteBrowserHttpAuth::Headers(RemoteBrowserCustomHeadersAuth {
+                        headers: vec![RemoteBrowserInjectedHeader {
+                            name: (*forbidden).to_owned(),
+                            value: MaybeSecretRef::Inline("val".to_owned().into()),
+                        }],
+                    }),
+                    client_certificate: None,
+                },
+                ..Default::default()
+            };
+            assert!(
+                opts.validate_egress_auth().is_err(),
+                "forbidden header {forbidden} must be rejected"
+            );
+        }
+
+        // Pseudo-header and CRLF header value rejected.
+        for (name, val) in [
+            (":authority", "app.internal"),
+            ("X-Good", "bad\r\nInjected: 1"),
+            ("X-Good", "bad\0val"),
+            ("X-Good", ""),
+        ] {
+            let opts = TargetRemoteBrowserOptions {
+                url: "https://app.internal".into(),
+                egress_auth: RemoteBrowserEgressAuth {
+                    http: RemoteBrowserHttpAuth::Headers(RemoteBrowserCustomHeadersAuth {
+                        headers: vec![RemoteBrowserInjectedHeader {
+                            name: name.into(),
+                            value: MaybeSecretRef::Inline(val.to_owned().into()),
+                        }],
+                    }),
+                    client_certificate: None,
+                },
+                ..Default::default()
+            };
+            assert!(opts.validate_egress_auth().is_err(), "{name}={val:?}");
+        }
+
+        // mTLS validation: valid pair passes; private key in certificate rejected; mismatched key rejected.
+        let valid_mtls = TargetRemoteBrowserOptions {
+            url: "https://app.internal".into(),
+            egress_auth: RemoteBrowserEgressAuth {
+                http: RemoteBrowserHttpAuth::default(),
+                client_certificate: Some(RemoteBrowserMtlsAuth {
+                    certificate: cert_pem.clone().into(),
+                    private_key: MaybeSecretRef::Inline(key_pem.clone().into()),
+                }),
+            },
+            ..Default::default()
+        };
+        assert!(valid_mtls.validate_egress_auth().is_ok());
+
+        let key_in_cert = TargetRemoteBrowserOptions {
+            url: "https://app.internal".into(),
+            egress_auth: RemoteBrowserEgressAuth {
+                http: RemoteBrowserHttpAuth::default(),
+                client_certificate: Some(RemoteBrowserMtlsAuth {
+                    certificate: format!("{cert_pem}\n{key_pem}").into(),
+                    private_key: MaybeSecretRef::Inline(key_pem.clone().into()),
+                }),
+            },
+            ..Default::default()
+        };
+        assert!(key_in_cert.validate_egress_auth().is_err());
+
+        let mismatched_mtls = TargetRemoteBrowserOptions {
+            url: "https://app.internal".into(),
+            egress_auth: RemoteBrowserEgressAuth {
+                http: RemoteBrowserHttpAuth::default(),
+                client_certificate: Some(RemoteBrowserMtlsAuth {
+                    certificate: other_cert_pem.into(),
+                    private_key: MaybeSecretRef::Inline(key_pem.clone().into()),
+                }),
+            },
+            ..Default::default()
+        };
+        assert!(mismatched_mtls.validate_egress_auth().is_err());
+
+        // Re-validating encrypted inline envelopes (`enc:v1:...`) succeeds transparently via reveal().
+        let mut encrypted_opts = TargetOptions::RemoteBrowser(TargetRemoteBrowserOptions {
+            url: "https://app.internal".into(),
+            egress_auth: RemoteBrowserEgressAuth {
+                http: RemoteBrowserHttpAuth::Bearer(RemoteBrowserBearerAuth {
+                    token: MaybeSecretRef::Inline("tok-secret-value".to_owned().into()),
+                }),
+                client_certificate: Some(RemoteBrowserMtlsAuth {
+                    certificate: cert_pem.into(),
+                    private_key: MaybeSecretRef::Inline(key_pem.into()),
+                }),
+            },
+            ..Default::default()
+        });
+        encrypted_opts.encrypt_all().unwrap();
+        if let TargetOptions::RemoteBrowser(rbi) = &encrypted_opts {
+            assert!(rbi.validate_egress_auth().is_ok());
+        } else {
+            panic!("expected RemoteBrowser");
         }
     }
 }

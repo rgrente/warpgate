@@ -3,11 +3,14 @@
     import { Button, FormGroup, Input } from '@sveltestrap/sveltestrap'
     import {
         RemoteBrowserClipboardMode,
+        type RemoteBrowserHttpAuth,
         type TargetOptionsTargetRemoteBrowserOptions,
         TlsMode,
     } from 'admin/lib/api'
     import Section from 'admin/lib/Section.svelte'
+    import { adminPermissions } from 'admin/lib/store'
     import InfoBox from 'common/InfoBox.svelte'
+    import SecretRefInput from 'common/SecretRefInput.svelte'
     import Fa from 'svelte-fa'
     import TlsConfiguration from '../../../TlsConfiguration.svelte'
 
@@ -17,9 +20,11 @@
         options: TargetOptionsTargetRemoteBrowserOptions
     }
 
-    let { options = $bindable() }: Props = $props()
+    let { id, name, options = $bindable() }: Props = $props()
 
     let newOrigin = $state('')
+
+    const MAX_EGRESS_HEADERS = 16
 
     $effect(() => {
         if (!options.tls) {
@@ -36,7 +41,87 @@
                 print: false,
             }
         }
+        if (!options.egressAuth) {
+            options.egressAuth = {
+                http: { kind: 'None' },
+            }
+        }
     })
+
+    let egressAuthConfigured = $derived(
+        Boolean(
+            options.egressAuth &&
+                (options.egressAuth.http.kind !== 'None' ||
+                    options.egressAuth.clientCertificate !== undefined),
+        ),
+    )
+
+    let targetUrlIsHttps = $derived(
+        (options.url ?? '').trim().toLowerCase().startsWith('https://'),
+    )
+
+    let tlsIsDisabled = $derived(options.tls?.mode === TlsMode.Disabled)
+
+    function setHttpAuthKind(kind: RemoteBrowserHttpAuth['kind']) {
+        if (!options.egressAuth) {
+            options.egressAuth = { http: { kind: 'None' } }
+        }
+        if (options.egressAuth.http.kind === kind) {
+            return
+        }
+        if (kind === 'None') {
+            options.egressAuth.http = { kind: 'None' }
+        } else if (kind === 'Basic') {
+            options.egressAuth.http = {
+                kind: 'Basic',
+                username: '',
+                password: '',
+            }
+        } else if (kind === 'Bearer') {
+            options.egressAuth.http = {
+                kind: 'Bearer',
+                token: '',
+            }
+        } else {
+            options.egressAuth.http = {
+                kind: 'Headers',
+                headers: [{ name: '', value: '' }],
+            }
+        }
+    }
+
+    function addInjectedHeader() {
+        if (options.egressAuth?.http.kind !== 'Headers') {
+            return
+        }
+        const current = options.egressAuth.http.headers
+        if (current.length >= MAX_EGRESS_HEADERS) {
+            return
+        }
+        options.egressAuth.http.headers = [...current, { name: '', value: '' }]
+    }
+
+    function removeInjectedHeader(index: number) {
+        if (options.egressAuth?.http.kind !== 'Headers') {
+            return
+        }
+        options.egressAuth.http.headers =
+            options.egressAuth.http.headers.filter((_, idx) => idx !== index)
+    }
+
+    function toggleClientCertificate() {
+        if (!options.egressAuth) {
+            options.egressAuth = { http: { kind: 'None' } }
+        }
+        if (options.egressAuth.clientCertificate) {
+            options.egressAuth.clientCertificate = undefined
+        } else {
+            options.egressAuth.clientCertificate = {
+                certificate: '',
+                privateKey: '',
+            }
+        }
+    }
 
     function addOrigin() {
         const trimmed = newOrigin.trim()
@@ -113,10 +198,7 @@
     </FormGroup>
 
     {#if options.tls}
-        <TlsConfiguration
-            bind:value={options.tls}
-            allowCustomCa={true}
-        />
+        <TlsConfiguration bind:value={options.tls} allowCustomCa={true} />
     {/if}
 </Section>
 
@@ -139,12 +221,7 @@
                     }
                 }}
             >
-            <Button
-                type="button"
-                color="secondary"
-                outline
-                onclick={addOrigin}
-            >
+            <Button type="button" color="secondary" outline onclick={addOrigin}>
                 <Fa icon={faPlus} fw />
                 Add
             </Button>
@@ -178,10 +255,7 @@
         {/if}
     </div>
 
-    <label
-        for="allowPrivateEgress"
-        class="d-flex align-items-center mb-2"
-    >
+    <label for="allowPrivateEgress" class="d-flex align-items-center mb-2">
         <Input
             id="allowPrivateEgress"
             class="mb-0 me-2"
@@ -198,6 +272,161 @@
         management addresses remain unconditionally blocked even when private
         egress is enabled.
     </InfoBox>
+</Section>
+
+<Section title="Egress authentication" id="egress-authentication">
+    {#if options.egressAuth}
+        {@const egressAuth = options.egressAuth}
+        <InfoBox>
+            HTTP credentials and upstream mTLS client certificates are injected
+            exclusively by Warpgate's host-side egress proxy on the exact target
+            origin over HTTPS and are never exposed to the operator browser,
+            broker, or guest microVM.
+        </InfoBox>
+
+        {#if egressAuthConfigured && (!targetUrlIsHttps || tlsIsDisabled)}
+            <InfoBox variant="warning">
+                Egress authentication requires an <code>https://</code> Target
+                URL and TLS must not be disabled.
+            </InfoBox>
+        {/if}
+
+        <FormGroup floating label="HTTP authentication">
+            <select
+                class="form-control"
+                disabled={!$adminPermissions.targetsEdit}
+                value={egressAuth.http.kind}
+                onchange={e =>
+                    setHttpAuthKind(
+                        e.currentTarget.value as RemoteBrowserHttpAuth['kind'],
+                    )}
+            >
+                <option value="None">None</option>
+                <option value="Basic">HTTP Basic</option>
+                <option value="Bearer">Bearer token</option>
+                <option value="Headers">Custom headers</option>
+            </select>
+        </FormGroup>
+
+        {#if options.egressAuth.http.kind === 'Basic'}
+            <FormGroup floating label="Username">
+                <input
+                    class="form-control"
+                    type="text"
+                    autocomplete="off"
+                    disabled={!$adminPermissions.targetsEdit}
+                    bind:value={options.egressAuth.http.username}
+                >
+            </FormGroup>
+            <SecretRefInput
+                bind:value={options.egressAuth.http.password}
+                inlineLabel="Password"
+                disabled={!$adminPermissions.targetsEdit}
+                intendedUsage={{ kind: 'Target', id, name }}
+            />
+        {:else if options.egressAuth.http.kind === 'Bearer'}
+            <SecretRefInput
+                bind:value={options.egressAuth.http.token}
+                inlineLabel="Bearer token"
+                disabled={!$adminPermissions.targetsEdit}
+                intendedUsage={{ kind: 'Target', id, name }}
+            />
+        {:else if options.egressAuth.http.kind === 'Headers'}
+            <div class="mb-3">
+                {#each options.egressAuth.http.headers as header, i (i)}
+                    <div class="d-flex align-items-start gap-2 mb-2">
+                        <FormGroup
+                            floating
+                            label="Header name"
+                            class="flex-shrink-0"
+                            style="width: 14rem;"
+                        >
+                            <input
+                                class="form-control font-monospace"
+                                type="text"
+                                placeholder="X-Api-Key"
+                                autocomplete="off"
+                                disabled={!$adminPermissions.targetsEdit}
+                                bind:value={header.name}
+                            >
+                        </FormGroup>
+                        <SecretRefInput
+                            bind:value={header.value}
+                            inlineLabel="Header value"
+                            disabled={!$adminPermissions.targetsEdit}
+                            intendedUsage={{ kind: 'Target', id, name }}
+                        />
+                        <Button
+                            type="button"
+                            color="link"
+                            class="text-danger px-1 mt-2"
+                            aria-label="Remove header"
+                            disabled={!$adminPermissions.targetsEdit ||
+                                options.egressAuth.http.headers.length <= 1}
+                            onclick={() => removeInjectedHeader(i)}
+                        >
+                            <Fa icon={faTrash} fw />
+                        </Button>
+                    </div>
+                {/each}
+                <Button
+                    type="button"
+                    color="secondary"
+                    outline
+                    size="sm"
+                    disabled={!$adminPermissions.targetsEdit ||
+                        options.egressAuth.http.headers.length >=
+                            MAX_EGRESS_HEADERS}
+                    onclick={addInjectedHeader}
+                >
+                    <Fa icon={faPlus} fw />
+                    Add header
+                </Button>
+                <small class="form-text text-muted d-block mt-1">
+                    Between 1 and {MAX_EGRESS_HEADERS} unique header names
+                    (case-insensitive). Hop-by-hop, framing, and routing headers
+                    are forbidden.
+                </small>
+            </div>
+        {/if}
+
+        <label for="rbiEnableMtls" class="d-flex align-items-center mb-3 mt-2">
+            <Input
+                id="rbiEnableMtls"
+                class="mb-0 me-2"
+                type="switch"
+                disabled={!$adminPermissions.targetsEdit}
+                checked={options.egressAuth.clientCertificate !== undefined}
+                on:change={toggleClientCertificate}
+            />
+            <div>Upstream mTLS client certificate</div>
+        </label>
+
+        {#if options.egressAuth.clientCertificate}
+            <FormGroup floating label="Client certificate (PEM)">
+                <textarea
+                    class="form-control font-monospace"
+                    style="height: 12rem;"
+                    placeholder="-----BEGIN CERTIFICATE-----"
+                    disabled={!$adminPermissions.targetsEdit}
+                    bind:value={options.egressAuth.clientCertificate
+                        .certificate}
+                ></textarea>
+                <small class="form-text text-muted">
+                    X.509 leaf certificate (and optional intermediate chain) in
+                    PEM format. Do not paste the private key here.
+                </small>
+            </FormGroup>
+            <SecretRefInput
+                bind:value={options.egressAuth.clientCertificate.privateKey}
+                inlineLabel="Client private key (PEM)"
+                multiline={true}
+                placeholder="-----BEGIN PRIVATE KEY-----"
+                disabled={!$adminPermissions.targetsEdit}
+                intendedUsage={{ kind: 'Target', id, name }}
+            />
+        {/if}
+    {/if}
 </Section>
 
 <Section title="Transfer policy" id="transfer-policy">

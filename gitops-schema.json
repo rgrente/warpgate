@@ -250,6 +250,28 @@
         }
       ]
     },
+    "RemoteBrowserBasicAuth": {
+      "properties": {
+        "password": {
+          "$ref": "#/$defs/MaybeSecretRef",
+          "default": ""
+        },
+        "username": {
+          "default": "",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "RemoteBrowserBearerAuth": {
+      "properties": {
+        "token": {
+          "$ref": "#/$defs/MaybeSecretRef",
+          "default": ""
+        }
+      },
+      "type": "object"
+    },
     "RemoteBrowserClipboardMode": {
       "enum": [
         "disabled",
@@ -258,6 +280,133 @@
         "bidirectional"
       ],
       "type": "string"
+    },
+    "RemoteBrowserCustomHeadersAuth": {
+      "properties": {
+        "headers": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/RemoteBrowserInjectedHeader"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "RemoteBrowserEgressAuth": {
+      "properties": {
+        "client_certificate": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RemoteBrowserMtlsAuth"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "http": {
+          "$ref": "#/$defs/RemoteBrowserHttpAuth",
+          "default": {
+            "kind": "none"
+          }
+        }
+      },
+      "type": "object",
+      "unevaluatedProperties": false
+    },
+    "RemoteBrowserHttpAuth": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/RemoteBrowserHttpNoneAuth",
+          "properties": {
+            "kind": {
+              "const": "none",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object",
+          "unevaluatedProperties": false
+        },
+        {
+          "$ref": "#/$defs/RemoteBrowserBasicAuth",
+          "properties": {
+            "kind": {
+              "const": "basic",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object",
+          "unevaluatedProperties": false
+        },
+        {
+          "$ref": "#/$defs/RemoteBrowserBearerAuth",
+          "properties": {
+            "kind": {
+              "const": "bearer",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object",
+          "unevaluatedProperties": false
+        },
+        {
+          "$ref": "#/$defs/RemoteBrowserCustomHeadersAuth",
+          "properties": {
+            "kind": {
+              "const": "headers",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object",
+          "unevaluatedProperties": false
+        }
+      ]
+    },
+    "RemoteBrowserHttpNoneAuth": {
+      "type": "object"
+    },
+    "RemoteBrowserInjectedHeader": {
+      "properties": {
+        "name": {
+          "default": "",
+          "type": "string"
+        },
+        "value": {
+          "$ref": "#/$defs/MaybeSecretRef",
+          "default": ""
+        }
+      },
+      "type": "object",
+      "unevaluatedProperties": false
+    },
+    "RemoteBrowserMtlsAuth": {
+      "properties": {
+        "certificate": {
+          "type": "string"
+        },
+        "private_key": {
+          "$ref": "#/$defs/MaybeSecretRef"
+        }
+      },
+      "required": [
+        "certificate",
+        "private_key"
+      ],
+      "type": "object",
+      "unevaluatedProperties": false
     },
     "RemoteBrowserSessionLimits": {
       "properties": {
@@ -934,6 +1083,14 @@
             "type": "string"
           },
           "type": "array"
+        },
+        "egress_auth": {
+          "$ref": "#/$defs/RemoteBrowserEgressAuth",
+          "default": {
+            "http": {
+              "kind": "none"
+            }
+          }
         },
         "session_limits": {
           "$ref": "#/$defs/RemoteBrowserSessionLimits",

@@ -80,6 +80,8 @@
         disabled?: boolean
         // When set, the value may also be entered directly, under this label
         inlineLabel?: string
+        multiline?: boolean
+        placeholder?: string
 
         intendedUsage?: SecretReferenceUsageInstance
     }
@@ -88,6 +90,8 @@
         value = $bindable(),
         disabled = false,
         inlineLabel,
+        multiline = false,
+        placeholder,
         intendedUsage,
     }: Props = $props()
 
@@ -256,19 +260,33 @@
         {/if}
     {:else}
         <FormGroup floating label={inlineLabel ?? ''} class="flex-grow-1">
-            <input
-                class="form-control"
-                type="password"
-                autocomplete="off"
-                {disabled}
-                bind:value
-            >
+            {#if multiline}
+                <textarea
+                    class="form-control font-monospace"
+                    style="height: 10rem;"
+                    autocomplete="off"
+                    {placeholder}
+                    {disabled}
+                    bind:value
+                ></textarea>
+            {:else}
+                <input
+                    class="form-control"
+                    type="password"
+                    autocomplete="off"
+                    {placeholder}
+                    {disabled}
+                    bind:value
+                >
+            {/if}
         </FormGroup>
         {#await loadSecretBackends() then backends}
             {#if backends.length}
-                <Tooltip target="useSecretButton">Use secret backend</Tooltip>
+                <Tooltip target="SecretRefInput-useSecretButton-{id}"
+                    >Use secret backend</Tooltip
+                >
                 <Button
-                    id="useSecretButton"
+                    id="SecretRefInput-useSecretButton-{id}"
                     type="button"
                     color="link"
                     class="px-0 mb-3 text-nowrap"

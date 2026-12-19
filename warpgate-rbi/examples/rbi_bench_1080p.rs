@@ -325,6 +325,7 @@ async fn main() {
                 height: args.height,
             }),
         },
+        egress_auth: Default::default(),
     };
     let target_options = TargetOptions::RemoteBrowser(rbi_options.clone());
 

@@ -46,6 +46,8 @@ pub enum ResourceError {
     InvalidTargetUrl(String),
     #[error("invalid allowed origin: {0}")]
     InvalidAllowedOrigin(String),
+    #[error("invalid egress authentication: {0}")]
+    InvalidEgressAuth(String),
 
     #[error(transparent)]
     Other(#[from] WarpgateError),

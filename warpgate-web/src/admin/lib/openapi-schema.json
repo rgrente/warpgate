@@ -2,7 +2,7 @@
   "openapi": "3.0.0",
   "info": {
     "title": "Warpgate Web Admin",
-    "version": "v0.32.0-103-g32c01176-modified"
+    "version": "v0.32.0-110-g698531e4-modified"
   },
   "servers": [
     {
@@ -8408,6 +8408,34 @@
           }
         }
       },
+      "RemoteBrowserBasicAuth": {
+        "type": "object",
+        "title": "RemoteBrowserBasicAuth",
+        "required": [
+          "username",
+          "password"
+        ],
+        "properties": {
+          "username": {
+            "type": "string"
+          },
+          "password": {
+            "type": "string"
+          }
+        }
+      },
+      "RemoteBrowserBearerAuth": {
+        "type": "object",
+        "title": "RemoteBrowserBearerAuth",
+        "required": [
+          "token"
+        ],
+        "properties": {
+          "token": {
+            "type": "string"
+          }
+        }
+      },
       "RemoteBrowserClipboardMode": {
         "type": "string",
         "enum": [
@@ -8416,6 +8444,187 @@
           "paste_only",
           "bidirectional"
         ]
+      },
+      "RemoteBrowserCustomHeadersAuth": {
+        "type": "object",
+        "title": "RemoteBrowserCustomHeadersAuth",
+        "required": [
+          "headers"
+        ],
+        "properties": {
+          "headers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RemoteBrowserInjectedHeader"
+            }
+          }
+        }
+      },
+      "RemoteBrowserEgressAuth": {
+        "type": "object",
+        "title": "RemoteBrowserEgressAuth",
+        "required": [
+          "http"
+        ],
+        "properties": {
+          "http": {
+            "$ref": "#/components/schemas/RemoteBrowserHttpAuth"
+          },
+          "client_certificate": {
+            "$ref": "#/components/schemas/RemoteBrowserMtlsAuth"
+          }
+        }
+      },
+      "RemoteBrowserHttpAuth": {
+        "type": "object",
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/RemoteBrowserHttpAuth_RemoteBrowserHttpNoneAuth"
+          },
+          {
+            "$ref": "#/components/schemas/RemoteBrowserHttpAuth_RemoteBrowserBasicAuth"
+          },
+          {
+            "$ref": "#/components/schemas/RemoteBrowserHttpAuth_RemoteBrowserBearerAuth"
+          },
+          {
+            "$ref": "#/components/schemas/RemoteBrowserHttpAuth_RemoteBrowserCustomHeadersAuth"
+          }
+        ],
+        "discriminator": {
+          "propertyName": "kind",
+          "mapping": {
+            "None": "#/components/schemas/RemoteBrowserHttpAuth_RemoteBrowserHttpNoneAuth",
+            "Basic": "#/components/schemas/RemoteBrowserHttpAuth_RemoteBrowserBasicAuth",
+            "Bearer": "#/components/schemas/RemoteBrowserHttpAuth_RemoteBrowserBearerAuth",
+            "Headers": "#/components/schemas/RemoteBrowserHttpAuth_RemoteBrowserCustomHeadersAuth"
+          }
+        }
+      },
+      "RemoteBrowserHttpAuth_RemoteBrowserBasicAuth": {
+        "allOf": [
+          {
+            "type": "object",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "Basic"
+                ],
+                "example": "Basic"
+              }
+            }
+          },
+          {
+            "$ref": "#/components/schemas/RemoteBrowserBasicAuth"
+          }
+        ]
+      },
+      "RemoteBrowserHttpAuth_RemoteBrowserBearerAuth": {
+        "allOf": [
+          {
+            "type": "object",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "Bearer"
+                ],
+                "example": "Bearer"
+              }
+            }
+          },
+          {
+            "$ref": "#/components/schemas/RemoteBrowserBearerAuth"
+          }
+        ]
+      },
+      "RemoteBrowserHttpAuth_RemoteBrowserCustomHeadersAuth": {
+        "allOf": [
+          {
+            "type": "object",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "Headers"
+                ],
+                "example": "Headers"
+              }
+            }
+          },
+          {
+            "$ref": "#/components/schemas/RemoteBrowserCustomHeadersAuth"
+          }
+        ]
+      },
+      "RemoteBrowserHttpAuth_RemoteBrowserHttpNoneAuth": {
+        "allOf": [
+          {
+            "type": "object",
+            "required": [
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "None"
+                ],
+                "example": "None"
+              }
+            }
+          },
+          {
+            "$ref": "#/components/schemas/RemoteBrowserHttpNoneAuth"
+          }
+        ]
+      },
+      "RemoteBrowserHttpNoneAuth": {
+        "type": "object",
+        "title": "RemoteBrowserHttpNoneAuth"
+      },
+      "RemoteBrowserInjectedHeader": {
+        "type": "object",
+        "title": "RemoteBrowserInjectedHeader",
+        "required": [
+          "name",
+          "value"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "value": {
+            "type": "string"
+          }
+        }
+      },
+      "RemoteBrowserMtlsAuth": {
+        "type": "object",
+        "title": "RemoteBrowserMtlsAuth",
+        "required": [
+          "certificate",
+          "private_key"
+        ],
+        "properties": {
+          "certificate": {
+            "type": "string",
+            "maxLength": 262144
+          },
+          "private_key": {
+            "type": "string"
+          }
+        }
       },
       "RemoteBrowserSessionLimits": {
         "type": "object",
@@ -10040,6 +10249,27 @@
                   "viewport_max": {
                     "height": 1080,
                     "width": 1920
+                  }
+                }
+              }
+            ]
+          },
+          "egress_auth": {
+            "default": {
+              "client_certificate": null,
+              "http": {
+                "kind": "None"
+              }
+            },
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/RemoteBrowserEgressAuth"
+              },
+              {
+                "default": {
+                  "client_certificate": null,
+                  "http": {
+                    "kind": "None"
                   }
                 }
               }

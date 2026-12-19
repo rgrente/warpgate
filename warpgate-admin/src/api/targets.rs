@@ -105,6 +105,12 @@ impl ListApi {
                     &err.to_string(),
                 )))
             }
+            Err(err @ ResourceError::InvalidEgressAuth(_)) => {
+                Ok(CreateTargetResponse::BadRequest(invalid_field(
+                    "options.egress_auth",
+                    &err.to_string(),
+                )))
+            }
             Err(err) => Err(err.into()),
         }
     }
@@ -230,6 +236,12 @@ impl DetailApi {
             Err(err @ ResourceError::InvalidAllowedOrigin(_)) => {
                 return Ok(UpdateTargetResponse::BadRequest(invalid_field(
                     "options.allowed_origins",
+                    &err.to_string(),
+                )));
+            }
+            Err(err @ ResourceError::InvalidEgressAuth(_)) => {
+                return Ok(UpdateTargetResponse::BadRequest(invalid_field(
+                    "options.egress_auth",
                     &err.to_string(),
                 )));
             }

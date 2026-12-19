@@ -171,6 +171,10 @@ fn validate_remote_browser_options(
         }
     }
 
+    options
+        .validate_egress_auth()
+        .map_err(ResourceError::InvalidEgressAuth)?;
+
     Ok(())
 }
 
@@ -464,4 +468,125 @@ pub async fn remove_role<C: ConnectionTrait>(
         role,
         added: false,
     })
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod tests {
+    use sea_orm::Database;
+    use warpgate_common::{
+        MaybeSecretRef, RemoteBrowserBasicAuth, RemoteBrowserBearerAuth, RemoteBrowserEgressAuth,
+        RemoteBrowserHttpAuth, RemoteBrowserMtlsAuth, TargetDataRequest, TargetOptions,
+        TargetRemoteBrowserOptions,
+    };
+    use warpgate_db_entities::Parameters::{ConfigMigrationValues, set_config_migration_values};
+    use warpgate_db_entities::Target as DbTarget;
+    use warpgate_db_migrations::migrate_database;
+
+    use super::{create, update};
+    use crate::resources::{Actor, ResourceError};
+
+    #[tokio::test]
+    async fn remote_browser_egress_auth_db_encrypt_update_and_validation() {
+        set_config_migration_values(ConfigMigrationValues::default());
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        migrate_database(&db).await.unwrap();
+
+        let fake_key_pem = "-----BEGIN PRIVATE KEY-----\nMIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8wggE7AgEAAkEA\n-----END PRIVATE KEY-----\n";
+
+        let make_req = |name: &str, description: Option<&str>, options: TargetRemoteBrowserOptions| {
+            TargetDataRequest {
+                name: name.into(),
+                description: description.map(str::to_owned),
+                options: TargetOptions::RemoteBrowser(options),
+                rate_limit_bytes_per_second: None,
+                group_id: None,
+                ticket_max_duration_seconds: None,
+                ticket_requests_disabled: false,
+                ticket_require_approval: false,
+                require_approval: false,
+                ticket_max_uses: None,
+            }
+        };
+
+        // 1. Pasting private key into `certificate` is rejected with InvalidEgressAuth.
+        let bad_cert_req = make_req(
+            "rbi-bad-cert",
+            None,
+            TargetRemoteBrowserOptions {
+                url: "https://app.internal".into(),
+                egress_auth: RemoteBrowserEgressAuth {
+                    http: RemoteBrowserHttpAuth::default(),
+                    client_certificate: Some(RemoteBrowserMtlsAuth {
+                        certificate: fake_key_pem.to_owned().into(),
+                        private_key: MaybeSecretRef::Inline(fake_key_pem.to_owned().into()),
+                    }),
+                },
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            create(&db, Actor::Admin, &bad_cert_req).await,
+            Err(ResourceError::InvalidEgressAuth(_))
+        ));
+
+        // 2. Plaintext http:// target with egress_auth is rejected with InvalidEgressAuth.
+        let bad_scheme_req = make_req(
+            "rbi-bad-http",
+            None,
+            TargetRemoteBrowserOptions {
+                url: "http://app.internal".into(),
+                egress_auth: RemoteBrowserEgressAuth {
+                    http: RemoteBrowserHttpAuth::Bearer(RemoteBrowserBearerAuth {
+                        token: MaybeSecretRef::Inline("tok-123".to_owned().into()),
+                    }),
+                    client_certificate: None,
+                },
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            create(&db, Actor::Admin, &bad_scheme_req).await,
+            Err(ResourceError::InvalidEgressAuth(_))
+        ));
+
+        // 3. Valid HTTPS target with Basic auth succeeds; re-saving unchanged encrypted
+        //    inline envelopes (`enc:v1:...` / `wgenc:v1:...`) on an unrelated edit succeeds!
+        let valid_req = make_req(
+            "rbi-valid-auth",
+            Some("initial"),
+            TargetRemoteBrowserOptions {
+                url: "https://app.internal".into(),
+                egress_auth: RemoteBrowserEgressAuth {
+                    http: RemoteBrowserHttpAuth::Basic(RemoteBrowserBasicAuth {
+                        username: "svc-user".into(),
+                        password: MaybeSecretRef::Inline("secret-pass-42".to_owned().into()),
+                    }),
+                    client_certificate: None,
+                },
+                ..Default::default()
+            },
+        );
+        let created_model: DbTarget::Model =
+            create(&db, Actor::Admin, &valid_req).await.unwrap().skip_audit();
+
+        // Reload as Target config (as GET /targets/:id returns to TargetsEdit admins),
+        // mutate description only, and update without touching inline secrets.
+        let loaded: warpgate_common::Target = created_model.clone().try_into().unwrap();
+        let update_req = TargetDataRequest {
+            name: loaded.name,
+            description: Some("updated-description".into()),
+            options: loaded.options,
+            rate_limit_bytes_per_second: loaded.rate_limit_bytes_per_second,
+            group_id: loaded.group_id,
+            ticket_max_duration_seconds: loaded.ticket_max_duration_seconds,
+            ticket_requests_disabled: loaded.ticket_requests_disabled,
+            ticket_require_approval: loaded.ticket_require_approval,
+            require_approval: loaded.require_approval,
+            ticket_max_uses: loaded.ticket_max_uses,
+        };
+        let updated = update(&db, Actor::Admin, created_model.id, &update_req)
+            .await
+            .expect("updating target with unchanged encrypted inline secrets must succeed");
+        assert_eq!(updated.skip_audit().description, "updated-description");
+    }
 }

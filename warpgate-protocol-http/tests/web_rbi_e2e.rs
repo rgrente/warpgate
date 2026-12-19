@@ -487,6 +487,7 @@ impl E2eHarness {
             tls: Tls::default(),
             transfer_policy,
             session_limits: RemoteBrowserSessionLimits::default(),
+            egress_auth: Default::default(),
         });
         Target::ActiveModel {
             id: Set(target_id),

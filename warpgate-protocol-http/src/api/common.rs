@@ -526,6 +526,7 @@ mod tests {
             tls: Tls::default(),
             transfer_policy: RemoteBrowserTransferPolicy::default(),
             session_limits: RemoteBrowserSessionLimits::default(),
+            egress_auth: Default::default(),
         });
         entities::Target::ActiveModel {
             id: Set(target_id),
