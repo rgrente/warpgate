@@ -1453,6 +1453,12 @@ async fn drive_admitted_session(
             None
         };
 
+    let effective_upload = file_transfer_handle.is_some() && options.transfer_policy.upload;
+    let effective_download = file_transfer_handle.is_some() && options.transfer_policy.download;
+    session
+        .set_transfer_capabilities(effective_upload, effective_download)
+        .await;
+
     let mut media = AdaptiveMediaController::new(
         AdaptiveMediaConfig::default(),
         initial_viewport.0,
@@ -1496,6 +1502,12 @@ async fn drive_admitted_session(
             .push(RbiServerMessage::ResizeAck {
                 width: current_viewport.0,
                 height: current_viewport.1,
+            })
+            .await;
+        session
+            .push(RbiServerMessage::TransferCapabilities {
+                upload: effective_upload,
+                download: effective_download,
             })
             .await;
         session.set_phase(LiveSessionPhase::Connected).await;

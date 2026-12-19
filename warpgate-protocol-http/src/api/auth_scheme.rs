@@ -56,6 +56,11 @@ pub enum AuthedSession {
 }
 
 impl AuthedSession {
+    #[cfg(test)]
+    pub(crate) const fn for_test(ctx: AuthenticatedRequestContext) -> Self {
+        Self::Cookie(CookieAuth(ctx))
+    }
+
     pub const fn ctx(&self) -> &AuthenticatedRequestContext {
         match self {
             Self::Token(t) => &t.0,

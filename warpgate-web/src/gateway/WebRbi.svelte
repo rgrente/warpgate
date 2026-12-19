@@ -74,6 +74,11 @@
               reason: string
               filename?: string | null
           }
+        | {
+              type: 'transfer_capabilities'
+              upload: boolean
+              download: boolean
+          }
         | { type: 'error'; message: string }
 
     interface FileChooserRequest {
@@ -137,6 +142,8 @@
     let uploadFileInput: HTMLInputElement | undefined = $state()
     let readyDownloads: ReadyDownload[] = $state([])
     let downloadTrayOpen = $state(false)
+    let transferUploadEnabled = $state(false)
+    let transferDownloadEnabled = $state(false)
     let nextToastId = 1
     const suppressedKeys = new Set<string>()
 
@@ -178,6 +185,33 @@
     const isClosedOrRevoked = $derived(
         sessionNotFound || phase?.phase === 'closed',
     )
+    const fileTransferHint = $derived.by(() => {
+        if (!connected) {
+            return null
+        }
+        if (transferUploadEnabled && transferDownloadEnabled) {
+            return {
+                label: 'Transfer SAS',
+                tooltip:
+                    'Controlled SAS file transfer is active: click a file input (<input type="file">) in the page to upload, or start a download to retrieve it from the downloads tray.',
+            }
+        }
+        if (transferUploadEnabled) {
+            return {
+                label: 'Upload SAS',
+                tooltip:
+                    'Controlled SAS file upload is active: click a file input (<input type="file">) in the page to open the upload dialog.',
+            }
+        }
+        if (transferDownloadEnabled) {
+            return {
+                label: 'Download SAS',
+                tooltip:
+                    'Controlled SAS file download is active: start a download in the page to inspect and retrieve it from the downloads tray.',
+            }
+        }
+        return null
+    })
 
     function send(msg: unknown) {
         if (!connected) {
@@ -677,6 +711,8 @@
                     activeFileChooser = null
                     readyDownloads = []
                     downloadTrayOpen = false
+                    transferUploadEnabled = false
+                    transferDownloadEnabled = false
                     closeVideoDecoder()
                     ws.close()
                 }
@@ -749,6 +785,10 @@
                 showErrorToast(`${prefix} blocked${target}: ${msg.reason}`)
                 break
             }
+            case 'transfer_capabilities':
+                transferUploadEnabled = msg.upload === true
+                transferDownloadEnabled = msg.download === true
+                break
             case 'error':
                 showErrorToast(msg.message)
                 break
@@ -1235,6 +1275,22 @@
                 />
             </div>
         {/if}
+        {#if fileTransferHint}
+            <span
+                class="badge transfer-policy-indicator d-inline-flex align-items-center gap-1"
+                role="note"
+                title={fileTransferHint.tooltip}
+                aria-label={fileTransferHint.tooltip}
+            >
+                {#if transferUploadEnabled}
+                    <Fa icon={faUpload} fw />
+                {/if}
+                {#if transferDownloadEnabled}
+                    <Fa icon={faDownload} fw />
+                {/if}
+                <span class="d-none d-lg-inline">{fileTransferHint.label}</span>
+            </span>
+        {/if}
         {#if readyDownloads.length > 0}
             <button
                 type="button"
@@ -1514,6 +1570,14 @@
 
     .target-name {
         max-width: 180px;
+    }
+
+    .transfer-policy-indicator {
+        background: rgba(255, 255, 255, 0.08);
+        border: 1px solid rgba(255, 255, 255, 0.18);
+        color: #dee2e6;
+        font-weight: 500;
+        cursor: help;
     }
 
     .nav-btn {

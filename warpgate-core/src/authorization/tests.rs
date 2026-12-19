@@ -899,3 +899,136 @@ async fn parallel_target_authorizers_run_independently_with_zero_global_state() 
     assert_eq!(allow_task.await.unwrap().len(), 1);
     assert_eq!(deny_task.await.unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn authorize_target_outcome_distinguishes_expired_oidc_from_deny_and_missing_proof() {
+    let db = migrated_db().await;
+    let (user, target) = seed_user_and_http_target(&db, "outcome-app").await;
+    let (base_url, pdp_task) = mock_pdp_server(vec![
+        (200, r#"{"decision":false}"#.to_owned()),
+        (500, r#"{"error":"boom"}"#.to_owned()),
+        (200, r#"{"decision":true}"#.to_owned()),
+        (200, r#"{"decision":true}"#.to_owned()),
+        (200, r#"{"decision":true}"#.to_owned()),
+    ])
+    .await;
+
+    let authorizer = TargetAuthorizer::from_config(Some(&external_config(&base_url, false, 600)))
+        .expect("valid external config");
+    let cp = DatabaseConfigProvider::without_policy(&db);
+    let identity = AuthorizedIdentity::for_authenticated_session(
+        AuthStateUserInfo {
+            id: user.id,
+            username: user.username.clone(),
+        },
+        Protocol::Http,
+    );
+    let session_id = UserSessionId(Uuid::new_v4());
+
+    // 1. Pre-PDP expired claims -> ExpiredIdentity (and authorize_target stays fail-closed None)
+    let expired_proof = AuthorizationProofSource::HttpSession {
+        session_id,
+        claims: SequenceClaimsProvider::constant(valid_claims("alice-sub", -10), 2),
+    };
+    assert!(matches!(
+        authorizer
+            .authorize_target_outcome(&db, &cp, &identity, target.clone(), &expired_proof)
+            .await
+            .unwrap(),
+        TargetAuthorizationOutcome::ExpiredIdentity
+    ));
+    assert!(
+        authorizer
+            .authorize_target(&db, &cp, &identity, target.clone(), &expired_proof)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 2. Missing claims -> Denied (fail-closed, 0 PDP requests)
+    let missing_proof = AuthorizationProofSource::HttpSession {
+        session_id,
+        claims: SequenceClaimsProvider::from_sequence(vec![Err(SubjectLookupError::Missing)]),
+    };
+    assert!(matches!(
+        authorizer
+            .authorize_target_outcome(&db, &cp, &identity, target.clone(), &missing_proof)
+            .await
+            .unwrap(),
+        TargetAuthorizationOutcome::Denied
+    ));
+
+    // 3. PDP deny -> Denied
+    let valid_proof_1 = AuthorizationProofSource::HttpSession {
+        session_id,
+        claims: SequenceClaimsProvider::constant(valid_claims("alice-sub", 300), 2),
+    };
+    assert!(matches!(
+        authorizer
+            .authorize_target_outcome(&db, &cp, &identity, target.clone(), &valid_proof_1)
+            .await
+            .unwrap(),
+        TargetAuthorizationOutcome::Denied
+    ));
+
+    // 4. PDP 500 error -> Denied
+    let valid_proof_2 = AuthorizationProofSource::HttpSession {
+        session_id,
+        claims: SequenceClaimsProvider::constant(valid_claims("alice-sub", 300), 2),
+    };
+    assert!(matches!(
+        authorizer
+            .authorize_target_outcome(&db, &cp, &identity, target.clone(), &valid_proof_2)
+            .await
+            .unwrap(),
+        TargetAuthorizationOutcome::Denied
+    ));
+
+    // 5. Post-RTT expiry during PDP allow -> ExpiredIdentity
+    let post_rtt_expired = AuthorizationProofSource::HttpSession {
+        session_id,
+        claims: SequenceClaimsProvider::from_sequence(vec![
+            Ok(valid_claims("alice-sub", 300)),
+            Err(SubjectLookupError::Expired),
+        ]),
+    };
+    assert!(matches!(
+        authorizer
+            .authorize_target_outcome(&db, &cp, &identity, target.clone(), &post_rtt_expired)
+            .await
+            .unwrap(),
+        TargetAuthorizationOutcome::ExpiredIdentity
+    ));
+
+    // 6. Post-RTT identity drift during PDP allow -> Denied (not ExpiredIdentity)
+    let post_rtt_drift = AuthorizationProofSource::HttpSession {
+        session_id,
+        claims: SequenceClaimsProvider::from_sequence(vec![
+            Ok(valid_claims("alice-sub", 300)),
+            Ok(valid_claims("other-sub", 300)),
+        ]),
+    };
+    assert!(matches!(
+        authorizer
+            .authorize_target_outcome(&db, &cp, &identity, target.clone(), &post_rtt_drift)
+            .await
+            .unwrap(),
+        TargetAuthorizationOutcome::Denied
+    ));
+
+    // 7. Valid unexpired claims + PDP allow -> Authorized
+    let valid_proof_3 = AuthorizationProofSource::HttpSession {
+        session_id,
+        claims: SequenceClaimsProvider::constant(valid_claims("alice-sub", 300), 2),
+    };
+    assert!(matches!(
+        authorizer
+            .authorize_target_outcome(&db, &cp, &identity, target, &valid_proof_3)
+            .await
+            .unwrap(),
+        TargetAuthorizationOutcome::Authorized(_)
+    ));
+
+    // Exactly the 5 PDP-reaching scenarios hit the mock server (expired/missing did not).
+    assert_eq!(pdp_task.await.unwrap().len(), 5);
+}

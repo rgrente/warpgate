@@ -45,6 +45,26 @@ pub struct TargetAuthorizer {
     backend: AuthorizationBackend,
 }
 
+/// Outcome of [`TargetAuthorizer::authorize_target_outcome`].
+///
+/// Distinguishes an expired external OIDC proof (`ExpiredIdentity`, allowing
+/// HTTP web-client endpoints to return `401 Unauthorized` and trigger SSO
+/// re-authentication) from any other authorization denial (`Denied`, fail-closed
+/// `403 Forbidden`).
+#[allow(clippy::large_enum_variant)]
+pub enum TargetAuthorizationOutcome {
+    Authorized(TargetAuthorization),
+    ExpiredIdentity,
+    Denied,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExternalEvalOutcome {
+    Allowed,
+    Expired,
+    Denied,
+}
+
 enum AuthorizationBackend {
     Local,
     External(ExternalAuthorizer),
@@ -152,6 +172,10 @@ impl TargetAuthorizer {
     ///   from `proof`, evaluates the PDP, re-reads `proof` to verify zero expiry or
     ///   identity drift during the PDP RTT, emits canonical audit (`D7`), and mints
     ///   [`TargetAuthorization`] only on explicit allow.
+    ///
+    /// Fails closed to `Ok(None)` on any denial, error, or expired OIDC proof.
+    /// HTTP web-client endpoints use [`Self::authorize_target_outcome`] to map
+    /// expired OIDC claims to `401 Unauthorized`.
     pub async fn authorize_target<C: ConfigProvider + ?Sized>(
         &self,
         db: &DatabaseConnection,
@@ -160,6 +184,28 @@ impl TargetAuthorizer {
         target: Target,
         proof: &AuthorizationProofSource,
     ) -> Result<Option<TargetAuthorization>, WarpgateError> {
+        match self
+            .authorize_target_outcome(db, config_provider, identity, target, proof)
+            .await?
+        {
+            TargetAuthorizationOutcome::Authorized(auth) => Ok(Some(auth)),
+            TargetAuthorizationOutcome::ExpiredIdentity | TargetAuthorizationOutcome::Denied => {
+                Ok(None)
+            }
+        }
+    }
+
+    /// Single admission entrypoint returning a typed [`TargetAuthorizationOutcome`]
+    /// so web-client HTTP endpoints can distinguish `ExpiredIdentity` (`401`)
+    /// from any other denial (`403`).
+    pub async fn authorize_target_outcome<C: ConfigProvider + ?Sized>(
+        &self,
+        db: &DatabaseConnection,
+        config_provider: &C,
+        identity: &AuthorizedIdentity,
+        target: Target,
+        proof: &AuthorizationProofSource,
+    ) -> Result<TargetAuthorizationOutcome, WarpgateError> {
         let user_id = identity.user_info().id;
         let protocol = identity.protocol();
         match &self.backend {
@@ -176,23 +222,34 @@ impl TargetAuthorizer {
                     &target.name,
                     allowed,
                 );
-                Ok(allowed.then(|| {
-                    TargetAuthorization::new(identity.user_info().clone(), target, protocol, None)
-                }))
+                if allowed {
+                    Ok(TargetAuthorizationOutcome::Authorized(
+                        TargetAuthorization::new(
+                            identity.user_info().clone(),
+                            target,
+                            protocol,
+                            None,
+                        ),
+                    ))
+                } else {
+                    Ok(TargetAuthorizationOutcome::Denied)
+                }
             }
             AuthorizationBackend::External(ext) => {
-                if self
+                match self
                     .evaluate_external(ext, db, user_id, &target, protocol, proof)
                     .await
                 {
-                    Ok(Some(TargetAuthorization::new(
-                        identity.user_info().clone(),
-                        target,
-                        protocol,
-                        None,
-                    )))
-                } else {
-                    Ok(None)
+                    ExternalEvalOutcome::Allowed => Ok(TargetAuthorizationOutcome::Authorized(
+                        TargetAuthorization::new(
+                            identity.user_info().clone(),
+                            target,
+                            protocol,
+                            None,
+                        ),
+                    )),
+                    ExternalEvalOutcome::Expired => Ok(TargetAuthorizationOutcome::ExpiredIdentity),
+                    ExternalEvalOutcome::Denied => Ok(TargetAuthorizationOutcome::Denied),
                 }
             }
         }
@@ -330,6 +387,7 @@ impl TargetAuthorizer {
                 if self
                     .evaluate_external(ext, db, user_id, pending.target(), protocol, proof)
                     .await
+                    == ExternalEvalOutcome::Allowed
                 {
                     let ext_proof = ExternalAuthorizationProof::from_verified_decision(
                         user_id, target_id, protocol,
@@ -406,7 +464,8 @@ impl TargetAuthorizer {
             AuthorizationBackend::External(ext) => {
                 Ok(self
                     .evaluate_external(ext, db, user_info.id, target, protocol, proof)
-                    .await)
+                    .await
+                    == ExternalEvalOutcome::Allowed)
             }
         }
     }
@@ -511,7 +570,8 @@ impl TargetAuthorizer {
                 };
                 Ok(self
                     .evaluate_external(ext, &services.db, user_info.id, &current_target, protocol, proof)
-                    .await)
+                    .await
+                    == ExternalEvalOutcome::Allowed)
             }
         }
     }
@@ -545,9 +605,9 @@ impl TargetAuthorizer {
         target: &Target,
         protocol: Protocol,
         proof: &AuthorizationProofSource,
-    ) -> bool {
+    ) -> ExternalEvalOutcome {
         let session_id = Some(proof.session_id());
-        let Ok(subject) = proof
+        let subject = match proof
             .extract_target_subject(
                 db,
                 user_id,
@@ -557,17 +617,32 @@ impl TargetAuthorizer {
                 &ext.forward_claims,
             )
             .await
-        else {
-            audit::emit_decision(
-                AuthorizationMode::External,
-                protocol,
-                session_id,
-                user_id,
-                target.id,
-                &target.name,
-                false,
-            );
-            return false;
+        {
+            Ok(subject) => subject,
+            Err(SubjectLookupError::Expired) => {
+                audit::emit_operational_failure(
+                    AuthorizationMode::External,
+                    protocol_name(protocol),
+                    session_id,
+                    user_id,
+                    Some(target.id),
+                    Some(&target.name),
+                    "verified OIDC session expired",
+                );
+                return ExternalEvalOutcome::Expired;
+            }
+            Err(SubjectLookupError::Missing) => {
+                audit::emit_decision(
+                    AuthorizationMode::External,
+                    protocol,
+                    session_id,
+                    user_id,
+                    target.id,
+                    &target.name,
+                    false,
+                );
+                return ExternalEvalOutcome::Denied;
+            }
         };
 
         let request = AuthzenDecisionRequest::target_with_vocabulary(
@@ -594,7 +669,7 @@ impl TargetAuthorizer {
                     Some(&target.name),
                     "policy evaluation failed",
                 );
-                return false;
+                return ExternalEvalOutcome::Denied;
             }
         };
 
@@ -608,12 +683,12 @@ impl TargetAuthorizer {
                 &target.name,
                 false,
             );
-            return false;
+            return ExternalEvalOutcome::Denied;
         }
 
         // Re-check identity freshness and binding after the PDP round trip to
         // reject mid-flight expiry, logout, or claim drift.
-        let fresh_matches = proof
+        match proof
             .extract_target_subject(
                 db,
                 user_id,
@@ -623,17 +698,43 @@ impl TargetAuthorizer {
                 &ext.forward_claims,
             )
             .await
-            .is_ok_and(|fresh| fresh == subject);
-
-        audit::emit_decision(
-            AuthorizationMode::External,
-            protocol,
-            session_id,
-            user_id,
-            target.id,
-            &target.name,
-            fresh_matches,
-        );
-        fresh_matches
+        {
+            Ok(fresh) if fresh == subject => {
+                audit::emit_decision(
+                    AuthorizationMode::External,
+                    protocol,
+                    session_id,
+                    user_id,
+                    target.id,
+                    &target.name,
+                    true,
+                );
+                ExternalEvalOutcome::Allowed
+            }
+            Err(SubjectLookupError::Expired) => {
+                audit::emit_operational_failure(
+                    AuthorizationMode::External,
+                    protocol_name(protocol),
+                    session_id,
+                    user_id,
+                    Some(target.id),
+                    Some(&target.name),
+                    "verified OIDC session expired",
+                );
+                ExternalEvalOutcome::Expired
+            }
+            Ok(_) | Err(SubjectLookupError::Missing) => {
+                audit::emit_decision(
+                    AuthorizationMode::External,
+                    protocol,
+                    session_id,
+                    user_id,
+                    target.id,
+                    &target.name,
+                    false,
+                );
+                ExternalEvalOutcome::Denied
+            }
+        }
     }
 }

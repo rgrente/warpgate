@@ -770,6 +770,7 @@ pub struct RbiSession {
     activity_tx: watch::Sender<Instant>,
     revoke_reason: Mutex<Option<SessionRevokeReason>>,
     latest_navigation_state: Mutex<Option<(String, bool, bool)>>,
+    transfer_capabilities: Mutex<Option<(bool, bool)>>,
     user_closed: AtomicBool,
     dropped_frames: AtomicU64,
 }
@@ -807,6 +808,7 @@ impl RbiSession {
             activity_tx,
             revoke_reason: Mutex::new(None),
             latest_navigation_state: Mutex::new(None),
+            transfer_capabilities: Mutex::new(None),
             user_closed: AtomicBool::new(false),
             dropped_frames: AtomicU64::new(0),
         }
@@ -850,6 +852,7 @@ impl RbiSession {
 
     /// Clears and wipes the session's controlled file-transfer staging area.
     pub async fn clear_file_transfer(&self) {
+        *self.transfer_capabilities.lock().await = None;
         if let Some(handle) = self.file_transfer.lock().await.take() {
             handle.close_and_wipe().await;
         }
@@ -946,6 +949,23 @@ impl RbiSession {
                     can_go_back,
                     can_go_forward,
                 })
+                .await;
+        }
+    }
+
+    /// Caches the session's effective file-transfer capabilities for replay on
+    /// WebSocket attach/reconnect.
+    pub async fn set_transfer_capabilities(&self, upload: bool, download: bool) {
+        *self.transfer_capabilities.lock().await = Some((upload, download));
+    }
+
+    /// Replays the cached [`RbiServerMessage::TransferCapabilities`], if any, to
+    /// a newly attached or reconnected viewer WebSocket.
+    pub async fn replay_transfer_capabilities(&self) {
+        let caps = *self.transfer_capabilities.lock().await;
+        if let Some((upload, download)) = caps {
+            self.core
+                .push(RbiServerMessage::TransferCapabilities { upload, download })
                 .await;
         }
     }

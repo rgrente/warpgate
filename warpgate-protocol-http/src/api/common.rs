@@ -18,7 +18,7 @@ use warpgate_common_http::auth::{
     AuthenticatedRequestContext, FullUserAuthorization, web_reauth_required,
 };
 use warpgate_common_http::{RequestAuthorization, SessionAuthorization};
-use warpgate_core::authorization::AuthorizationProofSource;
+use warpgate_core::authorization::{AuthorizationProofSource, TargetAuthorizationOutcome};
 use warpgate_core::logging::{AuditEvent, CredentialChange, CredentialChangedVia};
 use warpgate_core::{ConfigProvider, Services, SessionsFilter, TargetAuthorization};
 use warpgate_db_entities as entities;
@@ -151,14 +151,17 @@ pub async fn authorize_web_client_target(
     let proof = PoemHttpOidcClaimsProvider::proof_source(session, &ctx.auth);
     match services
         .authorizer
-        .authorize_target(&services.db, config_provider, &identity, target, &proof)
+        .authorize_target_outcome(&services.db, config_provider, &identity, target, &proof)
         .await?
     {
-        Some(authorization) => Ok(WebClientTargetAccess::Authorized {
-            authorization,
-            proof,
-        }),
-        None => Ok(WebClientTargetAccess::Forbidden),
+        TargetAuthorizationOutcome::Authorized(authorization) => {
+            Ok(WebClientTargetAccess::Authorized {
+                authorization,
+                proof,
+            })
+        }
+        TargetAuthorizationOutcome::ExpiredIdentity => Ok(WebClientTargetAccess::ReauthRequired),
+        TargetAuthorizationOutcome::Denied => Ok(WebClientTargetAccess::Forbidden),
     }
 }
 
@@ -668,6 +671,293 @@ mod tests {
             assert_eq!(req["resource"]["properties"]["protocol"], "remote_browser");
         }
 
+        pdp_task.abort();
+    }
+
+    #[tokio::test]
+    async fn web_client_authorize_and_create_session_returns_401_on_oidc_expiry_and_403_on_deny() {
+        use std::sync::atomic::{AtomicU16, Ordering};
+        use std::sync::{Arc, Mutex as StdMutex};
+
+        use poem::http::StatusCode;
+        use poem::listener::{Acceptor, Listener, TcpListener};
+        use poem::web::{Data, Json};
+        use poem::{IntoResponse, Response, Route, Server, handler, post};
+        use sea_orm::ActiveModelTrait;
+        use sea_orm::ActiveValue::Set;
+        use time::Duration;
+        use warpgate_common::{
+            AuthorizationConfig, AuthorizationMode, AuthzenAuthScheme, AuthzenYamlConfig,
+            GlobalParams, Secret, WarpgateConfigStore,
+        };
+        use warpgate_common_http::auth::UnauthenticatedRequestContext;
+        use warpgate_core::Services;
+
+        use crate::api::auth_scheme::AuthedSession;
+        use crate::api::web_clients::create_web_client_session;
+
+        #[handler]
+        async fn mock_pdp_evaluate(
+            body: Json<serde_json::Value>,
+            mode: Data<&Arc<AtomicU16>>,
+            seen: Data<&Arc<StdMutex<Vec<serde_json::Value>>>>,
+        ) -> Response {
+            seen.lock().unwrap().push(body.0);
+            match mode.load(Ordering::SeqCst) {
+                200 => Json(serde_json::json!({ "decision": true })).into_response(),
+                403 => Json(serde_json::json!({ "decision": false })).into_response(),
+                status => Response::builder()
+                    .status(StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR))
+                    .body("pdp error"),
+            }
+        }
+
+        let pdp_mode = Arc::new(AtomicU16::new(200));
+        let seen = Arc::new(StdMutex::new(Vec::<serde_json::Value>::new()));
+        let pdp_app = Route::new()
+            .at("/access/v1/evaluation", post(mock_pdp_evaluate))
+            .data(pdp_mode.clone())
+            .data(seen.clone());
+        let acceptor = TcpListener::bind("127.0.0.1:0")
+            .into_acceptor()
+            .await
+            .unwrap();
+        let pdp_addr = *acceptor.local_addr()[0].as_socket_addr().unwrap();
+        let pdp_task = tokio::spawn(async move {
+            let _ = Server::new_with_acceptor(acceptor).run(pdp_app).await;
+        });
+
+        let tmp = tempfile::Builder::new()
+            .prefix("web-client-expiry-")
+            .tempdir()
+            .unwrap();
+        let config_path = tmp.path().join("warpgate.yaml");
+        let db_path = tmp.path().join("warpgate.sqlite");
+
+        let mut config = WarpgateConfig {
+            store: WarpgateConfigStore::default(),
+        };
+        config.store.database_url =
+            Secret::new(format!("sqlite://{}?mode=rwc", db_path.display()));
+        config.store.authorization = Some(AuthorizationConfig {
+            mode: AuthorizationMode::External,
+            authzen: Some(AuthzenYamlConfig {
+                evaluation_endpoint: format!("http://{pdp_addr}/access/v1/evaluation"),
+                resource_search_endpoint: Some(format!(
+                    "http://{pdp_addr}/access/v1/search/resource"
+                )),
+                evaluations_endpoint: None,
+                auth_scheme: AuthzenAuthScheme::Bearer,
+                bearer_token: Some(Secret::new("test-pdp-secret".into())),
+                allow_insecure_http: true,
+                action: "connect".into(),
+                resource_type: "target".into(),
+                native_approval_ttl_seconds: 300,
+                headers: std::collections::BTreeMap::new(),
+                forward_claims: vec![],
+            }),
+        });
+        let params = GlobalParams::new(config_path, false).unwrap();
+        let services = Services::new(config, None, params).await.unwrap();
+
+        let user_id = UserId(Uuid::new_v4());
+        let session_id = UserSessionId(Uuid::new_v4());
+
+        entities::User::ActiveModel {
+            id: Set(user_id),
+            username: Set("alice".into()),
+            credential_policy: Set(serde_json::json!({})),
+            description: Set(String::new()),
+            rate_limit_bytes_per_second: Set(None),
+            ldap_server_id: Set(None),
+            ldap_object_uuid: Set(None),
+            allowed_ip_ranges: Set(serde_json::json!([])),
+            provider: Set(None),
+        }
+        .insert(&services.db)
+        .await
+        .unwrap();
+
+        let targets = [
+            (
+                "rbi-target",
+                entities::Target::TargetKind::RemoteBrowser,
+                options(serde_json::json!({"remote_browser": {"url": "https://rbi.example"}})),
+            ),
+            (
+                "ssh-target",
+                entities::Target::TargetKind::Ssh,
+                options(serde_json::json!({"ssh": {"host": "ssh.example"}})),
+            ),
+            (
+                "desktop-target",
+                entities::Target::TargetKind::Rdp,
+                options(serde_json::json!({"rdp": {"host": "rdp.example"}})),
+            ),
+        ];
+        let mut target_ids = Vec::new();
+        for (name, kind, opts) in targets {
+            let id = TargetId(Uuid::new_v4());
+            entities::Target::ActiveModel {
+                id: Set(id),
+                name: Set(name.into()),
+                description: Set(String::new()),
+                kind: Set(kind),
+                options: Set(serde_json::to_value(&opts).unwrap()),
+                rate_limit_bytes_per_second: Set(None),
+                group_id: Set(None),
+                ticket_max_duration_seconds: Set(None),
+                ticket_requests_disabled: Set(false),
+                ticket_require_approval: Set(false),
+                ticket_max_uses: Set(None),
+                require_approval: Set(false),
+                provider: Set(None),
+            }
+            .insert(&services.db)
+            .await
+            .unwrap();
+            target_ids.push((name, id));
+        }
+
+        let now = OffsetDateTime::now_utc();
+        entities::UserSession::ActiveModel {
+            id: Set(session_id),
+            user_id: Set(Some(user_id)),
+            username: Set(Some("alice".into())),
+            remote_address: Set("127.0.0.1".into()),
+            started: Set(now),
+            ended: Set(None),
+            protocol: Set(Protocol::Http.to_string()),
+            node_id: Set(None),
+            auth_state_node_id: Set(None),
+        }
+        .insert(&services.db)
+        .await
+        .unwrap();
+
+        entities::HttpSession::ActiveModel {
+            id: Set("web-cookie-1".into()),
+            expires: Set(Some(now + Duration::minutes(10))),
+            data: Set("{}".into()),
+            updated: Set(now),
+            user_session_id: Set(Some(session_id)),
+            sso_provider: Set(None),
+            sso_subject: Set(None),
+            sso_sid: Set(None),
+        }
+        .insert(&services.db)
+        .await
+        .unwrap();
+
+        let auth = RequestAuthorization::Session(SessionAuthorization::User {
+            user_id,
+            username: "alice".into(),
+        });
+        let ctx = UnauthenticatedRequestContext::new(services)
+            .await
+            .to_authenticated(auth);
+        let authed = AuthedSession::for_test(ctx.clone());
+
+        let session = Session::default();
+        session.set(crate::session::SESSION_ID_SESSION_KEY, session_id);
+        let set_claims_expiry = |expires_at: i64| {
+            let state_json = serde_json::json!({
+                "token": "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJodHRwczovL2lkcC5leGFtcGxlLmNvbSIsInN1YiI6ImFsaWNlIiwiYXVkIjoid2FycGdhdGUiLCJleHAiOjE4OTM0NTYwMDAsImlhdCI6MTg5MzQ1MjQwMH0.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "provider": "oidc",
+                "supports_single_logout": false,
+                "subject": "subject-42",
+                "sid": null,
+                "verified_oidc_claims": {
+                    "issuer": "https://issuer.example",
+                    "subject": "subject-42",
+                    "groups": ["ops"],
+                    "expires_at": expires_at,
+                },
+                "claims_user_id": user_id,
+                "claims_auth_session_id": session_id,
+            });
+            session.set("auth_sso_login_state", state_json.to_string());
+        };
+
+        let create_status = |target_id: TargetId| {
+            let authed = &authed;
+            let session = &session;
+            async move {
+                let resp = create_web_client_session(authed, session, target_id, |_, _, _| async {
+                    Ok(UserSessionId(Uuid::new_v4()))
+                })
+                .await
+                .unwrap();
+                resp.into_response().status()
+            }
+        };
+
+        // 1. Missing OIDC claims -> Forbidden (403), 0 PDP calls
+        assert!(matches!(
+            authorize_web_client_target(&ctx, &session, target_ids[0].1)
+                .await
+                .unwrap(),
+            WebClientTargetAccess::Forbidden
+        ));
+        assert_eq!(create_status(target_ids[0].1).await, StatusCode::FORBIDDEN);
+        assert_eq!(seen.lock().unwrap().len(), 0);
+
+        // 2. Expired OIDC claims -> ReauthRequired (401) for RemoteBrowser, SSH, and RDP, 0 PDP calls
+        set_claims_expiry(OffsetDateTime::now_utc().unix_timestamp() - 10);
+        for (name, target_id) in &target_ids {
+            assert!(
+                matches!(
+                    authorize_web_client_target(&ctx, &session, *target_id)
+                        .await
+                        .unwrap(),
+                    WebClientTargetAccess::ReauthRequired
+                ),
+                "expected ReauthRequired for expired OIDC claims on {name}"
+            );
+            assert_eq!(
+                create_status(*target_id).await,
+                StatusCode::UNAUTHORIZED,
+                "expected 401 Unauthorized for expired OIDC claims on {name}"
+            );
+        }
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            0,
+            "expired OIDC claims must fail before calling PDP"
+        );
+
+        // 3. Valid claims + AuthZEN PDP deny -> Forbidden (403)
+        set_claims_expiry(OffsetDateTime::now_utc().unix_timestamp() + 300);
+        pdp_mode.store(403, Ordering::SeqCst);
+        assert!(matches!(
+            authorize_web_client_target(&ctx, &session, target_ids[0].1)
+                .await
+                .unwrap(),
+            WebClientTargetAccess::Forbidden
+        ));
+        assert_eq!(create_status(target_ids[0].1).await, StatusCode::FORBIDDEN);
+
+        // 4. Valid claims + PDP error (500) -> Forbidden (403)
+        pdp_mode.store(500, Ordering::SeqCst);
+        assert!(matches!(
+            authorize_web_client_target(&ctx, &session, target_ids[0].1)
+                .await
+                .unwrap(),
+            WebClientTargetAccess::Forbidden
+        ));
+        assert_eq!(create_status(target_ids[0].1).await, StatusCode::FORBIDDEN);
+
+        // 5. Valid claims + PDP allow -> Authorized (201)
+        pdp_mode.store(200, Ordering::SeqCst);
+        assert!(matches!(
+            authorize_web_client_target(&ctx, &session, target_ids[0].1)
+                .await
+                .unwrap(),
+            WebClientTargetAccess::Authorized { .. }
+        ));
+        assert_eq!(create_status(target_ids[0].1).await, StatusCode::CREATED);
+
+        assert_eq!(seen.lock().unwrap().len(), 6);
         pdp_task.abort();
     }
 }

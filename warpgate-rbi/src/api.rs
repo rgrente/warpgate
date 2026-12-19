@@ -58,6 +58,7 @@ pub async fn ws_handler(
     Ok(ws.on_upgrade(move |socket| async move {
         session.replay_phase().await;
         session.replay_navigation_state().await;
+        session.replay_transfer_capabilities().await;
 
         let input_session = Arc::clone(&session);
 

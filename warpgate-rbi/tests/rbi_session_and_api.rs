@@ -2496,6 +2496,50 @@ async fn manager_enforces_allowed_origins_on_navigate_and_forwards_nav_and_curso
 }
 
 #[tokio::test]
+async fn transfer_capabilities_replay_is_fail_closed_and_cleared_on_cleanup() {
+    let (_db, services) = make_test_services().await;
+    let user = UserId(Uuid::new_v4());
+    let cancel = CancellationToken::new();
+    let handle = register_provisional_web_client_session(
+        &services,
+        Protocol::RemoteBrowser,
+        None,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    let sid = handle.lock().await.user_session_id();
+    let session = RbiSession::with_default_buffers(
+        sid,
+        user,
+        "rbi-caps".to_owned(),
+        TargetKind::RemoteBrowser,
+        handle,
+        cancel,
+    );
+
+    // Fresh session has no cached capabilities and replays nothing (fail closed).
+    session.replay_transfer_capabilities().await;
+    assert!(session.drain_buffer().await.is_empty());
+
+    // Effective capabilities are replayed on viewer attach/reconnect.
+    session.set_transfer_capabilities(true, false).await;
+    session.replay_transfer_capabilities().await;
+    assert_eq!(
+        session.drain_buffer().await,
+        vec![RbiServerMessage::TransferCapabilities {
+            upload: true,
+            download: false,
+        }]
+    );
+
+    // Cleanup clears cached capabilities so revoked/closed sessions fail closed.
+    session.clear_file_transfer().await;
+    session.replay_transfer_capabilities().await;
+    assert!(session.drain_buffer().await.is_empty());
+}
+
+#[tokio::test]
 async fn cdp_driver_go_forward_about_blank_guard_and_navigated_within_document() {
     let (transport, mut peer) = ChannelCdpTransport::pair(64);
     let driver = CdpDriver::new(transport);

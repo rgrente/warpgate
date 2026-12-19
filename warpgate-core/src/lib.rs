@@ -29,7 +29,8 @@ pub mod user_sessions;
 pub use auth_state_store::*;
 pub use authorization::{
     AuthorizationConfigError, AuthorizationProofSource, AuthzenListingEndpoints,
-    HttpOidcClaimsProvider, SubjectLookupError, TargetAuthorizer, TargetListError,
+    HttpOidcClaimsProvider, SubjectLookupError, TargetAuthorizationOutcome, TargetAuthorizer,
+    TargetListError,
 };
 pub use config_providers::*;
 pub use credential_encryption::*;

@@ -428,6 +428,10 @@ pub enum RbiServerMessage {
         reason: String,
         filename: Option<String>,
     },
+    TransferCapabilities {
+        upload: bool,
+        download: bool,
+    },
     Error {
         message: String,
     },
@@ -471,7 +475,8 @@ impl RbiServerMessage {
             Self::CursorChanged { cursor } => cursor.len(),
             Self::FileChooserRequested { .. }
             | Self::DownloadReady { .. }
-            | Self::FileTransferError { .. } => 0,
+            | Self::FileTransferError { .. }
+            | Self::TransferCapabilities { .. } => 0,
             Self::Error { message } => message.len(),
             Self::Phase(_) | Self::ResizeAck { .. } | Self::TransferBlocked { .. } => 0,
         }
@@ -566,7 +571,8 @@ impl Sheddable for RbiServerMessage {
     /// high-frequency visual/pointer updates cannot grow the outbox unboundedly.
     ///
     /// Structural/control messages (`Phase`, `ResizeAck`, `TransferBlocked`, `NavigationState`,
-    /// `Error`) must NEVER be dropped so client state and security notifications remain accurate.
+    /// `TransferCapabilities`, `Error`) must NEVER be dropped so client state and security
+    /// notifications remain accurate.
     fn is_droppable(&self) -> bool {
         matches!(
             self,
@@ -733,5 +739,20 @@ mod tests {
         assert!(
             RbiClientMessage::parse(r#"{"type":"request_keyframe","force":true}"#).is_err()
         );
+    }
+
+    #[test]
+    fn server_message_transfer_capabilities_serializes_and_is_non_droppable() {
+        let msg = RbiServerMessage::TransferCapabilities {
+            upload: true,
+            download: false,
+        };
+        assert_eq!(
+            msg.to_json_string(),
+            r#"{"type":"transfer_capabilities","upload":true,"download":false}"#
+        );
+        assert!(!msg.is_droppable());
+        assert!(msg.to_binary_frame().is_none());
+        assert_eq!(msg.payload_bytes(), 0);
     }
 }
