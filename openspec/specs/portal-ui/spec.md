@@ -43,7 +43,7 @@ The portal MUST launch each target according to its protocol without bypassing W
 
 #### Scenario: Native protocol target clicked (SSH, Postgres, MySQL, Kubernetes, RDP, VNC)
 - **WHEN** the user selects a native target
-- **THEN** a modal/drawer displays copyable connection commands (using `default_database_name`, `external_host`, and `ports`) and a link to Warpgate's web approval/session view if needed
+- **THEN** a modal/drawer displays copyable connection instructions using the advertised `ports`, `external_hosts`/`external_host`, and `default_database_name` (or an explicit unavailable explanation when the protocol port is `null`/omitted, without inventing fallback ports; for Kubernetes, presents the Kubernetes API server endpoint and directs users to native Warpgate target instructions at `/@warpgate/` to obtain kubeconfig credentials) and a link to Warpgate's web approval/session view if needed
 
 ### Requirement: Light and Dark theme support
 The portal MUST support toggling between Light and Dark OUDS Orange themes via `data-bs-theme` on `<html>`, persisted in `wgPortalTheme`.
