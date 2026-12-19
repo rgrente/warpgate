@@ -1,12 +1,13 @@
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use notify::{RecursiveMode, Watcher, recommended_watcher};
 use tokio::sync::{Mutex, mpsc, watch};
-use tracing::{error, info};
+use tracing::{error, info, warn};
 use warpgate_common::helpers::fs::secure_file;
 use warpgate_common::{
     GlobalParams, WarpgateConfig, WarpgateConfigStore, clear_config_warnings, emit_config_warning,
+    emit_runtime_warning,
 };
 
 pub fn load_config(params: &GlobalParams, secure: bool) -> Result<WarpgateConfig> {
@@ -25,6 +26,7 @@ pub fn load_config(params: &GlobalParams, secure: bool) -> Result<WarpgateConfig
     }
 
     check_and_migrate_config(&mut store);
+    validate_raw_authorization_yaml(&store)?;
 
     // Deserialize via serde_ignored so that unknown / misplaced keys are
     // surfaced instead of silently dropped. Warpgate's config structs do not
@@ -40,6 +42,12 @@ pub fn load_config(params: &GlobalParams, secure: bool) -> Result<WarpgateConfig
         emit_config_warning(format!(
             "Ignoring unknown config key `{path}` — likely a typo or a misplaced key; it has NO effect"
         ));
+    }
+
+    if let Some(authz) = store.authorization.as_ref() {
+        authz
+            .validate()
+            .context("Invalid `authorization` configuration")?;
     }
 
     let config = WarpgateConfig { store };
@@ -63,6 +71,43 @@ fn deserialize_store_collecting_ignored(
         |path| ignored.push(path.to_string()),
     )?;
     Ok((store, ignored))
+}
+
+/// Fail-closed validation of removed authorization YAML options before
+/// `serde_ignored` can silently drop keys or produce a generic enum parse error.
+fn validate_raw_authorization_yaml(store: &yaml_serde::Value) -> Result<()> {
+    use yaml_serde::Value;
+    let Some(authz) = store.get("authorization").and_then(Value::as_mapping) else {
+        return Ok(());
+    };
+    if let Some(mode) = authz.get("mode").and_then(Value::as_str)
+        && mode == "hybrid"
+    {
+        bail!("authorization.mode: hybrid has been removed; configure either \"local\" or \"external\"");
+    }
+    if let Some(authzen) = authz.get("authzen").and_then(Value::as_mapping)
+        && (authzen.contains_key("model_id") || authzen.contains_key("model_id_header"))
+    {
+        bail!(
+            "authorization.authzen.model_id and authorization.authzen.model_id_header have been removed; migrate to authorization.authzen.headers (for example `headers: {{ Openfga-Authorization-Model-Id: \"<id>\" }}`)"
+        );
+    }
+    Ok(())
+}
+
+const AUTHORIZATION_RELOAD_RESTART_WARNING: &str = "`authorization` configuration changed on disk, but the active target authorizer is immutable; restart Warpgate for `authorization` changes to take effect";
+
+fn check_authorization_reload_drift(
+    old_config: &WarpgateConfig,
+    new_config: &WarpgateConfig,
+) -> bool {
+    if old_config.store.authorization != new_config.store.authorization {
+        warn!("{AUTHORIZATION_RELOAD_RESTART_WARNING}");
+        emit_runtime_warning(AUTHORIZATION_RELOAD_RESTART_WARNING.to_owned());
+        true
+    } else {
+        false
+    }
 }
 
 fn check_and_migrate_config(store: &mut yaml_serde::Value) {
@@ -190,7 +235,11 @@ pub async fn watch_config(
 
             match load_config(&params, true) {
                 Ok(new_config) => {
-                    *(config.lock().await) = new_config.clone();
+                    {
+                        let mut guard = config.lock().await;
+                        check_authorization_reload_drift(&guard, &new_config);
+                        *guard = new_config.clone();
+                    }
                     let _ = tx2.send(new_config);
                     info!("Reloaded config");
                 }
@@ -270,6 +319,55 @@ sso_providers:
         assert!(
             ignored.iter().any(|p| p.contains("role_mappings")),
             "expected the misplaced role_mappings to be reported, got {ignored:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_removed_hybrid_mode_and_legacy_model_id_keys() {
+        let hybrid: yaml_serde::Value =
+            yaml_serde::from_str("authorization:\n  mode: hybrid\n").unwrap();
+        let err = validate_raw_authorization_yaml(&hybrid).unwrap_err();
+        assert!(
+            err.to_string().contains("hybrid has been removed"),
+            "unexpected error: {err}"
+        );
+
+        for legacy in [
+            "authorization:\n  mode: external\n  authzen:\n    model_id: 01HV\n",
+            "authorization:\n  mode: external\n  authzen:\n    model_id_header: openfga-authorization-model-id\n",
+            "authorization:\n  authzen:\n    model_id: 01HV\n",
+        ] {
+            let value: yaml_serde::Value = yaml_serde::from_str(legacy).unwrap();
+            let err = validate_raw_authorization_yaml(&value).unwrap_err();
+            assert!(
+                err.to_string().contains("authorization.authzen.headers"),
+                "expected migration pointer to headers, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn reload_drift_detects_authorization_changes_and_emits_runtime_warning() {
+        let local = WarpgateConfig {
+            store: WarpgateConfigStore::default(),
+        };
+        assert!(!check_authorization_reload_drift(&local, &local));
+
+        let external = WarpgateConfig {
+            store: WarpgateConfigStore {
+                authorization: Some(warpgate_common::AuthorizationConfig {
+                    mode: warpgate_common::AuthorizationMode::External,
+                    authzen: None,
+                }),
+                ..Default::default()
+            },
+        };
+        assert!(check_authorization_reload_drift(&local, &external));
+        assert!(
+            warpgate_common::warnings()
+                .iter()
+                .any(|w| w.contains("restart Warpgate")),
+            "expected runtime restart warning to be recorded"
         );
     }
 }

@@ -166,7 +166,6 @@
       "type": "string",
       "enum": [
         "local",
-        "hybrid",
         "external"
       ]
     },
@@ -217,16 +216,6 @@
             "null"
           ]
         },
-        "bearer_token_env": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "deny_uncovered_protocols": {
-          "type": "boolean",
-          "default": true
-        },
         "evaluation_endpoint": {
           "type": "string"
         },
@@ -243,17 +232,12 @@
             "$ref": "#/$defs/AuthzenForwardClaim"
           }
         },
-        "model_id": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "model_id_header": {
-          "type": [
-            "string",
-            "null"
-          ]
+        "headers": {
+          "description": "Additional provider-specific HTTP headers sent on every AuthZEN request\n(for example `Openfga-Authorization-Model-Id` or tenant routing headers).",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
         },
         "native_approval_ttl_seconds": {
           "type": "integer",

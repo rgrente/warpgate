@@ -57,7 +57,7 @@ async fn live_openfga_evaluates_ssh_connect_policy() {
         },
     )
     .expect("live AuthZEN client should be valid")
-    .with_model_id_header("openfga-authorization-model-id", model_id)
+    .with_headers([("openfga-authorization-model-id", model_id.as_str())])
     .expect("AUTHZEN_MODEL_ID must be a valid HTTP header value");
 
     let subject = |groups: &[&str]| AuthzenSubject {
