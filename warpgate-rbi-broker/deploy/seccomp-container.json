@@ -118,6 +118,7 @@
         "close",
         "close_range",
         "connect",
+        "creat",
         "dup",
         "dup2",
         "dup3",

@@ -283,7 +283,9 @@ impl RbiFileTransferHandle {
         guard.insert(guid, sanitize_transfer_filename(&suggested_filename));
     }
 
-    /// Inspects `Browser.downloadProgress` for early oversized-download cancellation.
+    /// Inspects `Browser.downloadProgress` for early oversized-download cancellation and
+    /// unexpected Chromium-initiated cancellations (logged at `warn!` and surfaced via
+    /// `RbiServerMessage::FileTransferError`).
     /// Returns `Some(filename)` when `state == "completed"` and ready for pull.
     pub async fn handle_download_progress(
         &self,
@@ -292,6 +294,39 @@ impl RbiFileTransferHandle {
         total_bytes: u64,
         received_bytes: u64,
     ) -> Option<String> {
+        if state.eq_ignore_ascii_case("canceled") || state.eq_ignore_ascii_case("cancelled") {
+            let Some(filename) = self.in_flight_downloads.lock().await.remove(guid) else {
+                debug!(
+                    session_id = %self.metadata.session_id,
+                    guid,
+                    state,
+                    total_bytes,
+                    received_bytes,
+                    "Ignoring canceled event for untracked or already-canceled RBI download"
+                );
+                return None;
+            };
+            warn!(
+                session_id = %self.metadata.session_id,
+                guid,
+                filename = %filename,
+                state,
+                total_bytes,
+                received_bytes,
+                "Chromium canceled in-flight RBI download"
+            );
+            self.session
+                .push(RbiServerMessage::FileTransferError {
+                    channel: TransferChannel::Download,
+                    reason: FileTransferBlockReason::GuestTransferFailed
+                        .as_str()
+                        .to_owned(),
+                    filename: Some(filename),
+                })
+                .await;
+            return None;
+        }
+
         let max_bytes = self.policy.file_transfer.max_file_size_bytes;
         let observed = total_bytes.max(received_bytes);
         if observed > max_bytes {
@@ -337,11 +372,6 @@ impl RbiFileTransferHandle {
                     filename: Some(filename),
                 })
                 .await;
-            return None;
-        }
-
-        if state.eq_ignore_ascii_case("canceled") || state.eq_ignore_ascii_case("cancelled") {
-            self.in_flight_downloads.lock().await.remove(guid);
             return None;
         }
 
@@ -1061,5 +1091,261 @@ pub async fn run_limit_timers(session: Arc<RbiSession>, timers: RbiSessionTimers
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    use tempfile::tempdir;
+    use tokio_util::sync::CancellationToken;
+    use tracing::Level;
+    use tracing::field::{Field, Visit};
+    use tracing_subscriber::Layer;
+    use tracing_subscriber::layer::{Context, SubscriberExt};
+    use uuid::Uuid;
+    use warpgate_common::{
+        GlobalParams, Protocol, RemoteBrowserClipboardMode, RemoteBrowserFileTransferPolicy,
+        RemoteBrowserTransferPolicy, Secret, TargetId, TargetSessionId, UserId, WarpgateConfig,
+        WarpgateConfigStore,
+    };
+    use warpgate_core::Services;
+    use warpgate_db_entities::Parameters::{ConfigMigrationValues, set_config_migration_values};
+    use warpgate_db_entities::Target::TargetKind;
+    use warpgate_web_clients_common::register_provisional_web_client_session;
+
+    use super::{RbiFileTransferHandle, RbiSession};
+    use crate::cdp::{CdpDriver, ChannelCdpTransport};
+    use crate::file_transfer::SessionFileSas;
+    use crate::policy::SessionMetadata;
+    use crate::protocol::{RbiServerMessage, TransferChannel};
+
+    #[derive(Clone, Default)]
+    struct WarnCaptureLayer {
+        events: Arc<StdMutex<Vec<HashMap<String, String>>>>,
+    }
+
+    struct WarnFieldVisitor(HashMap<String, String>);
+
+    impl Visit for WarnFieldVisitor {
+        fn record_str(&mut self, field: &Field, value: &str) {
+            self.0.insert(field.name().to_owned(), value.to_owned());
+        }
+
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            self.0
+                .insert(field.name().to_owned(), format!("{value:?}"));
+        }
+    }
+
+    impl<S: tracing::Subscriber> Layer<S> for WarnCaptureLayer {
+        fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
+            if *event.metadata().level() != Level::WARN {
+                return;
+            }
+            let mut visitor = WarnFieldVisitor(HashMap::new());
+            event.record(&mut visitor);
+            self.events.lock().unwrap().push(visitor.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_download_progress_logs_warn_and_notifies_ui_on_chromium_cancel() {
+        let warn_layer = WarnCaptureLayer::default();
+        let captured_warns = Arc::clone(&warn_layer.events);
+        let subscriber = tracing_subscriber::registry().with(warn_layer);
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        set_config_migration_values(ConfigMigrationValues::default());
+        let tmp = tempdir().unwrap();
+        let config_path = tmp.path().join("warpgate.yaml");
+        let db_path = tmp.path().join("db.sqlite");
+        let mut store = WarpgateConfigStore::default();
+        store.database_url = Secret::new(format!("sqlite://{}?mode=rwc", db_path.display()));
+        let config = WarpgateConfig { store };
+        let params = GlobalParams::new(config_path, false).unwrap();
+        let services = Services::new(config, None, params).await.unwrap();
+
+        let cancel = CancellationToken::new();
+        let server_handle = register_provisional_web_client_session(
+            &services,
+            Protocol::RemoteBrowser,
+            None,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        let user_session_id = server_handle.lock().await.user_session_id();
+        let session = Arc::new(RbiSession::with_default_buffers(
+            user_session_id,
+            UserId(Uuid::new_v4()),
+            "rbi-target".to_owned(),
+            TargetKind::RemoteBrowser,
+            server_handle,
+            cancel.clone(),
+        ));
+
+        let policy = RemoteBrowserTransferPolicy {
+            clipboard: RemoteBrowserClipboardMode::Disabled,
+            upload: true,
+            download: true,
+            print: false,
+            file_transfer: RemoteBrowserFileTransferPolicy {
+                max_file_size_bytes: 1024,
+                max_session_total_bytes: 4096,
+                max_files_per_session: 10,
+                allowed_mime_types: vec!["text/plain".to_owned(), "application/pdf".to_owned()],
+                icap_profile: None,
+            },
+        };
+        let metadata = SessionMetadata {
+            session_id: TargetSessionId(Uuid::new_v4()),
+            user_id: session.user_id(),
+            target_id: TargetId(Uuid::new_v4()),
+            target_name: "rbi-target".to_owned(),
+        };
+        let sas = Arc::new(
+            SessionFileSas::new(
+                &tmp.path().join("sas"),
+                policy.file_transfer.clone(),
+                metadata.clone(),
+                None,
+            )
+            .unwrap(),
+        );
+        let (transport, _peer) = ChannelCdpTransport::pair(16);
+        let driver = Arc::new(CdpDriver::new(transport));
+        let handle = RbiFileTransferHandle::new(
+            sas,
+            policy,
+            metadata,
+            driver,
+            None,
+            None,
+            cancel,
+            Arc::clone(&session),
+        );
+
+        // 1. American spelling "canceled"
+        handle
+            .record_download_begin("dl-canceled".to_owned(), "sample.txt".to_owned())
+            .await;
+        assert_eq!(
+            handle
+                .handle_download_progress("dl-canceled", "canceled", 42, 0)
+                .await,
+            None
+        );
+        assert!(
+            !handle
+                .in_flight_downloads
+                .lock()
+                .await
+                .contains_key("dl-canceled")
+        );
+        let msgs = session.drain_buffer().await;
+        assert_eq!(msgs.len(), 1);
+        assert!(matches!(
+            &msgs[0],
+            RbiServerMessage::FileTransferError {
+                channel: TransferChannel::Download,
+                reason,
+                filename: Some(name),
+            } if reason == "guest_transfer_failed" && name == "sample.txt"
+        ));
+        {
+            let warns = captured_warns.lock().unwrap();
+            assert!(
+                warns.iter().any(|fields| {
+                    fields.get("guid").map(String::as_str) == Some("dl-canceled")
+                        && fields.get("filename").map(String::as_str) == Some("sample.txt")
+                }),
+                "expected WARN log for dl-canceled, got {warns:?}"
+            );
+        }
+
+        // 2. British spelling "cancelled"
+        captured_warns.lock().unwrap().clear();
+        handle
+            .record_download_begin("dl-cancelled".to_owned(), "report.pdf".to_owned())
+            .await;
+        assert_eq!(
+            handle
+                .handle_download_progress("dl-cancelled", "cancelled", 100, 10)
+                .await,
+            None
+        );
+        assert!(
+            !handle
+                .in_flight_downloads
+                .lock()
+                .await
+                .contains_key("dl-cancelled")
+        );
+        let msgs = session.drain_buffer().await;
+        assert_eq!(msgs.len(), 1);
+        assert!(matches!(
+            &msgs[0],
+            RbiServerMessage::FileTransferError {
+                channel: TransferChannel::Download,
+                reason,
+                filename: Some(name),
+            } if reason == "guest_transfer_failed" && name == "report.pdf"
+        ));
+        {
+            let warns = captured_warns.lock().unwrap();
+            assert!(
+                warns.iter().any(|fields| {
+                    fields.get("guid").map(String::as_str) == Some("dl-cancelled")
+                        && fields.get("filename").map(String::as_str) == Some("report.pdf")
+                }),
+                "expected WARN log for dl-cancelled, got {warns:?}"
+            );
+        }
+
+        // 3. Deduplication after Warpgate-initiated oversized cancel
+        handle
+            .record_download_begin("dl-big".to_owned(), "huge.pdf".to_owned())
+            .await;
+        assert_eq!(
+            handle
+                .handle_download_progress("dl-big", "inProgress", 2048, 100)
+                .await,
+            None
+        );
+        let msgs = session.drain_buffer().await;
+        assert_eq!(msgs.len(), 2);
+        assert!(matches!(
+            &msgs[0],
+            RbiServerMessage::TransferBlocked {
+                channel: TransferChannel::Download
+            }
+        ));
+        assert!(matches!(
+            &msgs[1],
+            RbiServerMessage::FileTransferError {
+                channel: TransferChannel::Download,
+                reason,
+                filename: Some(name),
+            } if reason == "size_limit_exceeded" && name == "huge.pdf"
+        ));
+
+        captured_warns.lock().unwrap().clear();
+        assert_eq!(
+            handle
+                .handle_download_progress("dl-big", "canceled", 0, 0)
+                .await,
+            None
+        );
+        assert_eq!(
+            handle
+                .handle_download_progress("dl-big", "canceled", 2048, 100)
+                .await,
+            None
+        );
+        assert!(session.drain_buffer().await.is_empty());
+        assert!(captured_warns.lock().unwrap().is_empty());
     }
 }

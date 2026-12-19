@@ -1385,13 +1385,14 @@ fn deploy_seccomp_and_kata_config_enforce_required_hardening() {
         );
     }
 
-    // Validate seccomp-container.json allows link/linkat for Xvfb `/tmp/.X99-lock` under --read-only
+    // Validate seccomp-container.json allows link/linkat for Xvfb `/tmp/.X99-lock` under --read-only,
+    // fchown for SAS dir ownership, and creat(2) for Chromium downloads in `/run/warpgate-rbi-guest/sas/out`
     let container_seccomp_raw =
         fs::read_to_string(manifest_dir.join("deploy/seccomp-container.json")).unwrap();
     let container_seccomp: serde_json::Value =
         serde_json::from_str(&container_seccomp_raw).unwrap();
     let container_syscalls = container_seccomp["syscalls"].as_array().unwrap();
-    for needed in ["link", "linkat", "fchown"] {
+    for needed in ["link", "linkat", "fchown", "creat"] {
         let allowed = container_syscalls.iter().any(|rule| {
             rule["action"] == "SCMP_ACT_ALLOW"
                 && rule["names"]
@@ -1400,7 +1401,7 @@ fn deploy_seccomp_and_kata_config_enforce_required_hardening() {
         });
         assert!(
             allowed,
-            "seccomp-container.json must allow `{needed}` for Xvfb lock file / sas out dir in WRBI v2/2.3"
+            "seccomp-container.json must allow `{needed}` for Xvfb lock file / sas downloads in WRBI v2/2.3"
         );
     }
 }
