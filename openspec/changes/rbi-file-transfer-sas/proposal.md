@@ -10,7 +10,7 @@ This proposal specifies a **Warpgate-resident controlled file transfer staging a
 
 ## Target Stream & Git Lineage
 
-- **Target stream**: `rgrente/warpgate` (`origin`) converged `v0.32.0+` integration lineage (`integration/v032`, baseline `32c01176`), implemented on an isolated feature branch (`feat/rbi-file-transfer-sas`) branched from `integration/v032` (after `2.1` and `2.2` so transfer SHA-256 events integrate into RBI session recordings).
+- **Target stream**: `rgrente/warpgate` (`origin`) converged `v0.32.0+` integration lineage (`integration/v032`, baseline `b6e07328` including Lot `2.1` `rbi-egress-auth`), implemented on an isolated feature branch (`feat/rbi-file-transfer-sas`) branched from `integration/v032` (after `2.2` so transfer SHA-256 events integrate into RBI session recordings).
 - **Upstream & PR #3090 boundary**: Strictly fork-only (`origin`). **Zero writes to `warp-tech/warpgate` (`upstream`)** and **no modifications to Draft PR #3090** (`origin/feat/authzen-native-admission`).
 
 ## What Changes
@@ -36,7 +36,7 @@ This proposal specifies a **Warpgate-resident controlled file transfer staging a
 
 ### Modified Capabilities
 
-- None promoted directly; builds on `remote-browser-access`, `remote-rbi-broker`, and `rbi-session-recording` while keeping `upload: false` and `download: false` disabled by default.
+- None promoted directly; builds on canonical `remote-browser-access`, `remote-rbi-broker`, and `rbi-egress-auth` plus active `rbi-session-recording` while keeping `upload: false` and `download: false` disabled by default.
 
 ## Out of Scope
 

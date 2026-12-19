@@ -15,7 +15,7 @@ Only mark tasks `[x]` after execution with retained verification evidence.
 ## Tranche 2.2.b — Wiring into `RbiClientManager` (`warpgate-rbi`)
 
 - [ ] Start `RemoteBrowserRecorder` inside `drive_admitted_session` (`warpgate-rbi/src/manager.rs`) when `services.recordings.enabled()` is `true`; attach `vsock:3130` / `remote_media_rx` H.264 stream at session start whenever recording is enabled, independent of viewer WebCodecs capability.
-- [ ] Tap H.264 AUs (primary) and WRBI v1 JPEG/WebP frames (fallback) **before** client outbox shedding, and forward `Resize`, sanitized `Navigation`, `PointerInput`, `Input` heatmap ticks, and secret-free `PolicyEvent` (`egress_blocked`, `transfer_blocked`, `session_revoked`).
+- [ ] Tap H.264 AUs (primary) and WRBI v1 JPEG/WebP frames (fallback) **before** client outbox shedding, and forward `Resize`, sanitized `Navigation`, `PointerInput`, `Input` heatmap ticks, and secret-free `PolicyEvent` (`egress_blocked`, mid-session `egress_auth_failed` e.g. `upstream_mtls_handshake_failed` from Lot `2.1`, `transfer_blocked`, `session_revoked`).
 - [ ] Ensure active revocation, disconnect timeout, backend crash, and graceful server shutdown all flush and close the recording cleanly so `recordings.ended` is populated.
 - [ ] Add integration tests in `warpgate-rbi` and `warpgate-protocol-http` verifying recording creation, completeness under simulated slow-viewer outbox drops, absence of secrets/query tokens/clipboard text/passwords, and disabled-by-default behavior when `recordings_enable == false`.
 

@@ -1,6 +1,8 @@
 # Design and decision register
 
-Status: working draft; proposals below are not implementation claims.
+> **Superseded on fork (2026-12-19, `MEA-95` / Arbitrage A2)**: Historical `v0.31.1` POC design record (`poc/authzen`). Fork architecture on `v0.32.0+` (`feat/authzen-v032-rebased` @ `7beba0a8`, `integration/v032` @ `b6e07328`) is governed by [`openspec/specs/authzen-core-refactoring/spec.md`](../../../specs/authzen-core-refactoring/spec.md). Passive upstream tracking (`#3022` / frozen Draft PR `#3090`) lives in [`UPSTREAM_AUTHZEN_TRACKING.md`](../../../../UPSTREAM_AUTHZEN_TRACKING.md).
+
+Status: historical POC working draft; superseded on fork by `2026-12-19-authzen-core-refactoring`.
 
 ## Decisions and constraints
 

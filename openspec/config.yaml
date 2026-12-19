@@ -1,30 +1,33 @@
 schema: spec-driven
 
 context: |
-  Unified OpenSpec repository for Romain Grente's Warpgate fork (`rgrente/warpgate`) and companion streams.
-  Git branch: `docs/openspec` (orphan branch pushed to `origin` / `rgrente/warpgate`, checked out at `/srv/data/projects/warpgate-openspec`).
+  Unified out-of-repo OpenSpec repository for Romain Grente's Warpgate fork (`rgrente/warpgate`) and companion streams.
+  Git branch: `docs/openspec` (orphan branch pushed exclusively to `origin` / `rgrente/warpgate`, checked out at `/srv/data/projects/warpgate-openspec`).
 
   Repository and stream governance:
   - Upstream repo: `warp-tech/warpgate` (`upstream`). NEVER merge, push, open PRs, or post comments on `upstream` without explicit human confirmation.
   - Personal fork: `rgrente/warpgate` (`origin`). All active work, branches, and specs are versioned and pushed here.
-  - Lignée A (`upstream/main` / `v0.32.0+` — clean upstream-aligned PR stack):
-    - AuthZEN stack: `feat/oidc-claims-snapshot` -> `feat/authzen-client-and-config` -> `feat/authzen-http-admission` -> `feat/authzen-native-admission` (Draft PR #3090 on `warp-tech/warpgate`).
-    - RBI stack: `feat/remote-browser-access` -> `feat/rbi-wrbi-v2` -> `feat/rbi-remote-broker`.
-  - Lignée B (`v0.31.1` — live integration stack):
-    - `poc/authzen` (includes Dec 14 security audit fixes `eb009f94`, `75914f92`).
-    - `integration/stack` (AuthZEN + RBI combined live stack).
-    - `feat/rbi-live-deploy` (GREASE ECH proxy relax) and `fix/rbi-ech-compat` (Chromium `EncryptedClientHelloEnabled: false` strict fail-closed option).
-  - Companion external UI repo: `/srv/data/projects/warpgate-portal` (`portal-ui` capability).
+  - Strict PR isolation: ZERO OpenSpec artifacts (`openspec/`, `.openspec*`, or `.gitignore` entries) may ever be written or committed in application code branches (`rgrente/warpgate`, `rgrente/warpgate-portal`, etc.).
+  - Trajectoire C (`v0.32.0+` — primary active fork convergence lineage):
+    - `integration/v032` (`b6e07328`): unified `v0.32.0+` baseline combining YAML-only binary (`local` | `external`) centralized `TargetAuthorizer` (`authzen-core-refactoring`), RBI (`remote-browser-access`, `rbi-wrbi-v2`, `remote-rbi-broker`), host-side egress credential/mTLS injection (`rbi-egress-auth`, Lot `2.1`), ECH fail-closed hardening (`MEA-37`), delayed admin-approval revalidation (`MEA-38`), same-origin/logout revocation (`MEA-39`), and Debian 13 guest supply-chain baseline (`MEA-40`).
+    - `feat/authzen-v032-rebased` (`7beba0a8`): standalone `v0.32.0+` refactored AuthZEN branch on `origin/main` (`4d0ccb5e`).
+    - Active RBI Vague 2 PAM changes branched from `integration/v032` (`b6e07328`): `rbi-session-recording` (Lot `2.2`) and `rbi-file-transfer-sas` (Lot `2.3`); subsequent waves tracked in `ROADMAP.md`.
+  - Lignée A (`v0.32.0+` — standalone feature stacks & frozen upstream reference):
+    - Frozen AuthZEN Draft PR #3090 on `warp-tech/warpgate`: `feat/oidc-claims-snapshot` -> `feat/authzen-client-and-config` -> `feat/authzen-http-admission` -> `feat/authzen-native-admission` (`bbe91c9b`, untouched; passive watch in `UPSTREAM_AUTHZEN_TRACKING.md`).
+    - Standalone RBI stack: `feat/remote-browser-access` (`f536122a`) -> `feat/rbi-wrbi-v2` (`fa6b67ea`) -> `feat/rbi-remote-broker` (`151c4abf`).
+  - Legacy Lignée B (`v0.31.1` — historical / temporary live container mount):
+    - `integration/stack` (`04b0c6d7`, retained temporarily while mounted by `/warpgate-rbi-integration`) and `poc/authzen` (`75914f92`, superseded).
+  - Companion external UI repo: `/srv/data/projects/warpgate-portal` (`rgrente/warpgate-portal` `master` @ `700b808`, `portal-ui` capability).
 
   Specification layout:
-  - `openspec/specs/` holds canonical, implemented capability specifications (promoted via `openspec archive`).
-  - `openspec/changes/` holds ONLY active / in-progress proposals, designs, delta specs, and tasks.
-  - `openspec/changes/archive/` preserves completed historical changes.
+  - `openspec/specs/` holds canonical, implemented capability specifications (promoted via `openspec archive`): `authzen-core-refactoring`, `portal-ui`, `remote-browser-access`, `rbi-wrbi-v2`, `remote-rbi-broker`, `rbi-egress-auth`.
+  - `openspec/changes/` holds ONLY active / in-progress proposals, designs, delta specs, and tasks (`rbi-session-recording`, `rbi-file-transfer-sas`, `stack-kubernetes-integration`).
+  - `openspec/changes/archive/` preserves completed (or explicitly superseded) historical changes.
 
 rules:
   proposal:
-    - Explicitly state the target stream(s) and Git lineage (Lignée A `upstream/main` vs Lignée B `integration/stack` vs `warpgate-portal`).
-    - Always state what is out of scope and preserve upstream/fork boundaries.
+    - Explicitly state the target stream(s) and Git lineage (`integration/v032`, `feat/authzen-v032-rebased`, or `warpgate-portal`).
+    - Always state what is out of scope and preserve upstream/fork and zero-OpenSpec-leakage boundaries.
   tasks:
     - Mark a task `[x]` only when executed with retained verification evidence, not merely designed.
   spec:

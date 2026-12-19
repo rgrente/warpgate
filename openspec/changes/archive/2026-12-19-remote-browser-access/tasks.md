@@ -111,10 +111,6 @@ Prioritized after `architecture-challenger` Round 1 (`gemini-4-neon`) on `b703b0
   - Hardened `kata-clh-configuration.toml` (`shared_fs = "none"`, `virtio_fs_daemon = ""`, `rootless = true`, `use_vsock = true`, no `enable_template`), documented CLH + `INFO-2` in `OPS_AND_SECURITY.md`, and extended `deploy_seccomp_and_kata_config_enforce_required_hardening`.
 
 ### Vague 2 — PAM Differentiation (Priority 2)
-- [ ] **2.1 Host-side egress credential/mTLS injection** for `target_origin` (zero secret exposed to client or guest) — specified in `openspec/changes/rbi-egress-auth/` (MEA-43).
-- [ ] **2.2 RBI Session Recording** integrated into Warpgate admin UI (leveraging validated WRBI v2 elementary stream with WRBI v1 fallback) — specified in `openspec/changes/rbi-session-recording/` (MEA-43).
-- [ ] **2.3 Controlled file-transfer sas** (size cap, MIME allowlist, SHA-256 audit, optional fail-closed ICAP scan) — specified in `openspec/changes/rbi-file-transfer-sas/` (MEA-43).
+- [x] **2.1 Host-side egress credential/mTLS injection** for `target_origin` (zero secret exposed to client or guest) — specified in `rbi-egress-auth` (`MEA-43`), implemented (`MEA-74`), independently QA-approved (`MEA-75` `PASS`), converged onto `origin/integration/v032` @ `b6e07328` (`MEA-92`), and promoted to `openspec/specs/rbi-egress-auth/spec.md`.
 
-### Vague 1 — AuthZEN & UX polish (Priority 3, after full `authzen` integration)
-- [ ] **1.1 Full `rbi-authzen` integration** (fine-grained actions/obligations: `copy`, `paste`, `upload`, `download`, `allow_private_egress`).
-- [ ] **1.2 `Ctrl+C` controlled copy**, multi-tab/popup selector in `WebRbi.svelte`, Prometheus `/metrics`, and `INFO-4` (`host_management_ips` refresh / `spawn_blocking` cgroup cleanup).
+> **Roadmap decoupling (2026-12-19, `MEA-95` / Arbitrage A1)**: Remaining Vague 2 items (`2.2` tracked in `openspec/changes/rbi-session-recording/`, `2.3` tracked in `openspec/changes/rbi-file-transfer-sas/`) and Vague 1 items (`1.1` fine-grained RBI × AuthZEN actions/obligations, `1.2` controlled `Ctrl+C` copy, multi-tab/popup selector, Prometheus `/metrics`, and `INFO-4`, to be specified in dedicated changes) are tracked in hub-level [`ROADMAP.md`](../../../../ROADMAP.md).

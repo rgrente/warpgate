@@ -1,36 +1,38 @@
 # Warpgate OpenSpec Hub (`docs/openspec`)
 
-Canonical, Git-versioned OpenSpec repository unifying all Warpgate fork streams on `rgrente/warpgate` (without polluting upstream PR branches on `warp-tech/warpgate`).
+Canonical, Git-versioned OpenSpec repository unifying all Warpgate fork streams on `rgrente/warpgate` (without polluting code or upstream PR branches on `warp-tech/warpgate`).
 
 - **Local worktree**: `/srv/data/projects/warpgate-openspec`
 - **Git branch**: `docs/openspec` on `origin` (`https://github.com/rgrente/warpgate.git`)
 - **Validation command**: `npx -y @fission-ai/openspec validate --all --strict`
+- **Decoupled RBI & Stack Roadmap**: [`ROADMAP.md`](ROADMAP.md)
+- **Passive Upstream AuthZEN Watch (`#3022` / frozen PR `#3090`)**: [`UPSTREAM_AUTHZEN_TRACKING.md`](UPSTREAM_AUTHZEN_TRACKING.md)
 
 ## Stream-to-Branch-to-Spec Mapping
 
 | Stream | Capability (`openspec/specs/`) | Active Change (`openspec/changes/`) | Archived Changes (`openspec/changes/archive/`) | Code Branches (`rgrente/warpgate` / repos) |
 |---|---|---|---|---|
-| **AuthZEN** | *(pending PR #3090 / upstream alignment)* | `authzen-target-authorization`, `authzen-core-refactoring` | — | **Draft PR #3090 (frozen, untouched)**: `feat/oidc-claims-snapshot` → `feat/authzen-client-and-config` → `feat/authzen-http-admission` → `feat/authzen-native-admission` (`bbe91c9b`)<br>**Trajectoire C (`v0.32.0+` fork)**: `feat/authzen-v032-rebased` (`a82cf3b1`, migration `m00114_approval_oidc_claims`, audit commits `eb009f94`/`75914f92` ported; P0/P1/P2/P3 refactoring designed in `authzen-core-refactoring` / `MEA-60`) |
-| **RBI (Remote Browser Isolation)** | `rbi-wrbi-v2`, `remote-rbi-broker` | `remote-browser-access` | `rbi-wrbi-v2`, `remote-rbi-broker` | **Lignée A (`v0.32.0+` on `origin/main` `4d0ccb5e`)**: `feat/remote-browser-access` (`f536122a`, migration `m00113_remote_browser_target_kind` + ECH MEA-37) → `feat/rbi-wrbi-v2` (`fa6b67ea`) → `feat/rbi-remote-broker` (`151c4abf`, + `3a.3` MEA-40) |
-| **Stack & Kubernetes Integration** | *(feasibility & hardening active)* | `stack-kubernetes-integration` | — | **Convergence Trajectoire C (`v0.32.0+`)**: `integration/v032` (`32c01176`, migrations `m00112`..`m00115`, AuthZEN + RBI + ECH MEA-37 + delayed approval MEA-38 + same-origin L10 MEA-39 + `3a.3` MEA-40)<br>*Legacy `v0.31.1`*: `integration/stack` (`04b0c6d7`, retained solely while `/warpgate-rbi-integration` mounts it) |
+| **AuthZEN** | `authzen-core-refactoring` | *(passive upstream watch in [`UPSTREAM_AUTHZEN_TRACKING.md`](UPSTREAM_AUTHZEN_TRACKING.md))* | `authzen-core-refactoring`, `authzen-target-authorization` *(superseded `v0.31.1` POC)* | **Trajectoire C (`v0.32.0+` fork)**: `feat/authzen-v032-rebased` (`7beba0a8`, YAML-only binary `local`\|`external` centralized `TargetAuthorizer`, modular `warpgate-common::authzen`, zero env vars/singletons, `MEA-67`/`MEA-69`) & `integration/v032` (`b6e07328`)<br>**Draft PR #3090 (frozen, untouched)**: `feat/oidc-claims-snapshot` → `feat/authzen-client-and-config` → `feat/authzen-http-admission` → `feat/authzen-native-admission` (`bbe91c9b`) |
+| **RBI (Remote Browser Isolation)** | `remote-browser-access`, `rbi-wrbi-v2`, `remote-rbi-broker`, `rbi-egress-auth` | `rbi-session-recording` *(Lot `2.2`)*, `rbi-file-transfer-sas` *(Lot `2.3`)*<br>*(Vague 1 `1.1`/`1.2` queued in [`ROADMAP.md`](ROADMAP.md))* | `remote-browser-access`, `rbi-wrbi-v2`, `remote-rbi-broker`, `rbi-egress-auth` | **Convergence Trajectoire C (`v0.32.0+`)**: `integration/v032` (`b6e07328`) & `feat/rbi-egress-auth` (`b6e07328`, Lot `2.1` `MEA-74`/`MEA-75`/`MEA-92`)<br>**Lignée A (`v0.32.0+` on `origin/main` `4d0ccb5e`)**: `feat/remote-browser-access` (`f536122a`, `m00113` + ECH `MEA-37`) → `feat/rbi-wrbi-v2` (`fa6b67ea`) → `feat/rbi-remote-broker` (`151c4abf`, + `3a.3` `MEA-40`) |
+| **Stack & Kubernetes Integration** | *(feasibility & topology measurements active)* | `stack-kubernetes-integration` | — | **Convergence Trajectoire C (`v0.32.0+`)**: `integration/v032` (`b6e07328`, migrations `m00112`..`m00115`, `TargetAuthorizer` + RBI + `rbi-egress-auth` + ECH `MEA-37` + delayed approval `MEA-38` + same-origin L10 `MEA-39` + `3a.3` `MEA-40`)<br>*Legacy `v0.31.1`*: `integration/stack` (`04b0c6d7`, retained solely while `/warpgate-rbi-integration` mounts it) |
 | **External Portal** | `portal-ui` | — | `external-orange-portal`, `portal-web-clients` | `rgrente/warpgate-portal` (private) / `/srv/data/projects/warpgate-portal` (`master` @ `700b808` + `feat/portal-web-clients`) |
 | **Gateway Orange Theme *(Archived)*** | *(superseded by `warpgate-portal`)* | — | — | Archived at tag `archive/gateway-orange-theme` (`5e248222`, branch `feat/gateway-orange-theme` on `rgrente/warpgate`; local worktree removed) |
 
-## Active Local Worktrees (Post-MEA-42 Cleanup)
+## Active Local Worktrees
 
 | Local Path | Branch | Role |
 |---|---|---|
-| `/srv/data/projects/warpgate-authzen-source` | `poc/authzen` | Main Git repository root & shared Rust/JDK/node caches (mounted by `warpgate-authzen-poc-warpgate-authzen-1`) |
-| `/srv/data/projects/warpgate-authzen-source-worktrees/integration-v032` | `integration/v032` | Primary unified `v0.32.0+` Trajectoire C convergence worktree |
-| `/srv/data/projects/warpgate-authzen-source-worktrees/integration-stack` | `integration/stack` | Legacy `v0.31.1` worktree kept temporarily because actively bind-mounted by `/warpgate-rbi-integration` |
-| `/srv/data/projects/warpgate-openspec` | `docs/openspec` | Canonical OpenSpec Hub |
-
-*(10 redundant linked worktrees — `authzen-sec-audit`, `authzen-v032-rebased`, `fix-delayed-admin-approval`, `fix-same-origin-hardening`, `rbi-authzen`, `rbi-ech-compat`, `rbi-live-deploy`, `rbi-remote-broker`, `rbi-wrbi-v2`, `remote-browser-access` — and 12.5 GiB of orphaned `warpgate-rust-builder/targets/*` were removed on 2026-12-18 after pushing all converged refs to `origin`.)*
+| `/srv/data/projects/warpgate-authzen-source` | `poc/authzen` (`75914f92`) | Main Git repository root & shared Rust/JDK/node caches (mounted by `warpgate-authzen-poc-warpgate-authzen-1`) |
+| `/srv/data/projects/warpgate-authzen-source-worktrees/integration-v032` | `integration/v032` (`b6e07328`) | Primary unified `v0.32.0+` Trajectoire C convergence worktree (AuthZEN refactored + RBI + Lot `2.1` `rbi-egress-auth`) |
+| `/srv/data/projects/warpgate-authzen-source-worktrees/authzen-v032-rebased` | `feat/authzen-v032-rebased` (`7beba0a8`) | Standalone `v0.32.0+` AuthZEN core refactoring worktree |
+| `/srv/data/projects/warpgate-authzen-source-worktrees/rbi-egress-auth` | `feat/rbi-egress-auth` (`b6e07328`) | Lot `2.1` RBI egress auth worktree (converged into `integration/v032` @ `b6e07328`) |
+| `/srv/data/projects/warpgate-authzen-source-worktrees/integration-stack` | `integration/stack` (`04b0c6d7`) | Legacy `v0.31.1` worktree kept temporarily while actively bind-mounted by `/warpgate-rbi-integration` |
+| `/srv/data/projects/warpgate-openspec` | `docs/openspec` | Canonical out-of-repo OpenSpec Hub |
 
 ## Workflow for Future Evolutions
 
 1. **Create a new change** in `/srv/data/projects/warpgate-openspec/openspec/changes/<change-name>/` with `proposal.md`, `design.md`, `tasks.md`, and delta `specs/<capability>/spec.md`.
-2. **Declare the target stream & Git lineage** in `proposal.md` (Lignée A `upstream/main`, Lignée B `integration/stack`, or `warpgate-portal`).
+2. **Declare the target stream & Git lineage** in `proposal.md` (`integration/v032`, `feat/authzen-v032-rebased`, or `warpgate-portal`) and enforce strict zero-leakage isolation (never place `openspec/`, `.openspec*`, or `.gitignore` edits in application code branches).
 3. **Validate strictly** before committing:
    ```bash
    cd /srv/data/projects/warpgate-openspec
@@ -47,4 +49,4 @@ Canonical, Git-versioned OpenSpec repository unifying all Warpgate fork streams 
    git -C /srv/data/projects/warpgate-openspec push origin docs/openspec
    ```
 
-> **Note**: Historical standalone OpenSpec copies in `/srv/data/projects/warpgate-authzen-poc/openspec` and `/srv/data/projects/warpgate-rbi-poc/openspec` are preserved read-only for traceability; all new specification edits belong here.
+> **Note**: Historical standalone OpenSpec copies in `/srv/data/projects/warpgate-authzen-poc/openspec` and `/srv/data/projects/warpgate-rbi-poc/openspec` are preserved read-only for traceability; all specification edits belong exclusively in `/srv/data/projects/warpgate-openspec`.

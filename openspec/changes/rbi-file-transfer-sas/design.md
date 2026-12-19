@@ -2,7 +2,7 @@
 
 ## Baseline & Architectural Alignment
 
-- **Codebase baseline**: `integration/v032` (`32c01176`), designed to layer cleanly after `2.1` (`rbi-egress-auth`) and `2.2` (`rbi-session-recording`).
+- **Codebase baseline**: `integration/v032` (`b6e07328`, which already includes Lot `2.1` `rbi-egress-auth`), designed to layer cleanly after `2.2` (`rbi-session-recording`).
 - **Preserved isolation invariants**:
   - **Zero host bind mounts**: Kata (`kata-configuration.toml`, `kata-clh-configuration.toml` with `shared_fs = "none"`) continues booting with read-only rootfs and no virtiofs/9p host directory shares.
   - **Zero guest NIC / zero Chromium `AF_VSOCK`**: Chromium (UID 1000) still has `AF_VSOCK` and `io_uring_setup` blocked by seccomp-BPF. Only UID 0 `warpgate-rbi-guest` opens `vsock:3131` (verifying `peer_cid == VMADDR_CID_HOST`).

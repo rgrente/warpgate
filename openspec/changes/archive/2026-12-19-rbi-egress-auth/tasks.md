@@ -36,4 +36,4 @@ Only mark tasks `[x]` after execution with retained verification evidence.
   - Target update with unchanged encrypted inline secrets (`enc:v1:...`) succeeds; pasting private key in `certificate` returns `400`.
   - Vault/OpenBao `secret://` resolution error aborts admission before `broker.spawn_session` and emits `rbi_egress_auth_failed`.
   - AuthZEN (`mode: external`) + `require_approval`: denied/unapproved sessions never resolve `egress_auth` secrets; live target `egress_auth` update immediately revokes active RBI sessions and invalidates pending approvals in both `local` and `external` modes.
-- [ ] Independent security review by `paperclip-qa` (`PASS`, 0 CRITICAL/HIGH/MEDIUM) before converging `feat/rbi-egress-auth` onto `origin/integration/v032`.
+- [x] Independent security review by `paperclip-qa` (`PASS`, 0 CRITICAL/HIGH/MEDIUM) before converging `feat/rbi-egress-auth` onto `origin/integration/v032`. *(2026-12-19, MEA-75 independent QA security review `PASS` with 0 CRITICAL/HIGH/MEDIUM; converged onto `origin/integration/v032` @ `b6e07328` in MEA-92.)*

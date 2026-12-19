@@ -2,7 +2,7 @@
 
 ## Baseline & Architectural Alignment
 
-- **Codebase baseline**: `integration/v032` (`32c01176`).
+- **Codebase baseline**: `integration/v032` (`b6e07328`).
 - **Existing Warpgate recording seams reused directly**:
   - `SessionRecordings::start::<T, M>(&target_session_id, metadata)` (`warpgate-core/src/recordings/mod.rs:215`), gated by `Parameters::recordings_enable`.
   - Folder-based storage layout (`data.ndjson` + `index.ndjson`) supporting Local Disk, S3, and Azure Blob (`warpgate-core/src/recordings/storage.rs`), `RawRecordingWriter` / `NDJsonRecordingWriter`, and graceful `SessionRecordings::shutdown()` (25 s bounded flush).
@@ -84,8 +84,11 @@ pub enum RemoteBrowserRecordingItem {
         time: f32,
         url: String,
     },
-    /// Secret-free security/lifecycle event (egress_blocked, transfer_blocked,
-    /// file_transfer_allowed, file_transfer_blocked, session_revoked).
+    /// Secret-free security/lifecycle event (egress_blocked, egress_auth_failed,
+    /// transfer_blocked, file_transfer_allowed, file_transfer_blocked, session_revoked).
+    /// Note: pre-admission `rbi_egress_auth_failed` (e.g. `secret://` resolution error) aborts
+    /// before session/recorder creation; mid-session `rbi_egress_auth_failed` inside `EgressProxy`
+    /// (e.g. `upstream_mtls_handshake_failed` from Lot `2.1`) is recorded here with its non-secret reason.
     PolicyEvent {
         time: f32,
         event: String,

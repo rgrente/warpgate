@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Independent authorization and navigation enforcement
-The integrated gateway SHALL authorize each target admission using the configured local, hybrid or external mode, without relying on the portal or a specific PDP internal model, and SHALL independently enforce RBI navigation and egress restrictions.
+The integrated gateway SHALL authorize each target admission using the configured `local` or `external` authorization mode, without relying on the portal or a specific PDP internal model, and SHALL independently enforce RBI navigation and egress restrictions.
 
 #### Scenario: PDP rejects target admission
 - **GIVEN** external authorization applies and a PDP rejects or is unavailable
@@ -17,7 +17,7 @@ The integrated gateway SHALL authorize each target admission using the configure
 The integration SHALL verify the same target identity, current target configuration and applicable local and external authorization after a delayed approval and before connecting or launching, failing closed when verification cannot be completed. This requirement does not assert atomicity after the last check.
 
 #### Scenario: Role or target changes while waiting
-- **GIVEN** an eligible user has a request awaiting administrator approval in local or hybrid mode
+- **GIVEN** an eligible user has a request awaiting administrator approval in `local` mode
 - **WHEN** the local target grant is removed or the target is deleted before approval
 - **THEN** the system denies connection and launches no sandbox
 

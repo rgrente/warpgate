@@ -1,5 +1,7 @@
 # Work plan
 
+> **Superseded on fork (2026-12-19, `MEA-95` / Arbitrage A2)**: All fork-side POC objectives below were completed and subsequently superseded on `v0.32.0+` (`feat/authzen-v032-rebased` @ `7beba0a8`, `integration/v032` @ `b6e07328`) by `2026-12-19-authzen-core-refactoring` → [`openspec/specs/authzen-core-refactoring/spec.md`](../../../specs/authzen-core-refactoring/spec.md). Passive upstream tracking of `warp-tech/warpgate#3022` and frozen Draft PR `#3090` (`bbe91c9b`) has been decoupled into [`UPSTREAM_AUTHZEN_TRACKING.md`](../../../../UPSTREAM_AUTHZEN_TRACKING.md).
+
 Status uses checked boxes only for evidence already observed, not for implementation intentions.
 
 ## Proven experimental baseline
@@ -35,9 +37,9 @@ Status uses checked boxes only for evidence already observed, not for implementa
 
 ## Upstream preparation
 
-- [ ] Review maintainer feedback on issue #3022; no automated replies. (Checked 2026-12-10 via GitHub API: `open`, 0 maintainer comments yet.)
 - [x] Agree contribution decomposition and human review; no PR or issue in third-party repository without explicit confirmation. (PR 0–PR 4 decomposition and `warpgate.yaml` schema drafted in `upstream-plan.md`.)
-- [ ] Review all changes and secrets, update to current upstream and execute project checks.
+
+> **Upstream watch decoupled (2026-12-19, `MEA-95` / Arbitrage A2)**: Passive monitoring of maintainer responses on `warp-tech/warpgate#3022` / frozen Draft PR `#3090` (`bbe91c9b`) and any future upstream PR slicing from `feat/authzen-v032-rebased` (`7beba0a8`+) are tracked separately in [`UPSTREAM_AUTHZEN_TRACKING.md`](../../../../UPSTREAM_AUTHZEN_TRACKING.md).
 
 ## Hardening & UX alignment (decided 2026-12-10)
 
