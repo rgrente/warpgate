@@ -17,6 +17,7 @@ from urllib.parse import urlparse
 from uuid import UUID, uuid4
 
 import pytest
+import requests
 from websocket import WebSocketBadStatusException, create_connection
 
 from .api_client import admin_client, sdk
@@ -132,7 +133,7 @@ def _target(api, echo_server_port, name, *, url=None):
     )
 
 
-def _oidc_user(groups=None):
+def _oidc_user(groups=None, *, raw_claims=None):
     claims = [
         {"Type": "email", "Value": "authzen@example.test", "ValueType": "string"},
         {
@@ -143,18 +144,48 @@ def _oidc_user(groups=None):
     ]
     for group in groups or []:
         claims.append({"Type": "groups", "Value": group, "ValueType": "string"})
+    if raw_claims:
+        claims.extend(raw_claims)
     return [{"SubjectId": "authzen-sub", "Username": "User1", "Password": "pwd", "Claims": claims}]
 
 
+def _authzen_yaml_config(
+    pdp_port,
+    *,
+    headers=None,
+    native_approval_ttl_seconds=None,
+):
+    authzen = {
+        "evaluation_endpoint": f"http://127.0.0.1:{pdp_port}/access/v1/evaluation",
+        "resource_search_endpoint": f"http://127.0.0.1:{pdp_port}/access/v1/search/resource",
+        "bearer_token": "test-token",
+        "allow_insecure_http": True,
+    }
+    if headers:
+        authzen["headers"] = headers
+    if native_approval_ttl_seconds is not None:
+        authzen["native_approval_ttl_seconds"] = native_approval_ttl_seconds
+    return {
+        "mode": "external",
+        "authzen": authzen,
+    }
+
+
 def _start_fixture(
-    processes, echo_server_port, *, enabled=True, groups=("ops",), authzen_env=None
+    processes,
+    echo_server_port,
+    *,
+    enabled=True,
+    groups=("ops",),
+    raw_claims=None,
+    authorization_config=None,
 ):
     http_port = alloc_port()
     oidc_port = processes.start_oidc_server(
         http_port,
         extra_scopes=["groups"],
         extra_identity_resources=[{"Name": "groups", "ClaimTypes": ["groups"]}],
-        users_override=_oidc_user(groups),
+        users_override=_oidc_user(groups, raw_claims=raw_claims),
     )
     provider = _make_sso_provider_config(
         oidc_port,
@@ -166,25 +197,15 @@ def _start_fixture(
     pdp_context = _mock_pdp()
     pdp, pdp_port = pdp_context.__enter__()
     pdp.issuer = f"http://localhost:{oidc_port}"
-    env = {}
-    if enabled:
-        env = {
-            "WARPGATE_HTTP_AUTHZEN_ENDPOINT": f"http://127.0.0.1:{pdp_port}/access/v1/evaluation",
-            "WARPGATE_HTTP_AUTHZEN_RESOURCE_SEARCH_ENDPOINT": f"http://127.0.0.1:{pdp_port}/access/v1/search/resource",
-            "WARPGATE_HTTP_AUTHZEN_BEARER_TOKEN": "test-token",
-            "WARPGATE_HTTP_AUTHZEN_ALLOW_INSECURE_HTTP": "true",
-        }
-    if authzen_env:
-        for name, value in authzen_env.items():
-            if value is None:
-                env.pop(name, None)
-            else:
-                env[name] = value
+    config_patch = {"sso_providers": [provider], "external_host": "127.0.0.1"}
+    if authorization_config is not None:
+        config_patch["authorization"] = authorization_config
+    elif enabled:
+        config_patch["authorization"] = _authzen_yaml_config(pdp_port)
     try:
         wg = processes.start_wg(
             http_port=http_port,
-            config_patch={"sso_providers": [provider], "external_host": "127.0.0.1"},
-            env=env,
+            config_patch=config_patch,
         )
         wait_port(wg.http_port, for_process=wg.process, recv=False)
         url = f"https://127.0.0.1:{wg.http_port}"
@@ -466,12 +487,7 @@ def test_same_browser_oidc_user_switch_rebinds_authzen_subject_and_groups(
             config_patch={
                 "sso_providers": [provider],
                 "external_host": "127.0.0.1",
-            },
-            env={
-                "WARPGATE_HTTP_AUTHZEN_ENDPOINT": f"http://127.0.0.1:{pdp_port}/access/v1/evaluation",
-                "WARPGATE_HTTP_AUTHZEN_RESOURCE_SEARCH_ENDPOINT": f"http://127.0.0.1:{pdp_port}/access/v1/search/resource",
-                "WARPGATE_HTTP_AUTHZEN_BEARER_TOKEN": "test-token",
-                "WARPGATE_HTTP_AUTHZEN_ALLOW_INSECURE_HTTP": "true",
+                "authorization": _authzen_yaml_config(pdp_port),
             },
         )
         wait_port(wg.http_port, for_process=wg.process, recv=False)
@@ -566,14 +582,45 @@ def test_same_browser_oidc_user_switch_rebinds_authzen_subject_and_groups(
         assert "ops" not in json.dumps(requests[-1][1])
 
 
-def test_local_rbac_denial_precedes_pdp_allow(
+def test_external_mode_ignores_local_roles_and_enforces_pdp(
     processes: ProcessManager, echo_server_port
 ):
+    """In binary `mode: external`, PDP is the sole authority for targets (local roles ignored)."""
     fixture = _start_fixture(processes, echo_server_port)
     try:
         _, pdp, url, session, *_, local_denied = fixture
         pdp.evaluation_decision = True
 
+        # Target has zero local roles for the user, yet PDP allows -> reaches upstream.
+        allowed_resp = session.get(
+            f"{url}/probe",
+            params={"warpgate-target": local_denied.name},
+            allow_redirects=False,
+        )
+        assert allowed_resp.status_code == 200
+        assert [path for path, _ in _recorded_requests(pdp)] == [
+            "/access/v1/evaluation"
+        ]
+        with pdp.lock:
+            assert pdp.upstream_requests == ["/probe"]
+
+        # Flip PDP to deny -> 403 even for a target without local roles.
+        pdp.evaluation_decision = False
+        denied_resp = session.get(
+            f"{url}/probe-denied",
+            params={"warpgate-target": local_denied.name},
+            allow_redirects=False,
+        )
+        assert denied_resp.status_code == 403
+        with pdp.lock:
+            assert pdp.upstream_requests == ["/probe"]
+    finally:
+        _stop_fixture(fixture)
+
+    # Contrast: in `mode: local`, local RBAC denies targets without a local role (307) with 0 PDP calls.
+    local_fixture = _start_fixture(processes, echo_server_port, enabled=False)
+    try:
+        _, pdp, url, session, *_, local_denied = local_fixture
         denied = session.get(
             f"{url}/probe",
             params={"warpgate-target": local_denied.name},
@@ -581,24 +628,11 @@ def test_local_rbac_denial_precedes_pdp_allow(
         )
         assert denied.status_code == 307
         assert denied.headers["Location"] == "/@warpgate"
-
-        redirected = session.get(f"{url}/@warpgate", allow_redirects=True)
-        # UI assets are not installed in the temporary process; the control-plane
-        # endpoint may return 404, but must never forward to the target.
-        assert redirected.status_code in (200, 404)
-        assert all(
-            urlparse(response.url).path.startswith("/@warpgate")
-            for response in [*redirected.history, redirected]
-        ), "the denial redirect chain must remain in Warpgate's control plane"
-        assert _recorded_requests(pdp) == [], (
-            "local RBAC must reject the target before consulting an allowing PDP"
-        )
+        assert _recorded_requests(pdp) == []
         with pdp.lock:
-            assert pdp.upstream_requests == [], (
-                "local RBAC denial and its redirects must never reach the target"
-            )
+            assert pdp.upstream_requests == []
     finally:
-        _stop_fixture(fixture)
+        _stop_fixture(local_fixture)
 
 
 def test_evaluation_error_fails_closed(
@@ -655,17 +689,23 @@ def test_evaluation_policy_change_takes_effect_without_restart(
         _stop_fixture(fixture)
 
 
-def test_target_list_is_local_and_resource_search_intersection(
+def test_target_list_in_external_mode_follows_resource_search_ignoring_local_roles(
     processes: ProcessManager, echo_server_port
 ):
     fixture = _start_fixture(processes, echo_server_port)
     _, pdp, url, session, allowed, second, local_denied = fixture
     try:
-        # The PDP cannot add local-denied; it can only remove locally allowed targets.
+        # In `mode: external`, PDP Resource Search governs visibility across the
+        # full target inventory (ignoring local roles): `local_denied` (no local
+        # role) is visible when PDP returns it, while `second` (has local role)
+        # is hidden because PDP omits it.
         pdp.search_ids = [str(allowed.id), str(local_denied.id)]
         response = session.get(f"{url}/@warpgate/api/targets")
         assert response.status_code == 200
-        assert {item["id"] for item in response.json()} == {str(allowed.id)}
+        assert {item["id"] for item in response.json()} == {
+            str(allowed.id),
+            str(local_denied.id),
+        }
         [search_request] = [
             body
             for path, body in pdp.requests
@@ -676,7 +716,7 @@ def test_target_list_is_local_and_resource_search_intersection(
         assert search_request["action"] == {"name": "connect"}
         assert search_request["resource"] == {"type": "target"}
 
-        # Local fuzzy search is also conjunctive with the PDP result.
+        # Local fuzzy search filters only within the PDP-authorized set.
         response = session.get(f"{url}/@warpgate/api/targets", params={"search": second.name})
         assert response.status_code == 200
         assert response.json() == []
@@ -776,28 +816,56 @@ def test_target_list_discards_earlier_pages_when_later_page_fails(
 def test_target_list_pdp_error_and_missing_oidc_groups_fail_closed(
     processes: ProcessManager, echo_server_port
 ):
+    # 1. PDP 503 fails closed on `/targets` with 503 and does not fall back to evaluation.
     error_fixture = _start_fixture(processes, echo_server_port)
     try:
         _, pdp, url, session, *_ = error_fixture
         pdp.search_status = 503
         response = session.get(f"{url}/@warpgate/api/targets")
-        assert response.status_code // 100 != 2
+        assert response.status_code == 503
         assert not any(path == "/access/v1/evaluation" for path, _ in pdp.requests)
     finally:
         _stop_fixture(error_fixture)
 
-    missing_fixture = _start_fixture(processes, echo_server_port, groups=())
+    # 2. Absent `groups` claim normalizes to `groups: []` (direct per-user PDP grant path).
+    absent_groups_fixture = _start_fixture(processes, echo_server_port, groups=())
     try:
-        _, pdp, url, session, allowed, *_ = missing_fixture
+        _, pdp, url, session, allowed, *_ = absent_groups_fixture
+        pdp.search_ids = [str(allowed.id)]
+        listed = session.get(f"{url}/@warpgate/api/targets")
+        assert listed.status_code == 200
+        assert [item["id"] for item in listed.json()] == [str(allowed.id)]
+        proxied = session.get(
+            f"{url}/probe", params={"warpgate-target": allowed.name}, allow_redirects=False
+        )
+        assert proxied.status_code == 200
+        requests_seen = _recorded_requests(pdp)
+        assert len(requests_seen) == 2
+        assert requests_seen[0][1]["subject"]["properties"]["groups"] == []
+        assert requests_seen[1][1]["subject"]["properties"]["groups"] == []
+    finally:
+        _stop_fixture(absent_groups_fixture)
+
+    # 3. Malformed `groups` claim (array containing integer) fails closed (403) before PDP.
+    malformed_groups_fixture = _start_fixture(
+        processes,
+        echo_server_port,
+        groups=(),
+        raw_claims=[
+            {"Type": "groups", "Value": json.dumps([42]), "ValueType": "json"}
+        ],
+    )
+    try:
+        _, pdp, url, session, allowed, *_ = malformed_groups_fixture
         response = session.get(f"{url}/@warpgate/api/targets")
-        assert response.status_code // 100 != 2
+        assert response.status_code == 403
         denied = session.get(
             f"{url}/probe", params={"warpgate-target": allowed.name}, allow_redirects=False
         )
         assert denied.status_code == 403
-        assert pdp.requests == [], "missing verified claims must fail before contacting the PDP"
+        assert pdp.requests == [], "malformed groups claim must fail closed before contacting PDP"
     finally:
-        _stop_fixture(missing_fixture)
+        _stop_fixture(malformed_groups_fixture)
 
 
 def test_fuzzy_search_cannot_hide_authzen_list_failure(
@@ -811,7 +879,7 @@ def test_fuzzy_search_cannot_hide_authzen_list_failure(
             f"{url}/@warpgate/api/targets",
             params={"search": f"attacker-miss-{uuid4()}"},
         )
-        assert response.status_code // 100 != 2
+        assert response.status_code == 503
         assert [path for path, _ in _recorded_requests(pdp)] == [
             "/access/v1/search/resource"
         ]
@@ -820,77 +888,124 @@ def test_fuzzy_search_cannot_hide_authzen_list_failure(
 
 
 @pytest.mark.parametrize(
-    "search_endpoint",
-    [None, "http://different-origin.invalid/access/v1/search/resource", "not a URL"],
-)
-def test_required_http_rejects_missing_or_malformed_search_even_for_evaluation(
-    processes: ProcessManager, echo_server_port, search_endpoint
-):
-    fixture = _start_fixture(
-        processes,
-        echo_server_port,
-        authzen_env={
-            "WARPGATE_HTTP_AUTHZEN_REQUIRED": "true",
-            "WARPGATE_HTTP_AUTHZEN_RESOURCE_SEARCH_ENDPOINT": search_endpoint,
-        },
-    )
-    try:
-        _, pdp, url, session, allowed, *_ = fixture
-        response = session.get(
-            f"{url}/probe",
-            params={"warpgate-target": allowed.name},
-            allow_redirects=False,
-        )
-        assert response.status_code == 403
-        assert _recorded_requests(pdp) == []
-    finally:
-        _stop_fixture(fixture)
-
-
-@pytest.mark.parametrize(
-    "name",
+    "bad_authz",
     [
-        "WARPGATE_HTTP_AUTHZEN_REQUIRED",
-        "WARPGATE_HTTP_AUTHZEN_ALLOW_INSECURE_HTTP",
+        {"mode": "hybrid"},
+        {
+            "mode": "external",
+            "authzen": {
+                "evaluation_endpoint": "http://127.0.0.1:8080/access/v1/evaluation",
+                "resource_search_endpoint": "http://127.0.0.1:8080/access/v1/search/resource",
+                "bearer_token": "secret",
+                "allow_insecure_http": True,
+                "model_id": "01HV123",
+            },
+        },
+        {
+            "mode": "external",
+            "authzen": {
+                "evaluation_endpoint": "http://127.0.0.1:8080/access/v1/evaluation",
+                "bearer_token": "secret",
+                "allow_insecure_http": True,
+            },
+        },
+        {
+            "mode": "external",
+            "authzen": {
+                "evaluation_endpoint": "http://127.0.0.1:8080/access/v1/evaluation",
+                "resource_search_endpoint": "http://different-origin.invalid/access/v1/search/resource",
+                "bearer_token": "secret",
+                "allow_insecure_http": True,
+            },
+        },
+        {
+            "mode": "external",
+            "authzen": {
+                "evaluation_endpoint": "http://127.0.0.1:8080/access/v1/evaluation",
+                "resource_search_endpoint": "http://127.0.0.1:8080/access/v1/search/resource",
+                "bearer_token": "secret",
+                "allow_insecure_http": True,
+                "headers": {"Authorization": "Bearer override"},
+            },
+        },
+        {
+            "mode": "external",
+            "authzen": {
+                "evaluation_endpoint": "http://127.0.0.1:8080/access/v1/evaluation",
+                "resource_search_endpoint": "http://127.0.0.1:8080/access/v1/search/resource",
+                "allow_insecure_http": True,
+            },
+        },
+    ],
+    ids=[
+        "removed-hybrid-mode",
+        "legacy-model-id",
+        "missing-listing-endpoint",
+        "mismatched-search-origin",
+        "reserved-header",
+        "missing-bearer-token",
     ],
 )
-def test_empty_http_flags_fail_closed_at_proxy_entrypoint(
-    processes: ProcessManager, echo_server_port, name
+def test_invalid_authorization_yaml_fails_closed_at_startup(
+    processes: ProcessManager, bad_authz
 ):
-    fixture = _start_fixture(
-        processes, echo_server_port, authzen_env={name: ""}
+    wg = processes.start_wg(
+        args=["check"],
+        config_patch={"authorization": bad_authz},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
     )
-    try:
-        _, pdp, url, session, allowed, *_ = fixture
-        response = session.get(
-            f"{url}/probe",
-            params={"warpgate-target": allowed.name},
-            allow_redirects=False,
-        )
-        assert response.status_code == 403
-        assert _recorded_requests(pdp) == []
-    finally:
-        _stop_fixture(fixture)
+    _, stderr = wg.process.communicate(timeout=30)
+    assert wg.process.returncode != 0, (
+        f"warpgate check must fail closed for invalid authorization YAML: {bad_authz!r}"
+    )
+    assert stderr
 
 
-@pytest.mark.skipif(os.name != "posix", reason="non-Unicode environment is Unix-only")
-def test_nonunicode_http_flag_fails_closed_at_proxy_entrypoint(
+def test_external_mode_disables_ticket_self_service_and_gates_info_authorization_mode(
     processes: ProcessManager, echo_server_port
 ):
-    fixture = _start_fixture(
-        processes,
-        echo_server_port,
-        authzen_env={"WARPGATE_HTTP_AUTHZEN_REQUIRED": b"\xff"},
-    )
+    fixture = _start_fixture(processes, echo_server_port)
     try:
-        _, pdp, url, session, allowed, *_ = fixture
-        response = session.get(
-            f"{url}/probe",
-            params={"warpgate-target": allowed.name},
-            allow_redirects=False,
+        _, _pdp, url, session, allowed, *_ = fixture
+        with admin_client(url) as api:
+            api.update_parameters(
+                sdk.ParameterUpdate(ticket_self_service_enabled=True)
+            )
+
+        # Non-admin user: `authorization_mode` is omitted (`None`, m2) and
+        # `ticket_self_service_enabled` is forced `False` (M1.3).
+        info = session.get(f"{url}/@warpgate/api/info")
+        assert info.status_code == 200
+        info_json = info.json()
+        assert info_json.get("authorization_mode") is None
+        assert info_json["ticket_self_service_enabled"] is False
+
+        # Admin token (without non-admin session cookie): `authorization_mode` is `"external"` (snake_case, m2).
+        admin_info = requests.get(
+            f"{url}/@warpgate/api/info",
+            headers={"X-Warpgate-Token": "token-value"},
+            verify=False,
         )
-        assert response.status_code == 403
-        assert _recorded_requests(pdp) == []
+        assert admin_info.status_code == 200
+        assert admin_info.json()["authorization_mode"] == "external"
+
+        # Self-service ticket endpoints return 403 in external mode (M1.3).
+        assert (
+            session.get(f"{url}/@warpgate/api/ticket-request-targets").status_code
+            == 403
+        )
+        assert (
+            session.post(
+                f"{url}/@warpgate/api/ticket-requests",
+                json={"target_name": allowed.name},
+            ).status_code
+            == 403
+        )
+        assert (
+            session.get(f"{url}/@warpgate/api/ticket-requests").status_code == 403
+        )
+        assert session.get(f"{url}/@warpgate/api/my-tickets").status_code == 403
     finally:
         _stop_fixture(fixture)
 
@@ -1073,26 +1188,27 @@ def test_live_openfga_search_and_evaluation_gate_actual_http_route(
         extra_scopes=["groups"],
         roles_claim="groups",
     )
-    env = {
-        "WARPGATE_HTTP_AUTHZEN_REQUIRED": "true",
-        "WARPGATE_HTTP_AUTHZEN_ENDPOINT": live["AUTHZEN_LIVE_EVALUATION_ENDPOINT"],
-        "WARPGATE_HTTP_AUTHZEN_RESOURCE_SEARCH_ENDPOINT": live[
-            "AUTHZEN_LIVE_RESOURCE_SEARCH_ENDPOINT"
-        ],
-        "WARPGATE_HTTP_AUTHZEN_BEARER_TOKEN": live["AUTHZEN_LIVE_BEARER_TOKEN"],
+    authzen_cfg = {
+        "evaluation_endpoint": live["AUTHZEN_LIVE_EVALUATION_ENDPOINT"],
+        "resource_search_endpoint": live["AUTHZEN_LIVE_RESOURCE_SEARCH_ENDPOINT"],
+        "bearer_token": live["AUTHZEN_LIVE_BEARER_TOKEN"],
+        "allow_insecure_http": urlparse(live["AUTHZEN_LIVE_EVALUATION_ENDPOINT"]).scheme == "http",
     }
     if live["AUTHZEN_LIVE_MODEL_ID_HEADER"]:
-        env["WARPGATE_HTTP_AUTHZEN_MODEL_ID_HEADER"] = live[
-            "AUTHZEN_LIVE_MODEL_ID_HEADER"
-        ]
-        env["WARPGATE_HTTP_AUTHZEN_MODEL_ID"] = live["AUTHZEN_LIVE_MODEL_ID"]
-    if urlparse(live["AUTHZEN_LIVE_EVALUATION_ENDPOINT"]).scheme == "http":
-        env["WARPGATE_HTTP_AUTHZEN_ALLOW_INSECURE_HTTP"] = "true"
+        authzen_cfg["headers"] = {
+            live["AUTHZEN_LIVE_MODEL_ID_HEADER"]: live["AUTHZEN_LIVE_MODEL_ID"]
+        }
 
     wg = processes.start_wg(
         http_port=http_port,
-        config_patch={"sso_providers": [provider], "external_host": "127.0.0.1"},
-        env=env,
+        config_patch={
+            "sso_providers": [provider],
+            "external_host": "127.0.0.1",
+            "authorization": {
+                "mode": "external",
+                "authzen": authzen_cfg,
+            },
+        },
     )
     wait_port(wg.http_port, for_process=wg.process, recv=False)
     url = f"https://127.0.0.1:{wg.http_port}"
@@ -1103,8 +1219,6 @@ def test_live_openfga_search_and_evaluation_gate_actual_http_route(
         with admin_client(url) as api:
             users = [user for user in api.get_users() if user.username == "authzen-user"]
             assert len(users) == 1
-            role = api.create_role(sdk.RoleDataRequest(name=f"authzen-live-{uuid4()}"))
-            api.add_user_role(users[0].id, role.id)
 
             allowed = _target(api, backend_port, f"live-allowed-{uuid4()}")
             denied = _target(api, backend_port, f"live-denied-{uuid4()}")
@@ -1119,8 +1233,6 @@ def test_live_openfga_search_and_evaluation_gate_actual_http_route(
                 )
                 assert cursor.rowcount == 1
                 assert database.execute("PRAGMA foreign_key_check").fetchall() == []
-            api.add_target_role(str(live["target_id"]), role.id)
-            api.add_target_role(denied.id, role.id)
 
         listed = session.get(f"{url}/@warpgate/api/targets")
         assert listed.status_code == 200
@@ -1225,13 +1337,12 @@ def test_web_ssh_and_desktop_authzen_allow_deny_and_fail_closed(
     fixture = _start_fixture(
         processes,
         echo_server_port,
-        authzen_env={"WARPGATE_AUTHZEN_DENY_UNCOVERED_PROTOCOLS": "true"},
     )
     try:
         _ctx, pdp, url, session, _allowed, _second, _local_denied = fixture
         ssh_target, rdp_target = _create_web_ssh_and_rdp_targets(url)
 
-        # Allow via HTTP AuthZEN PDP
+        # Allow via AuthZEN PDP in `mode: external`
         pdp.evaluation_decision = True
         pdp.evaluation_status = 200
         ssh_ok = session.post(
@@ -1283,36 +1394,5 @@ def test_web_ssh_and_desktop_authzen_allow_deny_and_fail_closed(
             body for path, body in _recorded_requests(pdp) if path == "/access/v1/evaluation"
         ]
         assert len(eval_reqs) == 6
-    finally:
-        _stop_fixture(fixture)
-
-
-def test_uncovered_protocols_guard_blocks_web_clients_when_http_authzen_disabled(
-    processes: ProcessManager, echo_server_port
-):
-    fixture = _start_fixture(
-        processes,
-        echo_server_port,
-        enabled=False,
-        authzen_env={"WARPGATE_AUTHZEN_DENY_UNCOVERED_PROTOCOLS": "true"},
-    )
-    try:
-        _ctx, _pdp, url, session, _allowed, _second, _local_denied = fixture
-        ssh_target, rdp_target = _create_web_ssh_and_rdp_targets(url)
-
-        assert (
-            session.post(
-                f"{url}/@warpgate/api/web-ssh/sessions",
-                json={"target_id": str(ssh_target.id)},
-            ).status_code
-            == 403
-        )
-        assert (
-            session.post(
-                f"{url}/@warpgate/api/web-desktop/sessions",
-                json={"target_id": str(rdp_target.id)},
-            ).status_code
-            == 403
-        )
     finally:
         _stop_fixture(fixture)

@@ -1,4 +1,5 @@
 use tracing::info;
+use warpgate_common::authzen::protocol_name;
 use warpgate_common::helpers::logging::format_related_ids;
 use warpgate_common::{AuthorizationMode, Protocol, TargetId, UserId, UserSessionId};
 
@@ -24,7 +25,7 @@ pub(crate) fn emit_decision(
         target: "audit",
         _type = "TargetAuthorizationDecision1",
         mode = mode_str(mode),
-        %protocol,
+        protocol = protocol_name(protocol),
         ?session_id,
         %user_id,
         target_id = %target_id,
