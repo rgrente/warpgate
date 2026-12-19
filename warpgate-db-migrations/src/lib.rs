@@ -120,6 +120,7 @@ mod m00112_ssh_timeouts;
 mod m00113_remote_browser_target_kind;
 mod m00114_approval_oidc_claims;
 mod m00115_approval_target_id;
+mod m00116_remote_browser_recording_kind;
 
 pub(crate) mod helpers;
 
@@ -244,6 +245,7 @@ impl MigratorTrait for Migrator {
             Box::new(m00113_remote_browser_target_kind::Migration),
             Box::new(m00114_approval_oidc_claims::Migration),
             Box::new(m00115_approval_target_id::Migration),
+            Box::new(m00116_remote_browser_recording_kind::Migration),
         ]
     }
 }

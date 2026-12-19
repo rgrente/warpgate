@@ -3,6 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
+use bytes::Bytes;
+
 use poem::http::{Method, StatusCode};
 use poem::listener::{Acceptor, Listener, TcpListener};
 use poem::{Request, Response};
@@ -649,4 +651,85 @@ async fn s3_reads_from_an_offset_and_reports_the_size() {
         .await
         .unwrap();
     assert_eq!(body, b"456789");
+}
+
+#[tokio::test]
+async fn remote_browser_recorder_s3_multipart_upload_and_ended() {
+    let h = Harness::new(Some(FakeS3::default())).await;
+    let rec: RemoteBrowserRecorder = h
+        .recordings
+        .start(
+            &h.session_id,
+            RemoteBrowserRecordingMetadata::RemoteBrowser {
+                target_name: "s3-rbi".into(),
+                target_host: "app.example.com".into(),
+                initial_width: 1280,
+                initial_height: 720,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    let idr = Bytes::from_static(&[
+        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xE0, 0x1F, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88,
+    ]);
+    rec.record_resize(1280, 720);
+    rec.record_h264_frame(idr, 1280, 720, 0);
+    rec.record_navigation("https://app.example.com/home?secret=xyz");
+    rec.record_policy_event("egress_blocked", "blocked.example.com (origin_not_allowed)");
+    rec.finalize().await;
+    drop(rec);
+    h.wait_for_writers(0).await;
+
+    let model = h.recording().await;
+    assert_eq!(model.kind, RecordingKind::RemoteBrowser);
+    assert!(model.ended.is_some(), "S3 RBI recording never ended");
+    assert!(h.s3().completed("data.ndjson"));
+    assert!(h.s3().completed("index.ndjson"));
+    assert!(
+        !exists(&h.scratch(RecordingFile::NDJsonData).await),
+        "scratch data.ndjson should be removed after completion"
+    );
+    assert!(
+        !exists(&h.scratch(RecordingFile::Index).await),
+        "scratch index.ndjson should be removed after completion"
+    );
+}
+
+#[tokio::test]
+async fn remote_browser_recorder_graceful_shutdown_marks_ended() {
+    let h = Harness::new(None).await;
+    let rec: RemoteBrowserRecorder = h
+        .recordings
+        .start(
+            &h.session_id,
+            RemoteBrowserRecordingMetadata::RemoteBrowser {
+                target_name: "shutdown-rbi".into(),
+                target_host: "app.example.com".into(),
+                initial_width: 1280,
+                initial_height: 720,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    rec.record_resize(1280, 720);
+    rec.record_h264_frame(
+        Bytes::from_static(&[0x00, 0x00, 0x00, 0x01, 0x65, 0x88]),
+        1280,
+        720,
+        0,
+    );
+    // Simulate graceful shutdown while the recorder handle is still alive.
+    h.recordings.shutdown().await;
+    drop(rec);
+
+    let model = h.recording().await;
+    assert_eq!(model.kind, RecordingKind::RemoteBrowser);
+    assert!(
+        model.ended.is_some(),
+        "recording should be marked ended after graceful shutdown"
+    );
 }

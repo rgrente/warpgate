@@ -7,7 +7,7 @@ use uuid::Uuid;
 use warpgate_common::{NodeId, TargetSessionId};
 
 #[derive(Debug, Clone, PartialEq, Eq, EnumIter, Enum, DeriveActiveEnum, Serialize)]
-#[sea_orm(rs_type = "String", db_type = "String(StringLen::N(16))")]
+#[sea_orm(rs_type = "String", db_type = "String(StringLen::N(32))")]
 pub enum RecordingKind {
     #[sea_orm(string_value = "terminal")]
     Terminal,
@@ -17,6 +17,8 @@ pub enum RecordingKind {
     Kubernetes,
     #[sea_orm(string_value = "desktop")]
     Desktop,
+    #[sea_orm(string_value = "remote_browser")]
+    RemoteBrowser,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize, Object)]
