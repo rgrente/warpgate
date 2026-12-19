@@ -11,49 +11,49 @@
 
 - [x] **R0.1** Complete independent architecture & security review of this OpenSpec change on `MEA-61` (*GO AVEC RÉSERVES*: `M1`–`M4`, `m1`–`m5`) and consolidate all reserves into `proposal.md`, `design.md`, `tasks.md`, and `specs/authzen-core-refactoring/spec.md` (`MEA-65`).
 - [x] **R0.2** Record Romain's explicit validated decisions on `D1`–`D7` (all Option A) and `M4a` (immutable authorizer + explicit `watch_config` restart warning) in `design.md` (`MEA-33` / `MEA-65`).
-- [ ] **R0.3** Complete independent QA OpenSpec verification gate on `MEA-66` confirming all `M1`–`M4`, `m1`–`m5`, and `D1`–`D7` items are cleanly lifted (`GO`) before any code modification begins (`MEA-67` / `MEA-68`).
+- [x] **R0.3** Complete independent QA OpenSpec verification gate on `MEA-66` confirming all `M1`–`M4`, `m1`–`m5`, and `D1`–`D7` items are cleanly lifted (`GO`) before any code modification begins (`MEA-67` / `MEA-68`).
 
 ## Slice 1 (`MEA-67`) — P0 Config Cleanup, Binary `local`/`external` Model, P2 `warpgate-common` Split & P3 Windows Fix
 
-- [ ] **R1.1** Narrow `AuthorizationMode` in `warpgate-common/src/config/mod.rs` to `Local | External` (remove `Hybrid`).
-- [ ] **R1.2** Refactor `AuthzenYamlConfig` in `warpgate-common/src/config/mod.rs`:
+- [x] **R1.1** Narrow `AuthorizationMode` in `warpgate-common/src/config/mod.rs` to `Local | External` (remove `Hybrid`). (`39d5b465`)
+- [x] **R1.2** Refactor `AuthzenYamlConfig` in `warpgate-common/src/config/mod.rs`: (`39d5b465`)
   - Remove `bearer_token_env` (`D1` Option A — YAML-only `bearer_token: Option<Secret<String>>`, required non-empty in `mode: external`), remove `deny_uncovered_protocols` (`D4` Option A), and replace `model_id` / `model_id_header` with `headers: BTreeMap<String, Secret<String>>` annotated with `#[schemars(with = "BTreeMap<String, String>")]` and `#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]` (`m3`).
   - Enforce fail-fast validation in `AuthorizationConfig::validate()` / `AuthzenSettings::try_from(...)`: require at least one of `resource_search_endpoint` or `evaluations_endpoint` in `mode: external` (`D6` Option A), validate `forward_claims` at startup (non-empty, non-reserved `RESERVED_AUTHZEN_SUBJECT_CLAIMS`, no duplicates, `<= MAX_FORWARDED_CLAIMS`, `m3`), and validate endpoints, origin match, vocabulary, TTL `60..=3600`, and `headers`.
-- [ ] **R1.3** Update `warpgate/src/config.rs` (`load_config` / `check_and_migrate_config` / `watch_config`):
+- [x] **R1.3** Update `warpgate/src/config.rs` (`load_config` / `check_and_migrate_config` / `watch_config`): (`39d5b465`)
   - Add explicit fail-closed startup errors when `authorization.mode == "hybrid"` or when legacy `authorization.authzen.model_id` / `model_id_header` keys are present in raw YAML (`D5` Option A); allow removed `deny_uncovered_protocols` to surface via standard `serde_ignored` warning (`D4`).
   - Emit `emit_config_warning(...)` (visible in `warpgate check` and `/@warpgate/api/info`) whenever `mode: local` (including omitted `mode` defaulting to `local`) has `authorization.authzen: Some(...)` (`m3`).
   - In `watch_config` (`warpgate/src/config.rs:151-203`), detect `old.store.authorization != new.store.authorization` on reload and emit both `warn!` and `emit_runtime_warning(...)` stating that a restart is required for `authorization` changes (`M4a`).
-- [ ] **R1.4** Split monolithic `warpgate-common/src/authzen.rs` (~2,650 LOC) into `warpgate-common/src/authzen/{mod.rs, types.rs, client.rs, tests/}` (P2).
-- [ ] **R1.5** Delete all env-var configuration and process-global singletons from `warpgate-common/src/authzen/`: remove `AuthzenEnvConfig`, `AuthzenEnvKeys`, `AuthzenEnvConfigError`, `AUTHZEN_DENY_UNCOVERED_PROTOCOLS_ENV`, `RUNTIME_AUTHZ_CONFIG`, `CLIENT_POOL`, `set_runtime_authorization_config`, `runtime_authorization_config`, `runtime_native_approval_ttl`, `runtime_forward_claims`, `is_external_only_mode`, `deny_uncovered_protocols`, and `deny_uncovered_protocols_from`.
-- [ ] **R1.6** Replace `AuthzenClient::with_model_id_header` with generic `AuthzenClient::with_headers`:
+- [x] **R1.4** Split monolithic `warpgate-common/src/authzen.rs` (~2,650 LOC) into `warpgate-common/src/authzen/{mod.rs, types.rs, client.rs, tests/}` (P2). (`39d5b465`)
+- [x] **R1.5** Delete all env-var configuration and process-global singletons from `warpgate-common/src/authzen/`: remove `AuthzenEnvConfig`, `AuthzenEnvKeys`, `AuthzenEnvConfigError`, `AUTHZEN_DENY_UNCOVERED_PROTOCOLS_ENV`, `RUNTIME_AUTHZ_CONFIG`, `CLIENT_POOL`, `set_runtime_authorization_config`, `runtime_authorization_config`, `runtime_native_approval_ttl`, `runtime_forward_claims`, `is_external_only_mode`, `deny_uncovered_protocols`, and `deny_uncovered_protocols_from`. (`39d5b465`)
+- [x] **R1.6** Replace `AuthzenClient::with_model_id_header` with generic `AuthzenClient::with_headers`: (`39d5b465`)
   - Reject all reserved HTTP headers case-insensitively (`authorization`, `proxy-authorization`, `cookie`, `content-type`, `host`, `content-length`, `transfer-encoding`, `connection`, `te`, `upgrade`, `accept-encoding`, `content-encoding`, `m3`), enforce max header count (`16`), canonical duplicate check, and non-empty valid values.
   - Migrate `warpgate-common/tests/authzen_openfga.rs:60` from `.with_model_id_header(...)` to `.with_headers(...)` (`m1`).
   - Add unit tests verifying `Debug` formatting of `AuthzenClient`, `AuthzenSettings`, and `AuthorizationConfig` never leaks `bearer_token` or any `headers` value (`m4`).
-- [ ] **R1.7** Fix `warpgate-common::authzen::tests::distinguishes_http_transport_and_timeout_failures` (P3) so the transport-error assertion uses an immediate deterministic connection drop/reset rather than Windows loopback SYN-retry timing.
-- [ ] **R1.8** Regenerate root `config-schema.json` and verify schema + `warpgate-common` tests pass (`wg-build.sh -w <wt> nextest --locked --offline -p warpgate-common`).
+- [x] **R1.7** Fix `warpgate-common::authzen::tests::distinguishes_http_transport_and_timeout_failures` (P3) so the transport-error assertion uses an immediate deterministic connection drop/reset rather than Windows loopback SYN-retry timing. (`39d5b465`)
+- [x] **R1.8** Regenerate root `config-schema.json` and verify schema + `warpgate-common` tests pass (`wg-build.sh -w <wt> nextest --locked --offline -p warpgate-common` — `161/161` passed). (`39d5b465`)
 
 ## Slice 2 (`MEA-67`) — `MEA-38` Core Pre-Port (`M4b`) & P1 Centralized `TargetAuthorizer` in `warpgate-core`
 
-- [ ] **R2.0** (`M4b` prerequisite on `feat/authzen-v032-rebased`): Port the non-RBI core `MEA-38` foundation (`m00115_approval_target_id`, `discard_if_provisional`, *Revalidate-Before-Register* in `warpgate-core/src/approvals/gate.rs`) onto `feat/authzen-v032-rebased` prior to wiring `TargetAuthorizer` in `R2.5`, ensuring standalone `I1`–`I5` enforcement and conflict-free convergence onto `integration/v032` in `R5.4`.
-- [ ] **R2.1** Create `warpgate-core/src/authorization/{mod.rs, proof.rs, list.rs, audit.rs, tests.rs}` implementing:
+- [x] **R2.0** (`M4b` prerequisite on `feat/authzen-v032-rebased`): Port the non-RBI core `MEA-38` foundation (`m00115_approval_target_id`, `discard_if_provisional`, *Revalidate-Before-Register* in `warpgate-core/src/approvals/gate.rs`) onto `feat/authzen-v032-rebased` prior to wiring `TargetAuthorizer` in `R2.5`, ensuring standalone `I1`–`I5` enforcement and conflict-free convergence onto `integration/v032` in `R5.4`. (`e5429fc9`, `warpgate-db-migrations --features sqlite` `30/30` passed)
+- [x] **R2.1** Create `warpgate-core/src/authorization/{mod.rs, proof.rs, list.rs, audit.rs, tests.rs}` implementing: (`69e9cef8`)
   - Immutable `TargetAuthorizer` (`Local` | `External(ExternalAuthorizer)`), owning `Arc<AuthzenClient>`, `AuthzenTargetVocabulary`, guaranteed non-empty `AuthzenListingEndpoints` (`D6`), `forward_claims` (`forward_claims()` accessor, `m1`), and `native_approval_ttl`.
   - Owned `'static + Clone + Send + Sync` `AuthorizationProofSource` (`HttpSession { session_id, claims: Arc<dyn HttpOidcClaimsProvider> }`, `NativeTargetApproval`, `NativeMenuApproval`, `M2`).
-  - `authorize_ticket_session(...)` (`M1.2`) and `has_fresh_native_oidc_proof(...)` (`M3`).
+  - `authorize_ticket_session(...)` (`M1.2`) and `has_fresh_native_oidc_proof(...)` (`M3`, explicitly filtered on `ApprovalKind::User`).
   - Unified canonical audit events `TargetAuthorizationDecision1` and `TargetAuthorizationOperationalFailure1` carrying `mode` and `protocol` (`D7` Option A).
-- [ ] **R2.2** Construct `Arc<TargetAuthorizer>` fail-fast inside `Services::new` from `config.store.authorization` (zero global mutation), expose `pub authorizer: Arc<TargetAuthorizer>` on `Services`, and provide a `#[cfg(feature = "test-utils")]` helper / `Services` fixture for out-of-crate tests and examples (`warpgate-desktop-auth/src/lib.rs:499`, `warpgate-rbi/tests/rbi_session_and_api.rs:150`, `warpgate-rbi/examples/rbi_bench_1080p.rs:426`, `M1.2`).
-- [ ] **R2.3** Restore `warpgate-core/src/config_providers/mod.rs` to pure local inventory & local RBAC:
+- [x] **R2.2** Construct `Arc<TargetAuthorizer>` fail-fast inside `Services::new` from `config.store.authorization` (zero global mutation), expose `pub authorizer: Arc<TargetAuthorizer>` on `Services`, and provide a `#[cfg(feature = "test-utils")]` helper / `Services` fixture for out-of-crate tests and examples (`TargetAuthorization::new_for_test`, `M1.2`). (`69e9cef8`)
+- [x] **R2.3** Restore `warpgate-core/src/config_providers/mod.rs` to pure local inventory & local RBAC: (`69e9cef8`)
   - Remove `is_external_only_mode()` lookup and seal `TargetAuthorization::new` and `ExternalAuthorizationProof` as `pub(crate)` (compile-time anti fail-open).
   - Encapsulate **both** `validate_ticket` (K8s) and `authorize_and_spend_ticket` behind `Services` / `TargetAuthorizer` with an immediate fail-closed guard (`!self.authorizer.allows_ticket_access()`) executed **before** any DB lookup or use-count decrement (`M1.1`, `D2`).
-- [ ] **R2.4** Restore clean core signatures & fix approval bypass / forward_claims plumbing (`M3`, `m1`):
+- [x] **R2.4** Restore clean core signatures & fix approval bypass / forward_claims plumbing (`M3`, `m1`): (`69e9cef8`)
   - Remove `allow_web_approval_bypass: bool` from `Services::create_auth_state` and `AuthStateStore::create`.
-  - Inject `authorizer: Arc<TargetAuthorizer>` into `ApprovalRequestSink` and `try_web_approval_bypass` (`warpgate-core/src/approvals/self_approval.rs:24-64`) so that in `mode: external`, bypass is permitted **only** if a remembered approval within `min(web_approval_grace_period, native_approval_ttl)` carries a valid, unexpired `VerifiedOidcClaims` snapshot (`M3`).
+  - Inject `authorizer: Arc<TargetAuthorizer>` into `ApprovalRequestSink` and `try_web_approval_bypass` (`warpgate-core/src/approvals/self_approval.rs`) so that in `mode: external`, bypass is permitted **only** if a remembered approval within `min(web_approval_grace_period, native_approval_ttl)` carries a valid, unexpired `VerifiedOidcClaims` snapshot (`M3`).
   - Update `Services::close_sessions_without_role_access` to check `self.authorizer.is_external()`.
-  - Replace `runtime_forward_claims()` calls in `warpgate-core/src/approvals/wait.rs:366` and `warpgate-admin/src/approvals.rs:183` with `services.authorizer.forward_claims()` (`m1`).
-- [ ] **R2.5** Integrate `proof: Option<AuthorizationProofSource>` directly into `admit_target_session` and `admit_target_session_with_revalidation` in `warpgate-core/src/approvals/gate.rs` (`M2`):
+  - Replace `runtime_forward_claims()` calls in `warpgate-core/src/approvals/wait.rs` and `warpgate-admin/src/approvals.rs` with `services.authorizer.forward_claims()` (`m1`).
+- [x] **R2.5** Integrate `proof: Option<AuthorizationProofSource>` directly into `admit_target_session` and `admit_target_session_with_revalidation` in `warpgate-core/src/approvals/gate.rs` (`M2`): (`69e9cef8`)
   - Trigger `services.authorizer.revalidate_target_authorization(..., proof.as_ref())` on `waited_for_approval` (strict *Revalidate-Before-Register* `I1`–`I5`, failing closed if `self.is_external() && proof.is_none()`, without doubling PDP calls on remembered admin-approval grace hits).
   - Keep `extra_revalidate` exclusively for non-AuthZEN protocol checks.
-- [ ] **R2.6** Migrate `warpgate-core/src/db_auth.rs` (MySQL & PostgreSQL) onto `services.authorizer` and `services.authorize_and_spend_ticket(...)`, and delete `warpgate-core/src/approvals/authzen.rs` (~711 LOC) plus all `WARPGATE_AUTHZEN_*` constants.
-- [ ] **R2.7** Verify `warpgate-core` and `warpgate-admin` unit/integration tests pass in parallel (`wg-build.sh -w <wt> test-core`, zero `set_runtime_authorization_config` calls anywhere in the workspace).
+- [x] **R2.6** Migrate `warpgate-core/src/db_auth.rs` (MySQL & PostgreSQL) onto `services.authorizer` and `services.authorize_and_spend_ticket(...)`, and delete `warpgate-core/src/approvals/authzen.rs` (~711 LOC) plus all `WARPGATE_AUTHZEN_*` constants. (`69e9cef8`)
+- [x] **R2.7** Verify `warpgate-core` (`wg-build.sh -w <wt> test-core`: `354/354` passed, 0 warnings), `warpgate-db-migrations --features sqlite` (`30/30` passed), and `cargo check` (`warpgate-core --features sqlite,test-utils`, `warpgate-common-http`, `warpgate-db-entities`, `warpgate-protocol-mysql`, `warpgate-protocol-postgres` green). Note: `warpgate-admin` depends on `warpgate-protocol-ssh` (which also retains 3 test-only `set_runtime_authorization_config` calls), so `warpgate-admin` test execution and workspace-wide `set_runtime_authorization_config` zero-grep finalize in `R4.1`/`R4.4`/`R4.5` (`MEA-68`). (`69e9cef8`)
 
 ## Slice 3 (`MEA-68`) — P1 HTTP Proxy, Tickets Self-Service, Web-Clients (Web-SSH / Web-Desktop / Web-RBI), API & Admin UI
 
