@@ -2,6 +2,7 @@
     import { Alert } from '@sveltestrap/sveltestrap'
     import { api, type Recording, RecordingKind } from 'admin/lib/api'
     import DesktopRecordingPlayer from 'admin/player/DesktopRecordingPlayer.svelte'
+    import RemoteBrowserRecordingPlayer from 'admin/player/RemoteBrowserRecordingPlayer.svelte'
     import TerminalRecordingPlayer from 'admin/player/TerminalRecordingPlayer.svelte'
     import DelayedSpinner from 'common/DelayedSpinner.svelte'
     import { stringifyError } from 'common/errors'
@@ -56,6 +57,9 @@
 {/if}
 {#if recording?.kind === RecordingKind.Desktop}
     <DesktopRecordingPlayer {recording} />
+{/if}
+{#if recording?.kind === RecordingKind.RemoteBrowser}
+    <RemoteBrowserRecordingPlayer {recording} />
 {/if}
 {#if recording?.kind === RecordingKind.Kubernetes}
     <KubernetesRecording {recording} />

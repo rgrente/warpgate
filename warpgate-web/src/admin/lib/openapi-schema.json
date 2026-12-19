@@ -2,7 +2,7 @@
   "openapi": "3.0.0",
   "info": {
     "title": "Warpgate Web Admin",
-    "version": "v0.32.0-110-g698531e4-modified"
+    "version": "v0.32.0-113-gb6e07328-modified"
   },
   "servers": [
     {
@@ -8289,7 +8289,8 @@
           "Terminal",
           "Traffic",
           "Kubernetes",
-          "Desktop"
+          "Desktop",
+          "RemoteBrowser"
         ]
       },
       "RecordingsDiskConfig": {

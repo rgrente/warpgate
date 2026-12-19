@@ -2,6 +2,7 @@ import type { IconDefinition } from '@fortawesome/free-brands-svg-icons'
 import {
     faArrowRightArrowLeft,
     faDesktop,
+    faGlobe,
     faList,
     faSquare,
     faTerminal,
@@ -59,6 +60,13 @@ export type RecordingMetadata =
           protocol: string
           target: string
       }
+    | {
+          type: 'remote_browser'
+          target_name: string
+          target_host: string
+          initial_width: number
+          initial_height: number
+      }
 
 export function recordingMetadataToFieldSet(
     metadata: RecordingMetadata,
@@ -98,6 +106,10 @@ export function recordingMetadataToFieldSet(
             break
         case 'desktop':
             break
+        case 'remote_browser':
+            fieldSets.push(['Target', metadata.target_name])
+            fieldSets.push(['Host', metadata.target_host])
+            break
     }
 
     return fieldSets
@@ -126,6 +138,8 @@ export function recordingTypeLabel(recording: Recording): string {
             return 'Remote UNIX socket forward'
         case 'desktop':
             return 'Desktop session'
+        case 'remote_browser':
+            return 'Remote browser session'
     }
 
     return 'Unknown session type'
@@ -154,6 +168,8 @@ export function recordingTypeIcon(recording: Recording): IconDefinition {
             return faArrowRightArrowLeft
         case 'desktop':
             return faDesktop
+        case 'remote_browser':
+            return faGlobe
     }
 
     return faSquare

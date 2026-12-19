@@ -24,6 +24,12 @@
     export let liveActive = false
     // Optional per-bucket (0..1) input-density band drawn behind the scrubber.
     export let heatmap: number[] | null = null
+    // Optional timeline event ticks drawn over the scrubber.
+    export let markers: {
+        percent: number
+        kind: 'navigation' | 'policy' | 'gap'
+        title?: string
+    }[] = []
     export let onTogglePlaying: () => void
     export let onToggleFullscreen: () => void
     export let onGoLive: () => void
@@ -84,6 +90,20 @@
             <div class="heatmap" aria-hidden="true">
                 {#each heatmap as v, i (i)}
                     <span style="opacity: {v}"></span>
+                {/each}
+            </div>
+        {/if}
+        {#if markers.length}
+            <div class="markers" aria-hidden="true">
+                {#each markers as marker, i (i)}
+                    <span
+                        class="marker marker-{marker.kind}"
+                        style="left: {Math.min(
+                            100,
+                            Math.max(0, marker.percent),
+                        )}%"
+                        title={marker.title}
+                    ></span>
                 {/each}
             </div>
         {/if}
@@ -165,6 +185,37 @@
     .heatmap span {
         flex: 1 1 0;
         background: #008fff;
+    }
+
+    .markers {
+        grid-area: 1 / 1;
+        align-self: center;
+        position: relative;
+        height: 12px;
+        pointer-events: none;
+        z-index: 2;
+    }
+
+    .marker {
+        position: absolute;
+        top: 0;
+        bottom: 0;
+        width: 2px;
+        transform: translateX(-50%);
+        border-radius: 1px;
+        opacity: 0.9;
+    }
+
+    .marker-navigation {
+        background: #38bdf8;
+    }
+
+    .marker-policy {
+        background: #f87171;
+    }
+
+    .marker-gap {
+        background: #fbbf24;
     }
 
     input[type="range"] {
