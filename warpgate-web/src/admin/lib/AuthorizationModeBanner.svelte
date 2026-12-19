@@ -10,10 +10,4 @@
         >). Local access roles are ignored for target authorization; bastion
         admin permissions remain managed under <strong>Admin roles</strong>.
     </Alert>
-{:else if $serverInfo?.authorizationMode === 'hybrid'}
-    <Alert color="info">
-        Hybrid authorization is enabled (<code>authorization.mode: hybrid</code
-        >). Target access requires both a local access role and an allow
-        decision from the configured AuthZEN PDP.
-    </Alert>
 {/if}

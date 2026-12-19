@@ -9,6 +9,7 @@ use futures::stream::{FuturesOrdered, StreamExt};
 use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, info_span, warn};
 use warpgate_common::{TargetOptions, UserSessionId, WarpgateError};
+use warpgate_core::authorization::AuthorizationProofSource;
 use warpgate_core::recordings::{DesktopRecorder, DesktopRecordingMetadata};
 use warpgate_core::{
     AdmittedTarget, DesktopClientHandles, DesktopConnectionError, DesktopEvent, Services,
@@ -45,6 +46,7 @@ impl WebDesktopClientManager {
         &self,
         services: &Services,
         authorization: TargetAuthorization,
+        proof: Option<AuthorizationProofSource>,
         remote_address: Option<SocketAddr>,
         size: Option<(u16, u16)>,
         post_approval_check: PostApprovalCheck,
@@ -83,6 +85,7 @@ impl WebDesktopClientManager {
             run_session(
                 session,
                 authorization,
+                proof,
                 remote_address,
                 size,
                 post_approval_check,
@@ -98,9 +101,11 @@ impl WebDesktopClientManager {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_session(
     session: Arc<WebDesktopSession>,
     authorization: TargetAuthorization,
+    proof: Option<AuthorizationProofSource>,
     remote_address: Option<SocketAddr>,
     size: Option<(u16, u16)>,
     post_approval_check: PostApprovalCheck,
@@ -112,6 +117,7 @@ async fn run_session(
         registry,
         &services,
         authorization,
+        proof,
         remote_address,
         post_approval_check,
         |admitted| async {

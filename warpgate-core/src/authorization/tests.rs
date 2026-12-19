@@ -390,7 +390,7 @@ async fn external_mode_denies_all_ticket_paths_before_lookup_and_spend() {
                     username: user.username.clone(),
                 },
                 target.id,
-                ticket_id,
+                Some(ticket_id),
                 Protocol::Http,
             )
             .await
@@ -418,7 +418,7 @@ async fn external_mode_denies_all_ticket_paths_before_lookup_and_spend() {
                     username: user.username.clone(),
                 },
                 target.id,
-                ticket_id,
+                Some(ticket_id),
                 Protocol::Http,
             )
             .await

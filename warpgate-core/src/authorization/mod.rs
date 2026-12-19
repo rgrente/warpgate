@@ -227,7 +227,7 @@ impl TargetAuthorizer {
         config_provider: &C,
         user_info: AuthStateUserInfo,
         target_id: TargetId,
-        ticket_id: Uuid,
+        ticket_id: Option<Uuid>,
         protocol: Protocol,
     ) -> Result<Option<TargetAuthorization<O>>, WarpgateError>
     where
@@ -237,7 +237,7 @@ impl TargetAuthorizer {
         if !self.allows_ticket_access() {
             warn!(
                 %target_id,
-                %ticket_id,
+                ?ticket_id,
                 %protocol,
                 "Refusing ticket cookie session in external authorization mode"
             );
@@ -250,7 +250,7 @@ impl TargetAuthorizer {
             return Ok(None);
         }
         let auth =
-            TargetAuthorization::<O>::try_new_specific(user_info, target, protocol, Some(ticket_id))
+            TargetAuthorization::<O>::try_new_specific(user_info, target, protocol, ticket_id)
                 .ok();
         Ok(auth)
     }

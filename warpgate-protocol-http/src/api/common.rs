@@ -9,18 +9,20 @@ use tracing::info;
 use uuid::Uuid;
 use warpgate_admin::api::cluster_proxy::{Owner, forward_websocket};
 use warpgate_common::{
-    Protocol, Target, TargetId, TargetOptions, UserId, UserSessionId, WarpgateConfig, WarpgateError,
+    Protocol, TargetId, TargetOptions, UserId, UserSessionId, WarpgateConfig, WarpgateError,
 };
 use warpgate_common_http::auth::{
     AuthenticatedRequestContext, FullUserAuthorization, web_reauth_required,
 };
 use warpgate_common_http::{RequestAuthorization, SessionAuthorization};
+use warpgate_core::authorization::AuthorizationProofSource;
 use warpgate_core::logging::{AuditEvent, CredentialChange, CredentialChangedVia};
-use warpgate_core::{ConfigProvider, TargetAuthorization, authorize_for_target};
+use warpgate_core::{ConfigProvider, TargetAuthorization};
 use warpgate_db_entities as entities;
 use warpgate_web_clients_common::PostApprovalCheck;
 
 use crate::common::SessionExt;
+use crate::oidc_claims_provider::PoemHttpOidcClaimsProvider;
 use crate::session::SessionStore;
 
 pub fn emit_unknown_authentication_failed_event(
@@ -80,7 +82,10 @@ pub fn logout(session: &Session, session_middleware: &mut SessionStore) {
 /// it onto its own `ApiResponse` enum.
 #[allow(clippy::large_enum_variant)]
 pub enum WebClientTargetAccess {
-    Authorized(TargetAuthorization),
+    Authorized {
+        authorization: TargetAuthorization,
+        proof: AuthorizationProofSource,
+    },
     ReauthRequired,
     Forbidden,
     NotFound,
@@ -108,7 +113,8 @@ pub async fn authorize_web_client_target(
         return Ok(WebClientTargetAccess::Forbidden);
     }
 
-    let config_provider = ctx.services().config_provider.as_ref();
+    let services = ctx.services();
+    let config_provider = services.config_provider.as_ref();
     let Some(target) = config_provider.get_target_by_id(target_id).await? else {
         return Ok(WebClientTargetAccess::NotFound);
     };
@@ -118,68 +124,55 @@ pub async fn authorize_web_client_target(
     };
 
     let identity = full.identity(protocol);
-    let decision = authorize_for_target(config_provider, &identity, target).await?;
-    let Some(target_ref) = decision.target().cloned() else {
-        return Ok(WebClientTargetAccess::Forbidden);
-    };
-
-    match crate::authzen_admission::allows_web_client(session, ctx, &target_ref, protocol).await {
-        crate::authzen_admission::WebClientAuthzenOutcome::Allowed(proof) => {
-            match decision.into_authorized_with_proof(Some(proof))? {
-                Some(authorization) => Ok(WebClientTargetAccess::Authorized(authorization)),
-                None => Ok(WebClientTargetAccess::Forbidden),
-            }
-        }
-        crate::authzen_admission::WebClientAuthzenOutcome::Denied => {
-            Ok(WebClientTargetAccess::Forbidden)
-        }
-        crate::authzen_admission::WebClientAuthzenOutcome::Disabled => {
-            // If HTTP AuthZEN is not active, keep failing closed for browser SSH
-            // whenever legacy SSH-only AuthZEN env vars are enabled, or when
-            // uncovered protocols are denied.
-            if warpgate_common::authzen::deny_uncovered_protocols()
-                || (ssh_authzen_guards_browser_protocol(protocol)
-                    && !warpgate_web_ssh::ssh_authzen_allows_browser_clients())
-            {
-                Ok(WebClientTargetAccess::Forbidden)
-            } else if let Some(authorization) = decision.into_local_authorized() {
-                Ok(WebClientTargetAccess::Authorized(authorization))
-            } else {
-                Ok(WebClientTargetAccess::Forbidden)
-            }
-        }
+    let proof = PoemHttpOidcClaimsProvider::proof_source(session, &ctx.auth);
+    match services
+        .authorizer
+        .authorize_target(&services.db, config_provider, &identity, target, &proof)
+        .await?
+    {
+        Some(authorization) => Ok(WebClientTargetAccess::Authorized {
+            authorization,
+            proof,
+        }),
+        None => Ok(WebClientTargetAccess::Forbidden),
     }
 }
 
-/// Builds the post-approval authorization check run by browser SSH and browser
-/// desktop clients after delayed admin approval and immediately before dialing
-/// the backend target. Verifies the parent user session is still active (not
-/// ended, revoked, or logged out) and re-evaluates AuthZEN policy and OIDC
-/// claims freshness.
+/// Builds the HTTP-layer post-approval check run inside
+/// `admit_target_session_with_revalidation` when `waited_for_approval == true`,
+/// immediately before registering the `TargetSession` or dialing the backend.
+///
+/// Core identity/target/RBAC/AuthZEN revalidation is performed once by
+/// `TargetAuthorizer::revalidate_target_authorization` inside `gate.rs` (`M2`);
+/// this callback verifies only HTTP-layer invariants (parent session / API token
+/// liveness, fresh `Parameters.web_clients_enabled`, and `web_reauth_required`)
+/// with zero duplicate PDP calls.
 pub fn web_client_post_approval_check(
     ctx: &AuthenticatedRequestContext,
     session: &Session,
-    target: Target,
-    protocol: Protocol,
 ) -> PostApprovalCheck {
     let ctx = ctx.clone();
     let session = session.clone();
     Box::new(move || {
         Box::pin(async move {
+            if ctx.auth.as_full_user().is_none() {
+                return false;
+            }
             if !is_user_session_active(&ctx.services().db, &ctx.auth, &session).await {
                 return false;
             }
-            match crate::authzen_admission::allows_web_client(&session, &ctx, &target, protocol)
-                .await
-            {
-                crate::authzen_admission::WebClientAuthzenOutcome::Allowed(_) => true,
-                crate::authzen_admission::WebClientAuthzenOutcome::Denied => false,
-                crate::authzen_admission::WebClientAuthzenOutcome::Disabled => {
-                    !(warpgate_common::authzen::deny_uncovered_protocols()
-                        || (ssh_authzen_guards_browser_protocol(protocol)
-                            && !warpgate_web_ssh::ssh_authzen_allows_browser_clients()))
-                }
+            // Use a fresh per-check context so global `Parameters` are reloaded
+            // from the DB rather than read from the pre-wait request cache.
+            let fresh_ctx = ctx.for_request().to_authenticated(ctx.auth.clone());
+            let Ok(params) = fresh_ctx.parameters().await else {
+                return false;
+            };
+            if !params.web_clients_enabled {
+                return false;
             }
+            !web_reauth_required(&fresh_ctx, &session)
+                .await
+                .unwrap_or(true)
         })
     })
 }
@@ -191,7 +184,15 @@ async fn is_user_session_active(
 ) -> bool {
     let user_id = match auth {
         RequestAuthorization::Session(SessionAuthorization::User { user_id, .. }) => *user_id,
-        RequestAuthorization::UserToken { .. } => return true,
+        RequestAuthorization::UserToken { user_id, .. } => {
+            let now = OffsetDateTime::now_utc();
+            return entities::ApiToken::Entity::find()
+                .filter(entities::ApiToken::Column::UserId.eq(*user_id))
+                .filter(entities::ApiToken::Column::Expiry.gt(now))
+                .count(db)
+                .await
+                .is_ok_and(|count| count > 0);
+        }
         _ => return false,
     };
 
@@ -223,10 +224,6 @@ async fn is_user_session_active(
         .count(db)
         .await
         .is_ok_and(|count| count > 0)
-}
-
-const fn ssh_authzen_guards_browser_protocol(protocol: Protocol) -> bool {
-    matches!(protocol, Protocol::Ssh)
 }
 
 /// only the protocols that can be proxied through a web client (SSH, RDP, VNC)
@@ -273,13 +270,6 @@ mod tests {
             )),
             None
         );
-    }
-
-    #[test]
-    fn ssh_authzen_browser_guard_does_not_cover_desktop_protocols() {
-        assert!(ssh_authzen_guards_browser_protocol(Protocol::Ssh));
-        assert!(!ssh_authzen_guards_browser_protocol(Protocol::Rdp));
-        assert!(!ssh_authzen_guards_browser_protocol(Protocol::Vnc));
     }
 
     #[tokio::test]

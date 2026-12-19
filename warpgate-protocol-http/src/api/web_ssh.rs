@@ -43,10 +43,11 @@ impl Api {
             &ctx,
             session,
             body.target_id,
-            |authorization, post_approval_check| {
+            |authorization, proof, post_approval_check| {
                 manager.create_session(
                     ctx.services(),
                     authorization,
+                    proof,
                     remote_address,
                     post_approval_check,
                 )

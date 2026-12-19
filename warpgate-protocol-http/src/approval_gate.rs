@@ -17,16 +17,21 @@ use warpgate_common_http::internal_page::internal_page;
 use warpgate_common_http::logging::get_client_ip_addr;
 use warpgate_common_http::{AuthenticatedRequestContext, insert_security_headers};
 use warpgate_core::approvals::{GatedConnection, PolledGate};
+use warpgate_core::authorization::AuthorizationProofSource;
 use warpgate_core::{AdmittedTarget, TargetAuthorization, WarpgateServerHandle};
 
 const RETRY_AFTER_SECONDS: u32 = 3;
 
-/// Start an approval procees if needed (idempotent) and then poll for status once
+/// Start an approval process if needed (idempotent), poll for status once, and
+/// revalidate target/identity/authorization via `services.authorizer` BEFORE
+/// registering `TargetSession` so a post-approval denial never creates a
+/// phantom `TargetSession` row or emits `TargetSessionStarted` (`I1`, `M2`).
 pub async fn resolve_admin_approval(
     req: &Request,
     ctx: &AuthenticatedRequestContext,
     handle: &Arc<Mutex<WarpgateServerHandle>>,
     authorization: TargetAuthorization<TargetHTTPOptions>,
+    proof: Option<&AuthorizationProofSource>,
 ) -> poem::Result<Result<AdmittedTarget<TargetHTTPOptions>, Response>> {
     let services = ctx.services();
     let target_name = authorization.target().name.clone();
@@ -47,11 +52,30 @@ pub async fn resolve_admin_approval(
         .await?;
 
     Ok(match gate {
-        PolledGate::Approved(approved) => Ok(handle
-            .lock()
-            .await
-            .register_approved_target_session(approved)
-            .await?),
+        PolledGate::Approved(approved) => {
+            if !services
+                .authorizer
+                .revalidate_target_authorization(
+                    services,
+                    approved.user_info(),
+                    approved.target(),
+                    approved.protocol(),
+                    approved.ticket_id(),
+                    proof,
+                )
+                .await?
+            {
+                services
+                    .invalidate_remembered_admin_approval(session_id, &approved.target().name)
+                    .await;
+                return Err(poem::Error::from_status(StatusCode::FORBIDDEN));
+            }
+            Ok(handle
+                .lock()
+                .await
+                .register_approved_target_session(approved)
+                .await?)
+        }
         PolledGate::Pending => Err(gate_response(
             &target_name,
             "Waiting for approval",

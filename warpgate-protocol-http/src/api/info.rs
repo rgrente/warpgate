@@ -3,11 +3,11 @@ use poem::Request;
 use poem::session::Session;
 use poem::web::Data;
 use poem_openapi::payload::Json;
-use poem_openapi::{ApiResponse, Object, OpenApi};
+use poem_openapi::{ApiResponse, Enum, Object, OpenApi};
 use sea_orm::{EntityTrait, IntoActiveModel, Set};
 use serde::Serialize;
 use warpgate_common::version::warpgate_version;
-use warpgate_common::{AdminPermission, AdminPermissionSet, warnings};
+use warpgate_common::{AdminPermission, AdminPermissionSet, AuthorizationMode, warnings};
 use warpgate_common_http::auth::UnauthenticatedRequestContext;
 use warpgate_common_http::ext::construct_external_url;
 use warpgate_common_http::{
@@ -123,6 +123,24 @@ impl From<AdminPermissionSet> for AdminPermissions {
     }
 }
 
+/// Target authorization mode exposed to authenticated admins (`m2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Enum)]
+#[serde(rename_all = "snake_case")]
+#[oai(rename_all = "snake_case")]
+pub enum AuthorizationModeInfo {
+    Local,
+    External,
+}
+
+impl From<AuthorizationMode> for AuthorizationModeInfo {
+    fn from(mode: AuthorizationMode) -> Self {
+        match mode {
+            AuthorizationMode::Local => Self::Local,
+            AuthorizationMode::External => Self::External,
+        }
+    }
+}
+
 /// The latest GitOps sync
 #[derive(Serialize, Object)]
 pub struct GitopsSyncInfo {
@@ -171,10 +189,10 @@ pub struct Info {
     /// For admins, while a GitOps source is configured or files are pushed
     /// through the API
     gitops_sync: Option<GitopsSyncInfo>,
-    /// Target authorization mode (`local`, `hybrid`, `external`), exposed to
+    /// Target authorization mode (`local`, `external`), exposed to
     /// authenticated admins so the UI can reflect whether local access roles
     /// are active.
-    authorization_mode: Option<String>,
+    authorization_mode: Option<AuthorizationModeInfo>,
 }
 
 #[derive(ApiResponse)]
@@ -354,20 +372,9 @@ impl Api {
                 && instance_older_than_a_week
         };
 
-        let authorization_mode = admin_permissions.is_some().then(|| {
-            match config
-                .store
-                .authorization
-                .as_ref()
-                .map(|a| &a.mode)
-                .unwrap_or(&warpgate_common::AuthorizationMode::Local)
-            {
-                warpgate_common::AuthorizationMode::Local => "local",
-                warpgate_common::AuthorizationMode::Hybrid => "hybrid",
-                warpgate_common::AuthorizationMode::External => "external",
-            }
-            .to_string()
-        });
+        let authorization_mode = permission_set
+            .is_some_and(AdminPermissionSet::is_admin)
+            .then(|| AuthorizationModeInfo::from(ctx.services().authorizer.mode()));
 
         Ok(InstanceInfoResponse::Ok(Json(Info {
             version: auth_ctx.is_some().then(|| warpgate_version().to_string()),
@@ -435,7 +442,8 @@ impl Api {
                 .control_plane_host()
                 .or_else(|| fallback_host.clone()),
             own_credential_management_allowed: parameters.allow_own_credential_management,
-            ticket_self_service_enabled: parameters.ticket_self_service_enabled,
+            ticket_self_service_enabled: parameters.ticket_self_service_enabled
+                && ctx.services().authorizer.allows_ticket_access(),
             ticket_max_duration_seconds: parameters.ticket_max_duration_seconds,
             ticket_max_uses: parameters.ticket_max_uses,
             ticket_require_description: parameters.ticket_require_description,

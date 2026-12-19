@@ -1,11 +1,11 @@
 #![recursion_limit = "256"]
 pub mod api;
 mod approval_gate;
-mod authzen_admission;
 mod catchall;
 mod client_cache;
 mod common;
 mod middleware;
+mod oidc_claims_provider;
 mod path_matcher;
 pub mod proxy;
 mod session;

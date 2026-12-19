@@ -13,6 +13,7 @@ use warpgate_admin::api::cluster_proxy::{
 };
 use warpgate_common::{TargetId, UserSessionId, WarpgateError};
 use warpgate_core::TargetAuthorization;
+use warpgate_core::authorization::AuthorizationProofSource;
 use warpgate_db_entities::Target::TargetKind;
 use warpgate_web_clients_common::{
     ClientManager, ManagedSession, PostApprovalCheck, SessionPhase, Sheddable, WebSession,
@@ -73,11 +74,14 @@ pub async fn create_web_client_session<F, Fut>(
     start: F,
 ) -> poem::Result<CreateWebClientSessionResponse>
 where
-    F: FnOnce(TargetAuthorization, PostApprovalCheck) -> Fut,
+    F: FnOnce(TargetAuthorization, Option<AuthorizationProofSource>, PostApprovalCheck) -> Fut,
     Fut: Future<Output = Result<UserSessionId, WarpgateError>>,
 {
-    let authorization = match authorize_web_client_target(ctx, session, target_id).await? {
-        WebClientTargetAccess::Authorized(authorization) => authorization,
+    let (authorization, proof) = match authorize_web_client_target(ctx, session, target_id).await? {
+        WebClientTargetAccess::Authorized {
+            authorization,
+            proof,
+        } => (authorization, proof),
         WebClientTargetAccess::ReauthRequired => {
             return Ok(CreateWebClientSessionResponse::ReauthRequired);
         }
@@ -85,14 +89,9 @@ where
         WebClientTargetAccess::NotFound => return Ok(CreateWebClientSessionResponse::NotFound),
     };
 
-    let post_approval_check = web_client_post_approval_check(
-        ctx,
-        session,
-        authorization.target().clone(),
-        authorization.protocol(),
-    );
+    let post_approval_check = web_client_post_approval_check(ctx, session);
 
-    Ok(match start(authorization, post_approval_check).await {
+    Ok(match start(authorization, Some(proof), post_approval_check).await {
         Ok(session_id) => {
             CreateWebClientSessionResponse::Created(Json(WebClientSessionCreated { session_id }))
         }

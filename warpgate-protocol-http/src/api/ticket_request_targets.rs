@@ -52,6 +52,12 @@ impl Api {
 
         let services = &ctx.services();
 
+        if !services.authorizer.allows_ticket_access() {
+            return Ok(GetTicketRequestTargetsResponse::Forbidden(Json(
+                "Self-service tickets are disabled in external authorization mode".into(),
+            )));
+        }
+
         let policy = ctx.parameters().await?;
 
         if !policy.ticket_self_service_enabled {

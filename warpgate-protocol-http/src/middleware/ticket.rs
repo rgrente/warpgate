@@ -6,13 +6,13 @@ use poem::{Endpoint, Middleware, Request};
 use serde::Deserialize;
 use tracing::warn;
 use uuid::Uuid;
-use warpgate_common::{PostQuantumPolicy, Secret, TargetId, UserId};
+use warpgate_common::{Secret, TargetId, UserId};
 use warpgate_common_http::auth::UnauthenticatedRequestContext;
 use warpgate_common_http::logging::get_client_ip;
 use warpgate_common_http::{
     SessionAuthorization, WARPGATE_AUTH_SCHEME, X_WARPGATE_TICKET, authorization_token,
 };
-use warpgate_core::authorize_and_spend_ticket;
+use warpgate_core::Services;
 use warpgate_db_entities::Ticket;
 
 use crate::common::{SessionExt, SessionRotation};
@@ -74,16 +74,20 @@ impl<E: Endpoint> Endpoint for TicketMiddlewareEndpoint<E> {
     type Output = E::Output;
 
     async fn call(&self, req: Request) -> poem::Result<Self::Output> {
-        self.call_with_authzen_active(req, crate::authzen_admission::is_active())
-            .await
+        let tickets_allowed = Data::<&UnauthenticatedRequestContext>::from_request_without_body(&req)
+            .await?
+            .services()
+            .authorizer
+            .allows_ticket_access();
+        self.call_with_tickets_allowed(req, tickets_allowed).await
     }
 }
 
 impl<E: Endpoint> TicketMiddlewareEndpoint<E> {
-    async fn call_with_authzen_active(
+    async fn call_with_tickets_allowed(
         &self,
         mut req: Request,
-        http_authzen_active: bool,
+        tickets_allowed: bool,
     ) -> poem::Result<E::Output> {
         let params: QueryParams = req.params()?;
         let header_ticket = authorization_token(&req, WARPGATE_AUTH_SCHEME)
@@ -97,10 +101,12 @@ impl<E: Endpoint> TicketMiddlewareEndpoint<E> {
         let ticket_value = header_ticket.or(params.ticket);
 
         // Fail closed BEFORE spending any ticket use or mutating session state
-        // when HTTP AuthZEN is active or misconfigured: tickets cannot carry
-        // verified browser OIDC claims.
-        if ticket_value.is_some() && http_authzen_active {
-            warn!("HTTP ticket authentication denied before spending: HTTP AuthZEN is active");
+        // when external authorization mode is active: tickets cannot carry
+        // verified browser OIDC claims (`D2`, `M1.1`).
+        if ticket_value.is_some() && !tickets_allowed {
+            warn!(
+                "HTTP ticket authentication denied before spending: external authorization mode is active"
+            );
             return Err(poem::Error::from_status(poem::http::StatusCode::FORBIDDEN));
         }
 
@@ -121,17 +127,13 @@ impl<E: Endpoint> TicketMiddlewareEndpoint<E> {
             let client_ip: Option<IpAddr> = get_client_ip(&req, ctx.services())
                 .await
                 .and_then(|s| s.parse().ok());
-            let post_quantum_policy = ctx.services().post_quantum_policy().await?;
             rotation = authenticate_ticket_request(
                 &req,
                 &session,
                 session_is_temporary,
                 Secret::new(ticket),
-                &ctx.services().db,
-                &ctx.services().login_protection,
+                ctx.services(),
                 client_ip,
-                &post_quantum_policy,
-                http_authzen_active,
             )
             .await?;
         }
@@ -155,24 +157,22 @@ impl<E: Endpoint> TicketMiddlewareEndpoint<E> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn authenticate_ticket_request(
     req: &Request,
     session: &Session,
     session_is_temporary: bool,
     ticket_secret: Secret<String>,
-    db: &sea_orm::DatabaseConnection,
-    login_protection: &warpgate_core::login_protection::LoginProtectionService,
+    services: &Services,
     client_ip: Option<IpAddr>,
-    post_quantum_policy: &PostQuantumPolicy,
-    http_authzen_active: bool,
 ) -> poem::Result<Option<SessionRotation>> {
-    if http_authzen_active {
-        warn!("HTTP ticket authentication denied before spending: HTTP AuthZEN is active");
+    if !services.authorizer.allows_ticket_access() {
+        warn!(
+            "HTTP ticket authentication denied before spending: external authorization mode is active"
+        );
         return Err(poem::Error::from_status(poem::http::StatusCode::FORBIDDEN));
     }
 
-    let presented = Ticket::for_secret(db, &ticket_secret).await?;
+    let presented = Ticket::for_secret(&services.db, &ticket_secret).await?;
     // Do not re-spend the ticket if it has authenticated the current session already
     let already_this_ticket = matches!(
         (session.get_auth(), presented),
@@ -190,15 +190,9 @@ async fn authenticate_ticket_request(
     }
 
     let mut rotation = None;
-    if let Some(authorization) = authorize_and_spend_ticket(
-        db,
-        login_protection,
-        &ticket_secret,
-        client_ip,
-        crate::common::PROTOCOL_NAME,
-        post_quantum_policy,
-    )
-    .await?
+    if let Some(authorization) = services
+        .authorize_and_spend_ticket(&ticket_secret, client_ip, crate::common::PROTOCOL_NAME)
+        .await?
     {
         session.set_auth(SessionAuthorization::Ticket {
             user_id: authorization.user_info().id,
@@ -266,7 +260,7 @@ mod tests {
         req.extensions_mut().insert(session.clone());
 
         let err = endpoint
-            .call_with_authzen_active(req, true)
+            .call_with_tickets_allowed(req, false)
             .await
             .unwrap_err();
         assert_eq!(err.status(), StatusCode::FORBIDDEN);
@@ -281,7 +275,7 @@ mod tests {
         req.extensions_mut().insert(session.clone());
 
         let err = endpoint
-            .call_with_authzen_active(req, true)
+            .call_with_tickets_allowed(req, false)
             .await
             .unwrap_err();
         assert_eq!(err.status(), StatusCode::FORBIDDEN);
@@ -291,19 +285,55 @@ mod tests {
 
     #[tokio::test]
     async fn one_use_ticket_is_not_spent_when_http_authzen_is_active() {
+        use std::sync::Arc;
+
         use poem::http::StatusCode;
         use sea_orm::ActiveValue::Set;
-        use sea_orm::{ActiveModelTrait, Database, EntityTrait};
+        use sea_orm::{ActiveModelTrait, EntityTrait};
         use time::OffsetDateTime;
         use warpgate_common::helpers::hash::hash_secret;
-        use warpgate_core::login_protection::LoginProtectionService;
+        use warpgate_common::{
+            AuthorizationConfig, AuthorizationMode, AuthzenYamlConfig, GlobalParams,
+            WarpgateConfig, WarpgateConfigStore,
+        };
+        use warpgate_core::authorization::TargetAuthorizer;
         use warpgate_db_entities as e;
         use warpgate_db_entities::Parameters::{ConfigMigrationValues, set_config_migration_values};
 
         set_config_migration_values(ConfigMigrationValues::default());
-        let db = Database::connect("sqlite::memory:").await.unwrap();
-        warpgate_db_migrations::migrate_database(&db).await.unwrap();
-        let login_protection = LoginProtectionService::new(db.clone()).await.unwrap();
+        let temp_dir = std::env::temp_dir().join(format!("wg-ticket-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let params = GlobalParams::new(temp_dir.join("warpgate.yaml"), false).unwrap();
+        let mut config = WarpgateConfig {
+            store: WarpgateConfigStore::default(),
+        };
+        config.store.database_url = Secret::new("sqlite::memory:".into());
+        let local_services = Services::new(config, None, params).await.unwrap();
+        let db = local_services.db.clone();
+
+        let ext_authorizer = Arc::new(
+            TargetAuthorizer::from_config(Some(&AuthorizationConfig {
+                mode: AuthorizationMode::External,
+                authzen: Some(AuthzenYamlConfig {
+                    evaluation_endpoint: "https://pdp.example/access/v1/evaluation".into(),
+                    resource_search_endpoint: Some(
+                        "https://pdp.example/access/v1/search/resource".into(),
+                    ),
+                    evaluations_endpoint: None,
+                    auth_scheme: Default::default(),
+                    bearer_token: Some(Secret::new("secret".into())),
+                    allow_insecure_http: false,
+                    action: "connect".into(),
+                    resource_type: "target".into(),
+                    native_approval_ttl_seconds: 600,
+                    headers: Default::default(),
+                    forward_claims: Vec::new(),
+                }),
+            }))
+            .unwrap(),
+        );
+        let mut ext_services = local_services.clone();
+        ext_services.authorizer = ext_authorizer;
 
         let user_id = UserId(Uuid::new_v4());
         let target_id = TargetId(Uuid::new_v4());
@@ -367,22 +397,18 @@ mod tests {
         ));
         let session = Session::default();
 
-        // With HTTP AuthZEN active: fails closed (403), does NOT spend ticket, does NOT mutate session.
-        let pq_policy = PostQuantumPolicy::default();
+        // With external authorization active: fails closed (403), does NOT spend ticket, does NOT mutate session.
         let err = authenticate_ticket_request(
             &req,
             &session,
             false,
             Secret::new("one-use-ticket".into()),
-            &db,
-            &login_protection,
+            &ext_services,
             None,
-            &pq_policy,
-            true,
         )
         .await
         .err()
-        .expect("ticket must be rejected when HTTP AuthZEN is active");
+        .expect("ticket must be rejected in external authorization mode");
         assert_eq!(err.status(), StatusCode::FORBIDDEN);
         assert!(session.get_auth().is_none());
         let row = e::Ticket::Entity::find_by_id(ticket_id)
@@ -392,18 +418,15 @@ mod tests {
             .unwrap();
         assert_eq!(row.uses_left, Some(1), "one-use ticket must not be spent");
 
-        // With HTTP AuthZEN inactive: the unspent ticket still works and is spent once.
+        // With local authorization mode: the unspent ticket still works and is spent once.
         let session_for_ep = session.clone();
-        let db_for_ep = db.clone();
-        let login_protection = std::sync::Arc::new(login_protection);
+        let services_for_ep = local_services.clone();
         let rotated = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let rotated_flag = rotated.clone();
         let ep = poem::EndpointExt::with(
             poem::endpoint::make(move |req: Request| {
                 let session_for_ep = session_for_ep.clone();
-                let db_for_ep = db_for_ep.clone();
-                let login_protection = login_protection.clone();
-                let pq_policy = pq_policy.clone();
+                let services_for_ep = services_for_ep.clone();
                 let rotated_flag = rotated_flag.clone();
                 async move {
                     let rotation = authenticate_ticket_request(
@@ -411,11 +434,8 @@ mod tests {
                         &session_for_ep,
                         false,
                         Secret::new("one-use-ticket".into()),
-                        &db_for_ep,
-                        login_protection.as_ref(),
+                        &services_for_ep,
                         None,
-                        &pq_policy,
-                        false,
                     )
                     .await?;
                     rotated_flag.store(rotation.is_some(), std::sync::atomic::Ordering::SeqCst);
@@ -440,5 +460,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(row.uses_left, Some(0));
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }
