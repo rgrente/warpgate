@@ -43,6 +43,9 @@ pub const DEFAULT_MAX_SESSIONS: usize = 64;
 /// Default broker UDS permissions (`rw-rw----`, owner + group only).
 pub const DEFAULT_SOCKET_MODE: u32 = 0o660;
 
+/// Default host directory where Warpgate binds per-session egress UDS sockets.
+pub const DEFAULT_EGRESS_SOCKET_DIR: &str = "/run/warpgate-rbi/egress";
+
 /// Default maximum concurrent `AF_VSOCK` / hybrid-vsock egress connections per guest CID (session).
 pub const DEFAULT_MAX_VSOCK_EGRESS_CONNS_PER_CID: usize = 128;
 
@@ -239,6 +242,7 @@ pub struct BrokerConfig {
     pub socket_mode: u32,
     pub peer_auth: PeerAuthPolicy,
     pub vsock_dir: PathBuf,
+    pub egress_dir: PathBuf,
     pub max_lease_ttl: Duration,
     /// Heartbeat TTL enforced on remote QUIC+mTLS leases (default: 90s).
     pub heartbeat_ttl: Duration,
@@ -329,11 +333,11 @@ impl BrokerService {
         cgroup: CgroupManager,
         runtime: Arc<dyn ContainerRuntime>,
     ) -> Self {
-        let egress_socket_dir = std::env::var("WARPGATE_RBI_EGRESS_DIR")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/run/warpgate-rbi/egress"));
+        let egress_socket_dir = if config.egress_dir.as_os_str().is_empty() {
+            PathBuf::from(DEFAULT_EGRESS_SOCKET_DIR)
+        } else {
+            config.egress_dir.clone()
+        };
         Self {
             config,
             cgroup,
@@ -353,8 +357,15 @@ impl BrokerService {
     /// Overrides the host directory where Warpgate binds `rbi-egress-<session_id>.sock`
     /// for Kata hybrid-vsock egress bridging.
     pub fn with_egress_socket_dir(mut self, dir: impl Into<PathBuf>) -> Self {
-        self.egress_socket_dir = dir.into();
+        let dir = dir.into();
+        self.config.egress_dir = dir.clone();
+        self.egress_socket_dir = dir;
         self
+    }
+
+    /// Returns the host directory used for per-session egress UDS sockets.
+    pub fn egress_socket_dir(&self) -> &Path {
+        &self.egress_socket_dir
     }
 
     /// Returns the broker's configuration.

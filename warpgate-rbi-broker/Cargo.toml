@@ -17,7 +17,6 @@ path = "src/bin/warpgate-rbi-guest.rs"
 async-trait.workspace = true
 clap = { version = "4.0", features = [
     "derive",
-    "env",
     "help",
     "std",
     "usage",

@@ -29,10 +29,10 @@ pub use audit::{
     emit_remote_peer_denied,
 };
 pub use broker::{
-    BrokerClient, BrokerConfig, BrokerServerHandle, BrokerService, DEFAULT_HEARTBEAT_TTL,
-    DEFAULT_MAX_LEASE_TTL, DEFAULT_MAX_SESSIONS, DEFAULT_MAX_VSOCK_EGRESS_CONNS_PER_CID,
-    DEFAULT_RECONCILE_INTERVAL, DEFAULT_SOCKET_MODE, GuestControlTarget, KernelEgressRejectReason,
-    KernelEgressRouter, ReapedOrphan,
+    BrokerClient, BrokerConfig, BrokerServerHandle, BrokerService, DEFAULT_EGRESS_SOCKET_DIR,
+    DEFAULT_HEARTBEAT_TTL, DEFAULT_MAX_LEASE_TTL, DEFAULT_MAX_SESSIONS,
+    DEFAULT_MAX_VSOCK_EGRESS_CONNS_PER_CID, DEFAULT_RECONCILE_INTERVAL, DEFAULT_SOCKET_MODE,
+    GuestControlTarget, KernelEgressRejectReason, KernelEgressRouter, ReapedOrphan,
 };
 pub use cgroup::{CgroupKillMethod, CgroupLimits, CgroupManager, SESSION_CGROUP_PREFIX};
 pub use error::BrokerError;

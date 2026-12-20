@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -94,12 +94,46 @@ fn make_broker_config(
         socket_mode: DEFAULT_SOCKET_MODE,
         peer_auth,
         vsock_dir: tmp.path().join("vsock"),
+        egress_dir: tmp.path().join("egress"),
         max_lease_ttl,
         heartbeat_ttl: warpgate_rbi_broker::DEFAULT_HEARTBEAT_TTL,
         reconcile_interval,
         max_sessions: 16,
         warm_pool_size: 0,
     }
+}
+
+#[test]
+fn broker_service_uses_config_egress_dir_and_defaults_when_empty() {
+    let tmp = TempDir::new().unwrap();
+    let (uid, _) = current_uid_gid();
+    let custom_egress = tmp.path().join("custom-egress");
+    let mut cfg = make_broker_config(
+        &tmp,
+        PeerAuthPolicy::allow_uids(vec![uid]),
+        Duration::from_secs(60),
+        Duration::from_secs(10),
+    );
+    cfg.egress_dir = custom_egress.clone();
+    let svc = BrokerService::new(
+        cfg.clone(),
+        CgroupManager::new(tmp.path().join("cgroups")),
+        Arc::new(MockContainerRuntime::new()),
+    );
+    assert_eq!(svc.egress_socket_dir(), custom_egress.as_path());
+    assert_eq!(svc.config().egress_dir, custom_egress);
+
+    let mut empty_cfg = cfg;
+    empty_cfg.egress_dir = PathBuf::new();
+    let svc_default = BrokerService::new(
+        empty_cfg,
+        CgroupManager::new(tmp.path().join("cgroups-default")),
+        Arc::new(MockContainerRuntime::new()),
+    );
+    assert_eq!(
+        svc_default.egress_socket_dir(),
+        Path::new(warpgate_rbi_broker::DEFAULT_EGRESS_SOCKET_DIR)
+    );
 }
 
 // ---------------------------------------------------------------------------

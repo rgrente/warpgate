@@ -221,6 +221,7 @@ impl L10Harness {
             socket_mode: DEFAULT_SOCKET_MODE,
             peer_auth: PeerAuthPolicy::allow_uids(vec![uid]),
             vsock_dir: tmp.path().join("vsock"),
+            egress_dir: tmp.path().join("egress"),
             max_lease_ttl: Duration::from_secs(600),
             heartbeat_ttl: Duration::from_secs(30),
             reconcile_interval: Duration::from_secs(60),

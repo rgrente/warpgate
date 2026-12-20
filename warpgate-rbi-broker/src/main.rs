@@ -8,8 +8,9 @@ use clap::Parser;
 use tracing_subscriber::EnvFilter;
 use warpgate_rbi_broker::{
     BrokerConfig, BrokerService, CgroupManager, CtrKataConfig, CtrKataRuntime,
-    DEFAULT_HEARTBEAT_TTL, DEFAULT_IMAGE_REF_PLACEHOLDER, DEFAULT_MAX_SESSIONS,
-    DEFAULT_SOCKET_MODE, PeerAuthPolicy, RemoteQuicBrokerListener, RemoteQuicTlsConfig,
+    DEFAULT_EGRESS_SOCKET_DIR, DEFAULT_HEARTBEAT_TTL, DEFAULT_IMAGE_REF_PLACEHOLDER,
+    DEFAULT_MAX_SESSIONS, DEFAULT_SOCKET_MODE, PeerAuthPolicy, RemoteQuicBrokerListener,
+    RemoteQuicTlsConfig,
 };
 
 #[derive(Debug, Parser)]
@@ -87,6 +88,10 @@ struct Cli {
     /// Host directory holding per-session vsock Unix domain sockets.
     #[arg(long, default_value = "/run/warpgate-rbi/vsock")]
     vsock_dir: PathBuf,
+
+    /// Host directory where Warpgate binds per-session egress Unix domain sockets.
+    #[arg(long, default_value = DEFAULT_EGRESS_SOCKET_DIR)]
+    egress_dir: PathBuf,
 
     /// Maximum session lease TTL in seconds before orphan reconciliation reaps the session.
     #[arg(long, default_value_t = 14_400)]
@@ -179,6 +184,7 @@ async fn main() -> ExitCode {
         },
         peer_auth,
         vsock_dir: cli.vsock_dir,
+        egress_dir: cli.egress_dir,
         max_lease_ttl: Duration::from_secs(cli.max_lease_ttl_secs),
         heartbeat_ttl: Duration::from_secs(cli.heartbeat_ttl_secs.max(1)),
         reconcile_interval: Duration::from_secs(cli.reconcile_interval_secs.max(1)),
@@ -274,5 +280,30 @@ async fn wait_for_shutdown_signal() -> std::io::Result<()> {
     tokio::select! {
         res = tokio::signal::ctrl_c() => res,
         _ = sigterm.recv() => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_egress_dir_defaults_to_standard_path() {
+        let cli = Cli::try_parse_from(["warpgate-rbi-broker", "--allowed-uid", "1000"])
+            .expect("CLI should parse with required --allowed-uid");
+        assert_eq!(cli.egress_dir, PathBuf::from(DEFAULT_EGRESS_SOCKET_DIR));
+    }
+
+    #[test]
+    fn cli_egress_dir_accepts_explicit_override() {
+        let cli = Cli::try_parse_from([
+            "warpgate-rbi-broker",
+            "--allowed-uid",
+            "1000",
+            "--egress-dir",
+            "/run/wg-rbi/egress",
+        ])
+        .expect("CLI should parse explicit --egress-dir");
+        assert_eq!(cli.egress_dir, PathBuf::from("/run/wg-rbi/egress"));
     }
 }

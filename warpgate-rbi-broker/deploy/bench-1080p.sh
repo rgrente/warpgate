@@ -114,7 +114,7 @@ rm -f "${BROKER_SOCK}"
 echo "==> Starting --release warpgate-rbi-broker (image=${IMAGE_REF})"
 (
     umask 0022
-    exec sudo -n env "WARPGATE_RBI_EGRESS_DIR=${RUN_DIR}/egress" "${BROKER_BIN}" \
+    exec sudo -n "${BROKER_BIN}" \
         --socket "${BROKER_SOCK}" \
         --socket-mode 0666 \
         --allowed-uid "${BENCH_UID}" \
@@ -125,6 +125,7 @@ echo "==> Starting --release warpgate-rbi-broker (image=${IMAGE_REF})"
         --image-ref "${IMAGE_REF}" \
         --containerd-namespace "${CONTAINERD_NS}" \
         --vsock-dir "${RUN_DIR}/vsock" \
+        --egress-dir "${RUN_DIR}/egress" \
         --max-sessions 4
 ) >"${OUT_DIR}/broker.log" 2>&1 &
 BROKER_PID=$!
