@@ -107,6 +107,10 @@ impl AdminContext {
         }
     }
 
+    pub(crate) const fn permissions(&self) -> AdminPermissionSet {
+        self.access().permissions
+    }
+
     pub(crate) const fn has_permission(&self, permission: AdminPermission) -> bool {
         self.access().has_permission(permission)
     }
