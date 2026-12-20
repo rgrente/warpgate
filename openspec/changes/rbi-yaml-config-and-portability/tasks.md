@@ -39,16 +39,16 @@
 
 *Target budget: 1 `paperclip-dev` run (< 30 min / < 35 turns). Base: `integration/v032` after Lot C1.*
 
-- [ ] **C2.1** Replace `WARPGATE_RBI_EGRESS_DIR` with explicit CLI configuration in `warpgate-rbi-broker`:
+- [x] **C2.1** (`ae86ce10`, `MEA-146`) Replace `WARPGATE_RBI_EGRESS_DIR` with explicit CLI configuration in `warpgate-rbi-broker`:
   - Add `pub egress_dir: PathBuf` to `BrokerConfig` (`warpgate-rbi-broker/src/broker.rs`, defaulting to `PathBuf::from("/run/warpgate-rbi/egress")` / `DEFAULT_EGRESS_SOCKET_DIR`) and initialize `BrokerService::egress_socket_dir` from `config.egress_dir.clone()` (retaining `.with_egress_socket_dir(...)` for existing test helpers).
   - Delete `std::env::var("WARPGATE_RBI_EGRESS_DIR")` at `warpgate-rbi-broker/src/broker.rs:332`.
   - Add `#[arg(long, default_value = "/run/warpgate-rbi/egress")] egress_dir: PathBuf` to `Cli` in `warpgate-rbi-broker/src/main.rs` and wire it into `BrokerConfig`.
   - Remove the unused `"env"` feature from `clap` in `warpgate-rbi-broker/Cargo.toml:20` (keeping `cargo fmt-toml --check` clean).
   - Update `warpgate-rbi-broker/deploy/bench-1080p.sh:117` (and `deploy/README.md` if referenced) to pass `--egress-dir "${RUN_DIR}/egress"` instead of `WARPGATE_RBI_EGRESS_DIR`.
-- [ ] **C2.2** Verify zero env-var reads across both RBI crates and run broker/RBI tests:
+- [x] **C2.2** (`ae86ce10`, `MEA-146`) Verify zero env-var reads across both RBI crates and run broker/RBI tests:
   - Assert `git grep -n "std::env::var\|env::var\|WARPGATE_RBI_" warpgate-rbi/ warpgate-rbi-broker/` returns `0` matches.
   - Run `wg-build.sh test-rbi` (`100% PASS`) and build release binaries (`warpgate`, `warpgate-rbi-broker`) for `integration/v032`.
-- [ ] **C2.3** Migrate `/srv/data/projects/warpgate-dev-preview/mvp` to 100% YAML + broker CLI and verify E2E:
+- [x] **C2.3** (`ae86ce10`, `MEA-146`) Migrate `/srv/data/projects/warpgate-dev-preview/mvp` to 100% YAML + broker CLI and verify E2E:
   - Update `mvp/scripts/init-openfga.py` (`render_warpgate_yaml`) to emit the `rbi:` block (`broker_socket_path: /run/wg-rbi/broker.sock`, `egress_socket_dir: /run/wg-rbi/egress`, `sas_root_dir: /data/rbi-sas`, `enable_h264_capture: true`).
   - Update `mvp/compose.yaml`: add `--egress-dir /run/wg-rbi/egress` to `rbi-broker` command, remove `WARPGATE_RBI_EGRESS_DIR` from `rbi-broker.environment`, and remove `WARPGATE_RBI_BROKER_SOCKET`, `WARPGATE_RBI_EGRESS_DIR`, and `WARPGATE_RBI_H264` from `warpgate.environment`.
   - Re-run `openfga-init`, recreate `rbi-broker` and `warpgate` containers (preserving `db.sqlite3`), verify `docker inspect` confirms zero `WARPGATE_RBI_BROKER_SOCKET` / `WARPGATE_RBI_EGRESS_DIR` / `WARPGATE_RBI_H264` env vars, and run `python3 /srv/data/projects/warpgate-dev-preview/mvp/scripts/smoke-test.py` (`PASS`, `0` cgroup orphans).
