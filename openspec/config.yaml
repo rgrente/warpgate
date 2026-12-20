@@ -27,9 +27,11 @@ context: |
 rules:
   proposal:
     - Explicitly state the target stream(s) and Git lineage (`integration/v032`, `feat/authzen-v032-rebased`, or `warpgate-portal`).
+    - When human testing / preview gates are requested, keep intermediate implementation and preview deployments on a dedicated feature branch (`feat/*`); reserve merge/push to `integration/v032` for post-validation convergence (direct merge to `integration/v032` is allowed only when no human gate is requested and all standard QA/security/CI prerequisites pass).
     - Always state what is out of scope and preserve upstream/fork and zero-OpenSpec-leakage boundaries.
   tasks:
     - Mark a task `[x]` only when executed with retained verification evidence, not merely designed.
+    - For changes with human validation gates, target a `feat/*` branch in dev tasks and place convergence onto `integration/v032` only after the human `GO`.
   spec:
     - Follow OpenSpec strict validation (`npx -y @fission-ai/openspec validate --all --strict`).
 
