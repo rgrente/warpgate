@@ -59,20 +59,20 @@
 
 *Target budget: 1 `paperclip-dev` run (< 45 min / < 50 turns). Base: `integration/v032` after Lot C2.*
 
-- [ ] **E1.1** Make `warpgate-rbi-broker` compile cleanly across Linux, macOS, and Windows:
+- [x] **E1.1** (`c80b8240`, `MEA-147`) Make `warpgate-rbi-broker` compile cleanly across Linux, macOS, and Windows:
   - Change line 1 of `warpgate-rbi-broker/src/lib.rs` to `#![cfg_attr(target_os = "linux", feature(setgroups))]`.
   - Consolidate all pure cross-platform wire/framing/limit/QUIC types (`BrokerRequest`, `BrokerResponse`, `BrokerCapacity`, `ErrorCode`, `SessionInfo`, `SessionProfile`, `SessionState`, `CgroupLimits`, `GuestSessionConfig`, `GuestHandshakeAck`, `GuestTransferPolicy`, `GuestClipboardMode`, `GuestMediaAuFrame`, `MAX_MEDIA_AU_BYTES`, `GuestFileTransferRequest`, `GuestFileTransferResponse`, `GuestFileTransferErrorCode`, `AsyncByteStream`, `read_frame`, `write_frame`, `read_media_au_frame`, `write_media_au_frame`, `DEFAULT_*_VSOCK_PORT`, `DEFAULT_EGRESS_SOCKET_DIR`, `DEFAULT_GUEST_SAS_DIR`, `GUEST_SAS_*_SUBDIR`, `REMOTE_BROKER_ALPN`, `REMOTE_CONTROL_READ_TIMEOUT`, `RemoteStreamKind`, `STREAM_KIND_*`, `QuicBiStream`) into unconditional `protocol` / `error` / `audit` exports.
   - Gate Linux kernel/microVM runtime modules (`broker`, `cgroup`, `guest`, `peer_cred`, `remote`, `runtime`, `vsock`) with `#[cfg(target_os = "linux")]` in `src/lib.rs`, add `#![cfg(target_os = "linux")]` to `warpgate-rbi-broker/tests/broker_and_guest.rs`, and provide `#[cfg(not(target_os = "linux"))]` fail-closed `ExitCode::FAILURE` `main()` stubs in `src/main.rs` and `src/bin/warpgate-rbi-guest.rs`.
-- [ ] **E1.2** Add `#[cfg(unix)]` / `#[cfg(target_os = "linux")]` guards and the non-Linux fail-closed runtime stub in `warpgate-rbi`:
+- [x] **E1.2** (`c80b8240`, `MEA-147`) Add `#[cfg(unix)]` / `#[cfg(target_os = "linux")]` guards and the non-Linux fail-closed runtime stub in `warpgate-rbi`:
   - Add `RbiError::UnsupportedPlatform(String)` in `warpgate-rbi/src/error.rs`.
   - Guard `UdsEgressListener`, `UdsEgressHandle`, and Unix socket/fs imports in `warpgate-rbi/src/proxy.rs` with `#[cfg(unix)]` (keeping `DEFAULT_MAX_CONCURRENT_CONNECTIONS` unconditional).
   - Guard `LocalUdsFileTransferConnector` in `warpgate-rbi/src/session.rs` (and its `src/lib.rs` re-export) with `#[cfg(unix)]`.
   - Guard local Linux broker UDS execution (`BrokerPoolWorker::LocalUds` live `BrokerClient` + UDS handshake/media helpers in `remote_broker.rs` and `manager.rs`) with `#[cfg(target_os = "linux")]`, providing on `#[cfg(not(target_os = "linux"))]` a clean fail-closed local-worker stub returning `Err(RbiError::UnsupportedPlatform(...))` on launch while allowing Warpgate to boot normally at startup.
   - Guard Linux/Unix-only integration tests in `warpgate-rbi/tests/*` and `examples/rbi_bench_1080p.rs`, and add a cross-platform unit test verifying fail-closed `RbiError::UnsupportedPlatform` session denial and provisional handle cleanup.
-- [ ] **E1.3** Fix `warpgate-protocol-http` target-scoped dev-dependencies and Linux UDS E2E test guards:
+- [x] **E1.3** (`c80b8240`, `MEA-147`) Fix `warpgate-protocol-http` target-scoped dev-dependencies and Linux UDS E2E test guards:
   - In `warpgate-protocol-http/Cargo.toml`, move `nix` under `[target.'cfg(unix)'.dev-dependencies]` and `warpgate-rbi-broker` under `[target.'cfg(target_os = "linux")'.dev-dependencies]` (verified with `cargo fmt-toml --check`).
   - Add `#![cfg(target_os = "linux")]` to `warpgate-protocol-http/tests/{web_rbi_e2e.rs, web_rbi_file_transfer_e2e.rs, same_origin_l10_e2e.rs}` and `#[cfg(target_os = "linux")]` around RBI local-broker UDS test helpers/cases in `tests/delayed_admin_approval_e2e.rs`.
-- [ ] **E1.4** Verify Linux regression suites, cross-OS compilation, `cargo deny`, and schema invariance:
+- [x] **E1.4** (`c80b8240`, `MEA-147`) Verify Linux regression suites, cross-OS compilation, `cargo deny`, and schema invariance:
   - Run Linux suites via `wg-build.sh`: `test-core`, `test-rbi`, `test-http`, and `nextest --locked --offline -p warpgate-protocol-http --test web_rbi_e2e --test web_rbi_file_transfer_e2e --test same_origin_l10_e2e --test delayed_admin_approval_e2e` (`100% PASS`).
   - Verify Windows cross-compilation check (with `RUSTFLAGS="--cfg tokio_unstable"` omitting `-fuse-ld=mold`): `cargo check --all-features --target x86_64-pc-windows-gnu` (including `-p warpgate-rbi -p warpgate-rbi-broker -p warpgate-protocol-http`) passes with `0` errors.
   - Run `cargo deny check` (verifying all 4 targets in `deny.toml`, including `x86_64-apple-darwin` and `aarch64-apple-darwin`) and `cargo fmt-toml --check` (`0` errors).
