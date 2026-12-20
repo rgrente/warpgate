@@ -27,11 +27,7 @@ pub const DEFAULT_MAX_EVERY_NTH_FRAME: u32 = 4;
 /// Clamps a requested viewport size to `[320x240, session_limits.viewport_max]`.
 ///
 /// Falls back to `RemoteBrowserViewport::default()` (1920x1080) if `viewport_max` is `None`.
-pub fn clamp_viewport(
-    width: u16,
-    height: u16,
-    limits: &RemoteBrowserSessionLimits,
-) -> (u16, u16) {
+pub fn clamp_viewport(width: u16, height: u16, limits: &RemoteBrowserSessionLimits) -> (u16, u16) {
     let max = limits.viewport_max.clone().unwrap_or_default();
     let max_w = max.width.max(MIN_VIEWPORT_WIDTH);
     let max_h = max.height.max(MIN_VIEWPORT_HEIGHT);
@@ -140,9 +136,7 @@ impl BoundedFrameQueue {
         let msg = self.queue.pop_front()?;
         if msg.is_droppable() {
             self.queued_frames = self.queued_frames.saturating_sub(1);
-            self.queued_frame_bytes = self
-                .queued_frame_bytes
-                .saturating_sub(msg.payload_bytes());
+            self.queued_frame_bytes = self.queued_frame_bytes.saturating_sub(msg.payload_bytes());
         }
         Some(msg)
     }
@@ -181,7 +175,10 @@ impl BoundedFrameQueue {
 
 impl Default for BoundedFrameQueue {
     fn default() -> Self {
-        Self::new(DEFAULT_MAX_BUFFERED_FRAMES, DEFAULT_MAX_BUFFERED_FRAME_BYTES)
+        Self::new(
+            DEFAULT_MAX_BUFFERED_FRAMES,
+            DEFAULT_MAX_BUFFERED_FRAME_BYTES,
+        )
     }
 }
 

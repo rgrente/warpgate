@@ -35,10 +35,9 @@ use warpgate_db_entities::{
 };
 use warpgate_protocol_http::HTTPProtocolServer;
 use warpgate_rbi::{
-    ChannelCdpPeer, ChannelCdpTransport, GuestFileTransferConnector,
-    LocalUdsFileTransferConnector, RbiClientManager, RbiError, RbiManagerConfig,
-    RbiSandboxInstance, RbiSandboxLauncher, RbiServerMessage, ResolvedEgressAuth, SessionMetadata,
-    SessionRevokeReason,
+    ChannelCdpPeer, ChannelCdpTransport, GuestFileTransferConnector, LocalUdsFileTransferConnector,
+    RbiClientManager, RbiError, RbiManagerConfig, RbiSandboxInstance, RbiSandboxLauncher,
+    RbiServerMessage, ResolvedEgressAuth, SessionMetadata, SessionRevokeReason,
 };
 use warpgate_rbi_broker::{
     GUEST_SAS_OUT_SUBDIR, GuestFileTransferConfig, prepare_guest_sas_dirs, serve_file_transfer_uds,
@@ -142,7 +141,15 @@ async fn setup_http_harness(
     let manager = Arc::new(RbiClientManager::with_launcher(rbi_cfg, launcher.clone()));
     let app = HTTPProtocolServer::build_app_with_rbi_manager(&services, Arc::clone(&manager)).await;
     let client = TestClient::new(app);
-    (dir, services, manager, launcher, guest_sas, client, shutdown_tx)
+    (
+        dir,
+        services,
+        manager,
+        launcher,
+        guest_sas,
+        client,
+        shutdown_tx,
+    )
 }
 
 async fn create_user_with_token(services: &Services, username: &str, token: &str) -> UserId {
@@ -250,7 +257,12 @@ async fn open_session_with_chooser(
     manager: &RbiClientManager,
     launcher: &TestLauncher,
     alice_id: UserId,
-) -> (UserSessionId, Uuid, ChannelCdpPeer, Arc<warpgate_rbi::RbiSession>) {
+) -> (
+    UserSessionId,
+    Uuid,
+    ChannelCdpPeer,
+    Arc<warpgate_rbi::RbiSession>,
+) {
     let resp = client
         .post("/@warpgate/api/web-rbi/sessions")
         .header("host", "warpgate.test")
@@ -345,9 +357,7 @@ async fn http_file_transfer_security_matrix_upload_download_cross_user_icap_and_
                     .write_all(b"ICAP/1.0 200 OK\r\nX-Infection-Found: Threat=Eicar-Test\r\n\r\n")
                     .await;
             } else {
-                let _ = s
-                    .write_all(b"ICAP/1.0 204 No Modifications\r\n\r\n")
-                    .await;
+                let _ = s.write_all(b"ICAP/1.0 204 No Modifications\r\n\r\n").await;
             }
         }
     });
@@ -466,7 +476,11 @@ async fn http_file_transfer_security_matrix_upload_download_cross_user_icap_and_
         .await;
     let status_mime = resp_mime.0.status();
     let body_mime = resp_mime.0.into_body().into_string().await.unwrap();
-    assert_eq!(status_mime, StatusCode::UNSUPPORTED_MEDIA_TYPE, "unexpected body: {body_mime}");
+    assert_eq!(
+        status_mime,
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+        "unexpected body: {body_mime}"
+    );
 
     // 3. Lying Content-Length (claims 10 bytes, sends 600 bytes) returns 413
     let resp_size = client
@@ -570,12 +584,18 @@ async fn http_file_transfer_security_matrix_upload_download_cross_user_icap_and_
         .await;
     dl_resp.assert_status(StatusCode::OK);
     let headers = dl_resp.0.headers().clone();
-    assert_eq!(headers.get(header::CONTENT_TYPE).unwrap(), "application/octet-stream");
+    assert_eq!(
+        headers.get(header::CONTENT_TYPE).unwrap(),
+        "application/octet-stream"
+    );
     assert_eq!(
         headers.get(header::CONTENT_DISPOSITION).unwrap(),
         &HeaderValue::from_static("attachment; filename=\"out.txt\"")
     );
-    assert_eq!(headers.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
+    assert_eq!(
+        headers.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+        "nosniff"
+    );
     assert_eq!(
         headers.get(header::CONTENT_SECURITY_POLICY).unwrap(),
         "default-src 'none'; sandbox"
@@ -594,9 +614,15 @@ async fn http_file_transfer_security_matrix_upload_download_cross_user_icap_and_
         .assert_status(StatusCode::NOT_FOUND);
 
     // 7. ICAP outage fails closed with 503
-    let (sid_down, req_down, _peer_down, _sess_down) =
-        open_session_with_chooser(&client, alice_tok, target_down, &manager, &launcher, alice_id)
-            .await;
+    let (sid_down, req_down, _peer_down, _sess_down) = open_session_with_chooser(
+        &client,
+        alice_tok,
+        target_down,
+        &manager,
+        &launcher,
+        alice_id,
+    )
+    .await;
     let resp_503 = client
         .post(format!(
             "/@warpgate/api/web-rbi/sessions/{sid_down}/transfers/upload?request_id={req_down}"
@@ -709,9 +735,8 @@ async fn http_file_transfer_csrf_and_non_control_plane_host_rejected() {
     .await;
     let cookie_id = create_cookie_session(&services, alice_id, "alice").await;
     let cookie_hdr = format!("warpgate-http-session={cookie_id}");
-    let upload_path = format!(
-        "/@warpgate/api/web-rbi/sessions/{sid}/transfers/upload?request_id={req_id}"
-    );
+    let upload_path =
+        format!("/@warpgate/api/web-rbi/sessions/{sid}/transfers/upload?request_id={req_id}");
 
     // Cross-site Origin + Sec-Fetch-Site with browser session cookie must fail closed (401).
     let resp_csrf = client
@@ -817,7 +842,10 @@ async fn http_file_transfer_inflight_revocation_wipes_sas_and_returns_404() {
     // Revoke session in flight and verify immediate staging wipe + HTTP 404 on upload & download.
     session.revoke(SessionRevokeReason::AdminRevoked).await;
     tokio::time::sleep(Duration::from_millis(80)).await;
-    assert!(!sas_dir.exists(), "SAS dir must be wiped immediately on revocation");
+    assert!(
+        !sas_dir.exists(),
+        "SAS dir must be wiped immediately on revocation"
+    );
 
     client
         .get(format!(

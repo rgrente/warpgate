@@ -141,8 +141,10 @@ impl EgressProxy {
     fn record_egress_blocked(&self, destination_host: &str, reason: EgressBlockReason) {
         emit_egress_blocked(&self.policy.session, destination_host, reason);
         let safe_host = sanitize_destination_host(destination_host);
-        self.policy
-            .notify_policy_event("egress_blocked", &format!("{safe_host} ({})", reason.as_str()));
+        self.policy.notify_policy_event(
+            "egress_blocked",
+            &format!("{safe_host} ({})", reason.as_str()),
+        );
     }
 
     fn record_egress_auth_failed(&self, destination_host: &str, reason: EgressAuthFailureReason) {
@@ -327,11 +329,8 @@ impl EgressProxy {
 
             // Terminate downstream TLS with an ephemeral leaf cert issued by the session CA.
             // Lock ALPN to `http/1.1` symmetrically when HTTP credential injection is active.
-            let server_config = ca.server_config_for_host(
-                &origin.host,
-                self.policy.tls.crypto_level,
-                force_http1,
-            )?;
+            let server_config =
+                ca.server_config_for_host(&origin.host, self.policy.tls.crypto_level, force_http1)?;
             let prefixed_client = PrefixedStream::new(client, Bytes::from(peeked.raw_bytes));
             let client_tls = tokio::time::timeout(
                 self.policy.tls_handshake_timeout,
@@ -410,23 +409,21 @@ impl EgressProxy {
             ));
         }
 
-        let origin_form_path = match validate_terminated_https_request(
-            &parsed,
-            &self.policy.target_origin,
-        ) {
-            Ok(path) => path,
-            Err((err, raw_host, status, reason)) => {
-                self.record_egress_blocked(&raw_host, reason);
-                let text = if status == 403 {
-                    "Forbidden"
-                } else {
-                    "Bad Request"
-                };
-                let _ = write_simple_response(&mut client_tls, status, text).await;
-                let _ = upstream_tls.shutdown().await;
-                return Err(err);
-            }
-        };
+        let origin_form_path =
+            match validate_terminated_https_request(&parsed, &self.policy.target_origin) {
+                Ok(path) => path,
+                Err((err, raw_host, status, reason)) => {
+                    self.record_egress_blocked(&raw_host, reason);
+                    let text = if status == 403 {
+                        "Forbidden"
+                    } else {
+                        "Bad Request"
+                    };
+                    let _ = write_simple_response(&mut client_tls, status, text).await;
+                    let _ = upstream_tls.shutdown().await;
+                    return Err(err);
+                }
+            };
 
         let framing = match determine_request_framing(&parsed.headers) {
             Ok(framing) => framing,
@@ -1038,7 +1035,8 @@ async fn write_simple_response<W: AsyncWrite + Unpin>(
     status: u16,
     reason: &str,
 ) -> std::io::Result<()> {
-    let resp = format!("HTTP/1.1 {status} {reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+    let resp =
+        format!("HTTP/1.1 {status} {reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
     writer.write_all(resp.as_bytes()).await?;
     writer.flush().await?;
     let _ = writer.shutdown().await;
@@ -1144,8 +1142,12 @@ fn parse_http_request(head_bytes: &[u8]) -> Result<ParsedRequest, EgressProxyErr
         .path
         .ok_or_else(|| EgressProxyError::InvalidRequest("missing request target".to_owned()))?
         .to_owned();
-    if method.bytes().any(|b| b == b'\r' || b == b'\n' || b == b'\0')
-        || target.bytes().any(|b| b == b'\r' || b == b'\n' || b == b'\0')
+    if method
+        .bytes()
+        .any(|b| b == b'\r' || b == b'\n' || b == b'\0')
+        || target
+            .bytes()
+            .any(|b| b == b'\r' || b == b'\n' || b == b'\0')
     {
         return Err(EgressProxyError::InvalidRequest(
             "control byte detected in request line".to_owned(),
@@ -1240,9 +1242,8 @@ fn extract_http_origin_and_path(
                 EgressBlockReason::InvalidRequest,
             ));
         };
-        let origin = NormalizedOrigin::from_http_host_header(host_val).map_err(|e| {
-            (e, host_val.to_owned(), EgressBlockReason::InvalidRequest)
-        })?;
+        let origin = NormalizedOrigin::from_http_host_header(host_val)
+            .map_err(|e| (e, host_val.to_owned(), EgressBlockReason::InvalidRequest))?;
         Ok((origin, req.target.clone()))
     } else if req.target.contains("://") {
         let url = Url::parse(&req.target).map_err(|e| {
@@ -1253,13 +1254,8 @@ fn extract_http_origin_and_path(
             )
         })?;
 
-        let origin = NormalizedOrigin::from_url(&url, &req.target).map_err(|e| {
-            (
-                e,
-                req.target.clone(),
-                EgressBlockReason::OriginNotAllowed,
-            )
-        })?;
+        let origin = NormalizedOrigin::from_url(&url, &req.target)
+            .map_err(|e| (e, req.target.clone(), EgressBlockReason::OriginNotAllowed))?;
 
         // Plain HTTP proxy requests must use http:// (https:// requires CONNECT).
         if origin.scheme != OriginScheme::Http {
@@ -1272,9 +1268,8 @@ fn extract_http_origin_and_path(
 
         // Verify Host header (if present) matches the absolute-form URL origin.
         if let Some(host_val) = first_host {
-            let host_origin = NormalizedOrigin::from_http_host_header(host_val).map_err(|e| {
-                (e, origin.host.clone(), EgressBlockReason::InvalidRequest)
-            })?;
+            let host_origin = NormalizedOrigin::from_http_host_header(host_val)
+                .map_err(|e| (e, origin.host.clone(), EgressBlockReason::InvalidRequest))?;
             if host_origin != origin {
                 return Err((
                     EgressProxyError::InvalidRequest(
@@ -1551,7 +1546,9 @@ fn serialize_terminated_https_request(
     out
 }
 
-fn determine_request_framing(headers: &[(String, String)]) -> Result<BodyFraming, EgressProxyError> {
+fn determine_request_framing(
+    headers: &[(String, String)],
+) -> Result<BodyFraming, EgressProxyError> {
     let mut content_length: Option<u64> = None;
     let mut is_chunked = false;
 
@@ -1621,8 +1618,7 @@ fn collect_connection_nominated_headers(headers: &[(String, String)]) -> HashSet
 
 fn is_hop_by_hop_header(name: &str, nominated: &HashSet<String>) -> bool {
     // Never strip framing headers even if nominated via `Connection`.
-    if name.eq_ignore_ascii_case("content-length")
-        || name.eq_ignore_ascii_case("transfer-encoding")
+    if name.eq_ignore_ascii_case("content-length") || name.eq_ignore_ascii_case("transfer-encoding")
     {
         return false;
     }
@@ -1668,7 +1664,9 @@ fn serialize_upstream_http_request(
     out
 }
 
-fn parse_upstream_http_response(resp_head_bytes: &[u8]) -> Result<ParsedResponse, EgressProxyError> {
+fn parse_upstream_http_response(
+    resp_head_bytes: &[u8],
+) -> Result<ParsedResponse, EgressProxyError> {
     let mut raw_headers = [httparse::EMPTY_HEADER; MAX_HTTP_HEADERS];
     let mut resp = httparse::Response::new(&mut raw_headers);
 
@@ -1782,7 +1780,8 @@ async fn forward_fixed_body<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     writer: &mut W,
     total_len: u64,
 ) -> Result<(), EgressProxyError> {
-    let from_leftover = usize::try_from(total_len).map_or(leftover.len(), |n| n.min(leftover.len()));
+    let from_leftover =
+        usize::try_from(total_len).map_or(leftover.len(), |n| n.min(leftover.len()));
     if let Some(prefix) = leftover.get(..from_leftover)
         && !prefix.is_empty()
     {
@@ -1819,8 +1818,9 @@ async fn forward_chunked_body_with_trailer_policy<R: AsyncRead + Unpin, W: Async
     loop {
         let line = read_crlf_line(reader, &mut buf, MAX_CHUNK_LINE_BYTES).await?;
 
-        let line_str = std::str::from_utf8(&line)
-            .map_err(|_| EgressProxyError::InvalidRequest("non-UTF-8 chunk size line".to_owned()))?;
+        let line_str = std::str::from_utf8(&line).map_err(|_| {
+            EgressProxyError::InvalidRequest("non-UTF-8 chunk size line".to_owned())
+        })?;
         let trimmed = line_str.strip_suffix("\r\n").ok_or_else(|| {
             EgressProxyError::InvalidRequest("chunk size line missing CRLF".to_owned())
         })?;
@@ -1839,9 +1839,8 @@ async fn forward_chunked_body_with_trailer_policy<R: AsyncRead + Unpin, W: Async
                 "invalid hex chunk size".to_owned(),
             ));
         }
-        let chunk_size = usize::from_str_radix(hex_size, 16).map_err(|_| {
-            EgressProxyError::InvalidRequest("invalid hex chunk size".to_owned())
-        })?;
+        let chunk_size = usize::from_str_radix(hex_size, 16)
+            .map_err(|_| EgressProxyError::InvalidRequest("invalid hex chunk size".to_owned()))?;
 
         // Canonically re-serialize the validated chunk size (dropping any chunk extensions) so
         // downstream chunk-extension quirks can never desynchronize upstream parsers.

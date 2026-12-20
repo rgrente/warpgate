@@ -34,8 +34,7 @@ use warpgate_core::auth::{submit_credential, unless_refused};
 use warpgate_core::authorization::AuthorizationProofSource;
 use warpgate_core::recordings::{DesktopRecorder, DesktopRecordingMetadata};
 use warpgate_core::{
-    AdmittedTarget, AuthorizedIdentity, Services, TargetAuthorizationDecision,
-    WarpgateServerHandle,
+    AdmittedTarget, AuthorizedIdentity, Services, TargetAuthorizationDecision, WarpgateServerHandle,
 };
 use warpgate_desktop_ui::AuthPrompt;
 

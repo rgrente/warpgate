@@ -45,8 +45,7 @@ fn limits_its_own_body(method: &Method, path: &str) -> bool {
             .iter()
             .any(|(route_method, route)| route_method == method && *route == path),
         None => {
-            method == Method::POST
-                && (path == gitops_webhook::PATH || is_web_rbi_upload_path(path))
+            method == Method::POST && (path == gitops_webhook::PATH || is_web_rbi_upload_path(path))
         }
     }
 }
@@ -102,7 +101,8 @@ mod tests {
     #[tokio::test]
     async fn leaves_the_body_of_a_self_limited_route_unread() {
         let body = vec![0u8; BODY_LIMIT + 1];
-        let rbi_upload = "/@warpgate/api/web-rbi/sessions/11111111-1111-4111-8111-111111111111/transfers/upload";
+        let rbi_upload =
+            "/@warpgate/api/web-rbi/sessions/11111111-1111-4111-8111-111111111111/transfers/upload";
         for (method, path) in [
             (Method::POST, "/@warpgate/api/gitops/webhook"),
             (Method::POST, rbi_upload),
@@ -120,7 +120,10 @@ mod tests {
         for (method, path) in [
             (Method::PUT, "/@warpgate/api/gitops/webhook"),
             (Method::PUT, rbi_upload),
-            (Method::POST, "/@warpgate/api/web-rbi/sessions/not-a-uuid/transfers/upload"),
+            (
+                Method::POST,
+                "/@warpgate/api/web-rbi/sessions/not-a-uuid/transfers/upload",
+            ),
             (Method::POST, "/@warpgate/admin/api/parameters/logo"),
         ] {
             let resp = client()

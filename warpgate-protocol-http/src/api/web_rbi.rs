@@ -108,7 +108,10 @@ fn extract_multipart_boundary(content_type: &str) -> Option<String> {
             && k.trim().eq_ignore_ascii_case("boundary")
         {
             let val = v.trim().trim_matches('"');
-            if !val.is_empty() && val.len() <= 128 && val.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+            if !val.is_empty()
+                && val.len() <= 128
+                && val.bytes().all(|b| (0x21..=0x7e).contains(&b))
+            {
                 return Some(val.to_owned());
             }
         }
@@ -169,9 +172,15 @@ where
                 Poll::Pending => return Poll::Pending,
             }
         }
-        let avail = &self.buffered[self.offset..];
+        let Some(avail) = self.buffered.get(self.offset..) else {
+            self.buffered.clear();
+            self.offset = 0;
+            return Poll::Ready(Ok(()));
+        };
         let n = avail.len().min(buf.remaining());
-        buf.put_slice(&avail[..n]);
+        if let Some(chunk) = avail.get(..n) {
+            buf.put_slice(chunk);
+        }
         self.offset += n;
         if self.offset >= self.buffered.len() {
             self.buffered.clear();
@@ -232,10 +241,13 @@ where
                 }
                 continue;
             }
-            if &buf[after_start..after_start + 2] == b"--" {
+            let Some(line_end) = buf.get(after_start..after_start + 2) else {
+                return Err("truncated multipart boundary".to_owned());
+            };
+            if line_end == b"--" {
                 return Err("multipart body contained no file part".to_owned());
             }
-            if &buf[after_start..after_start + 2] != b"\r\n" {
+            if line_end != b"\r\n" {
                 return Err("malformed multipart boundary line ending".to_owned());
             }
             buf.drain(..after_start + 2);
@@ -262,7 +274,10 @@ where
         }
     };
 
-    let header_text = std::str::from_utf8(&buf[..header_end])
+    let header_bytes = buf
+        .get(..header_end)
+        .ok_or_else(|| "truncated multipart part headers".to_owned())?;
+    let header_text = std::str::from_utf8(header_bytes)
         .map_err(|_| "invalid UTF-8 in multipart headers".to_owned())?;
     let mut filename = None;
     for line in header_text.split("\r\n") {
@@ -305,7 +320,9 @@ where
             if let Some(pos) = self.tail.windows(delim_len).position(|w| w == self.delim) {
                 if pos > 0 {
                     let take = pos.min(buf.remaining());
-                    buf.put_slice(&self.tail[..take]);
+                    if let Some(chunk) = self.tail.get(..take) {
+                        buf.put_slice(chunk);
+                    }
                     self.tail.drain(..take);
                     return Poll::Ready(Ok(()));
                 }
@@ -318,7 +335,9 @@ where
             let safe_len = self.tail.len().saturating_sub(delim_len);
             if safe_len > 0 {
                 let take = safe_len.min(buf.remaining());
-                buf.put_slice(&self.tail[..take]);
+                if let Some(chunk) = self.tail.get(..take) {
+                    buf.put_slice(chunk);
+                }
                 self.tail.drain(..take);
                 return Poll::Ready(Ok(()));
             }
@@ -373,7 +392,9 @@ fn map_upload_error(err: FileUploadError) -> Response {
         FileUploadError::GuestUnavailable(msg) => json_response(
             StatusCode::SERVICE_UNAVAILABLE,
             &FileTransferErrorJson {
-                reason: FileTransferBlockReason::GuestTransferFailed.as_str().to_owned(),
+                reason: FileTransferBlockReason::GuestTransferFailed
+                    .as_str()
+                    .to_owned(),
                 message: msg,
                 sha256: None,
                 detected_mime: None,
@@ -462,7 +483,9 @@ pub async fn api_upload_file_transfer(
 
         let result = if let Some(boundary) = extract_multipart_boundary(content_type) {
             match open_multipart_file_part(byte_stream, &boundary).await {
-                Ok((filename, reader)) => ft_handle.handle_upload(request_id, &filename, reader).await,
+                Ok((filename, reader)) => {
+                    ft_handle.handle_upload(request_id, &filename, reader).await
+                }
                 Err(msg) => Err(FileUploadError::InvalidRequest(msg)),
             }
         } else {
@@ -539,7 +562,10 @@ pub async fn api_download_file_transfer(
             .header(header::CONTENT_TYPE, "application/octet-stream")
             .header(header::CONTENT_LENGTH, size_bytes.to_string())
             .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-            .header(header::CONTENT_SECURITY_POLICY, "default-src 'none'; sandbox")
+            .header(
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; sandbox",
+            )
             .header(header::CACHE_CONTROL, "no-store");
         if let Ok(hv) = HeaderValue::from_str(&disposition) {
             builder = builder.header(header::CONTENT_DISPOSITION, hv);

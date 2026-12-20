@@ -18,8 +18,8 @@ use warpgate_common::{
 use warpgate_core::WarpgateServerHandle;
 use warpgate_db_entities::Target::TargetKind;
 use warpgate_rbi_broker::{
-    AsyncByteStream, BrokerError, GuestFileTransferRequest, GuestFileTransferResponse,
-    read_frame, write_frame,
+    AsyncByteStream, BrokerError, GuestFileTransferRequest, GuestFileTransferResponse, read_frame,
+    write_frame,
 };
 use warpgate_web_clients_common::{ManagedSession, WebSession};
 
@@ -111,7 +111,10 @@ impl RemoteQuicFileTransferConnector {
 #[async_trait]
 impl GuestFileTransferConnector for RemoteQuicFileTransferConnector {
     async fn open(&self) -> Result<Box<dyn AsyncByteStream>, BrokerError> {
-        let stream = self.client.open_file_transfer_stream(self.session_id).await?;
+        let stream = self
+            .client
+            .open_file_transfer_stream(self.session_id)
+            .await?;
         Ok(Box::new(stream))
     }
 }
@@ -371,7 +374,9 @@ impl RbiFileTransferHandle {
             self.session
                 .push(RbiServerMessage::FileTransferError {
                     channel: TransferChannel::Download,
-                    reason: FileTransferBlockReason::SizeLimitExceeded.as_str().to_owned(),
+                    reason: FileTransferBlockReason::SizeLimitExceeded
+                        .as_str()
+                        .to_owned(),
                     filename: Some(filename),
                 })
                 .await;
@@ -436,7 +441,12 @@ impl RbiFileTransferHandle {
 
         let verified = match self
             .sas
-            .inspect_stream(FileTransferDirection::Upload, raw_filename, reader, &self.cancel)
+            .inspect_stream(
+                FileTransferDirection::Upload,
+                raw_filename,
+                reader,
+                &self.cancel,
+            )
             .await
         {
             Ok(v) => v,
@@ -874,7 +884,9 @@ impl RbiSession {
 
     /// Binds the session's controlled file-transfer coordinator.
     pub async fn bind_file_transfer(&self, handle: Arc<RbiFileTransferHandle>) {
-        let _ = self.sas_session_dir.set(handle.sas().session_dir().to_path_buf());
+        let _ = self
+            .sas_session_dir
+            .set(handle.sas().session_dir().to_path_buf());
         *self.file_transfer.lock().await = Some(handle);
     }
 
@@ -1138,8 +1150,7 @@ mod tests {
         }
 
         fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-            self.0
-                .insert(field.name().to_owned(), format!("{value:?}"));
+            self.0.insert(field.name().to_owned(), format!("{value:?}"));
         }
     }
 

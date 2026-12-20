@@ -82,7 +82,8 @@ impl ServerSession {
             .await
             .map_err(|error| anyhow::anyhow!(error))?;
 
-        let mut authorized_targets = ssh_menu_candidates(ssh_targets, Some(&authorized_ids), username);
+        let mut authorized_targets =
+            ssh_menu_candidates(ssh_targets, Some(&authorized_ids), username);
 
         authorized_targets.sort_by(|(left, _), (right, _)| left.name.cmp(&right.name));
 

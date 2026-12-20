@@ -343,7 +343,9 @@ pub enum AuthzenClientError {
 pub enum AuthorizationConfigError {
     #[error("`authorization.mode: external` requires an `authorization.authzen` block")]
     MissingAuthzenConfig,
-    #[error("`authorization.authzen.bearer_token` is required and must be non-empty in `mode: external`")]
+    #[error(
+        "`authorization.authzen.bearer_token` is required and must be non-empty in `mode: external`"
+    )]
     MissingBearerToken,
     #[error("invalid `authorization.authzen.bearer_token` for the configured `auth_scheme`")]
     InvalidBearerToken,
@@ -631,7 +633,9 @@ where
         let name_str = raw_name.as_ref();
         if name_str.is_empty()
             || name_str.trim() != name_str
-            || name_str.chars().any(|c| c.is_whitespace() || c.is_control())
+            || name_str
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
         {
             return Err(AuthzenClientError::InvalidCustomHeader(format!(
                 "invalid header name {name_str:?}"

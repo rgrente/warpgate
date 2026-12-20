@@ -116,11 +116,10 @@ impl SessionTlsCa {
         let cert_chain = vec![leaf_cert.der().clone().into_owned(), self.ca_cert_der()];
         let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
 
-        let mut server_config =
-            ServerConfig::builder_with_provider(crypto_level.crypto_provider())
-                .with_protocol_versions(crypto_level.protocol_versions())?
-                .with_no_client_auth()
-                .with_single_cert(cert_chain, key_der)?;
+        let mut server_config = ServerConfig::builder_with_provider(crypto_level.crypto_provider())
+            .with_protocol_versions(crypto_level.protocol_versions())?
+            .with_no_client_auth()
+            .with_single_cert(cert_chain, key_der)?;
         if force_http1 {
             server_config.alpn_protocols = vec![b"http/1.1".to_vec()];
         }

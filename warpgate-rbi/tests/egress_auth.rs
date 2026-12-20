@@ -187,7 +187,11 @@ impl TestPki {
         }
     }
 
-    fn server_config(&self, client_ca: Option<CertificateDer<'static>>, require_client: bool) -> Arc<ServerConfig> {
+    fn server_config(
+        &self,
+        client_ca: Option<CertificateDer<'static>>,
+        require_client: bool,
+    ) -> Arc<ServerConfig> {
         let provider = TlsCryptoLevel::Normal.crypto_provider();
         let builder = ServerConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(TlsCryptoLevel::Normal.protocol_versions())
@@ -225,7 +229,10 @@ impl TestPki {
         Arc::new(cfg)
     }
 
-    fn client_config_trusting_ca(ca_der: CertificateDer<'static>, offer_h2: bool) -> Arc<ClientConfig> {
+    fn client_config_trusting_ca(
+        ca_der: CertificateDer<'static>,
+        offer_h2: bool,
+    ) -> Arc<ClientConfig> {
         let mut roots = RootCertStore::empty();
         roots.add(ca_der).unwrap();
         let provider = TlsCryptoLevel::Normal.crypto_provider();
@@ -288,7 +295,9 @@ async fn spawn_capturing_https_server(
                             buf.extend_from_slice(&tmp[..n]);
                             let text = String::from_utf8_lossy(&buf);
                             if text.contains("\r\n\r\n") {
-                                if text.to_ascii_lowercase().contains("transfer-encoding: chunked")
+                                if text
+                                    .to_ascii_lowercase()
+                                    .contains("transfer-encoding: chunked")
                                 {
                                     if text.contains("\r\n0\r\n") && text.ends_with("\r\n\r\n") {
                                         break;
@@ -341,8 +350,7 @@ struct FieldVisitor<'a>(&'a mut HashMap<String, String>);
 
 impl Visit for FieldVisitor<'_> {
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        self.0
-            .insert(field.name().to_owned(), format!("{value:?}"));
+        self.0.insert(field.name().to_owned(), format!("{value:?}"));
     }
 
     fn record_str(&mut self, field: &Field, value: &str) {
@@ -361,7 +369,10 @@ impl<S: tracing::Subscriber> Layer<S> for AuditCaptureLayer {
         }
         let mut fields = HashMap::new();
         event.record(&mut FieldVisitor(&mut fields));
-        self.events.lock().unwrap().push(AuditEventRecord { fields });
+        self.events
+            .lock()
+            .unwrap()
+            .push(AuditEventRecord { fields });
     }
 }
 
@@ -378,9 +389,8 @@ async fn send_over_connect_tls(
     let (mut client, server) = tokio::io::duplex(65_536);
     let proxy_task = tokio::spawn(async move { proxy.handle_stream(server).await });
 
-    let connect_req = format!(
-        "CONNECT {connect_authority} HTTP/1.1\r\nHost: {connect_authority}\r\n\r\n"
-    );
+    let connect_req =
+        format!("CONNECT {connect_authority} HTTP/1.1\r\nHost: {connect_authority}\r\n\r\n");
     client
         .write_all(connect_req.as_bytes())
         .await
@@ -675,7 +685,10 @@ async fn mtls_standalone_combined_with_http_and_handshake_failure_audit() {
         let reqs = observed.lock().unwrap();
         assert_eq!(reqs.len(), 1);
         assert_eq!(reqs[0].peer_cert_count, 1);
-        assert_eq!(reqs[0].peer_leaf_der.as_deref(), Some(client_pki.leaf_der.as_ref()));
+        assert_eq!(
+            reqs[0].peer_leaf_der.as_deref(),
+            Some(client_pki.leaf_der.as_ref())
+        );
         assert!(!reqs[0].raw.to_ascii_lowercase().contains("authorization:"));
     }
 
@@ -725,8 +738,15 @@ async fn mtls_standalone_combined_with_http_and_handshake_failure_audit() {
     {
         let reqs = observed.lock().unwrap();
         assert_eq!(reqs.len(), 1);
-        assert_eq!(reqs[0].peer_leaf_der.as_deref(), Some(client_pki.leaf_der.as_ref()));
-        assert!(reqs[0].raw.contains("authorization: Bearer combo-bearer-secret"));
+        assert_eq!(
+            reqs[0].peer_leaf_der.as_deref(),
+            Some(client_pki.leaf_der.as_ref())
+        );
+        assert!(
+            reqs[0]
+                .raw
+                .contains("authorization: Bearer combo-bearer-secret")
+        );
     }
 
     // 2c. Upstream mTLS rejection (client cert signed by untrusted CA) fails closed + emits audit.
@@ -756,9 +776,8 @@ async fn mtls_standalone_combined_with_http_and_handshake_failure_audit() {
     let policy_bad = EgressPolicy::from_target_options(&bad_mtls_opts, test_session())
         .unwrap()
         .with_resolved_auth(resolved_bad);
-    let proxy_bad = Arc::new(
-        EgressProxy::with_resolver_and_connector(policy_bad, dns, connector).unwrap(),
-    );
+    let proxy_bad =
+        Arc::new(EgressProxy::with_resolver_and_connector(policy_bad, dns, connector).unwrap());
     let ca_der_bad = proxy_bad.session_ca().unwrap().ca_cert_der();
 
     let res = send_over_connect_tls(
@@ -891,9 +910,7 @@ async fn websocket_101_upgrade_injects_credentials_and_non_101_closes() {
     let policy = EgressPolicy::from_target_options(&options, test_session())
         .unwrap()
         .with_resolved_auth(resolved);
-    let proxy = Arc::new(
-        EgressProxy::with_resolver_and_connector(policy, dns, connector).unwrap(),
-    );
+    let proxy = Arc::new(EgressProxy::with_resolver_and_connector(policy, dns, connector).unwrap());
     let ca_der = proxy.session_ca().unwrap().ca_cert_der();
 
     // 3a. Validated WebSocket 101 Upgrade + bidirectional tunnel echo
@@ -908,7 +925,10 @@ async fn websocket_101_upgrade_injects_credentials_and_non_101_closes() {
     let mut established = [0u8; 39];
     client.read_exact(&mut established).await.unwrap();
     let mut tls = TlsConnector::from(TestPki::client_config_trusting_ca(ca_der.clone(), true))
-        .connect(ServerName::try_from("ws.corp.example".to_owned()).unwrap(), client)
+        .connect(
+            ServerName::try_from("ws.corp.example".to_owned()).unwrap(),
+            client,
+        )
         .await
         .unwrap();
 
@@ -1042,9 +1062,8 @@ async fn upstream_tls_verify_true_rejects_untrusted_cert_and_accepts_custom_ca()
     let policy_ok = EgressPolicy::from_target_options(&trusted_opts, test_session())
         .unwrap()
         .with_resolved_auth(resolved_ok);
-    let proxy_ok = Arc::new(
-        EgressProxy::with_resolver_and_connector(policy_ok, dns, connector).unwrap(),
-    );
+    let proxy_ok =
+        Arc::new(EgressProxy::with_resolver_and_connector(policy_ok, dns, connector).unwrap());
     let ca_der_ok = proxy_ok.session_ca().unwrap().ca_cert_der();
 
     let (resp, _, _) = send_over_connect_tls(
@@ -1059,9 +1078,11 @@ async fn upstream_tls_verify_true_rejects_untrusted_cert_and_accepts_custom_ca()
     .unwrap();
     assert!(resp.ends_with(b"ok"));
     assert_eq!(observed.lock().unwrap().len(), 1);
-    assert!(observed.lock().unwrap()[0]
-        .raw
-        .contains("authorization: Bearer must-not-leak-to-mitm"));
+    assert!(
+        observed.lock().unwrap()[0]
+            .raw
+            .contains("authorization: Bearer must-not-leak-to-mitm")
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1192,9 +1213,7 @@ async fn zero_credential_and_mtls_leak_to_idp_cdn_subdomain_and_cross_origin_red
         );
     }
 
-    let proxy = Arc::new(
-        EgressProxy::with_resolver_and_connector(policy, dns, connector).unwrap(),
-    );
+    let proxy = Arc::new(EgressProxy::with_resolver_and_connector(policy, dns, connector).unwrap());
     let session_ca_der = proxy.session_ca().unwrap().ca_cert_der();
 
     // 1. Request to target_origin receives both mTLS and Bearer, and gets 302 redirect.
@@ -1211,17 +1230,43 @@ async fn zero_credential_and_mtls_leak_to_idp_cdn_subdomain_and_cross_origin_red
     assert!(String::from_utf8_lossy(&resp).contains("302 Found"));
     assert_eq!(target_obs.lock().unwrap().len(), 1);
     assert_eq!(target_obs.lock().unwrap()[0].peer_cert_count, 1);
-    assert!(target_obs.lock().unwrap()[0]
-        .raw
-        .contains("top-secret-target-only"));
+    assert!(
+        target_obs.lock().unwrap()[0]
+            .raw
+            .contains("top-secret-target-only")
+    );
 
     // 2. Requests to IdP, CDN, wildcard subdomain, and 302 redirect destination remain
     //    end-to-end TLS pass-through with ZERO injected headers and ZERO client cert!
     for (authority, host, pki, obs, expected_body) in [
-        ("idp.example.com:443", "idp.example.com", &idp_pki, &idp_obs, b"idp".as_slice()),
-        ("cdn.example.com:443", "cdn.example.com", &cdn_pki, &cdn_obs, b"cdn".as_slice()),
-        ("api.corp.example:8443", "api.corp.example", &sub_pki, &sub_obs, b"sub".as_slice()),
-        ("other.example.com:443", "other.example.com", &redir_pki, &redir_obs, b"redir".as_slice()),
+        (
+            "idp.example.com:443",
+            "idp.example.com",
+            &idp_pki,
+            &idp_obs,
+            b"idp".as_slice(),
+        ),
+        (
+            "cdn.example.com:443",
+            "cdn.example.com",
+            &cdn_pki,
+            &cdn_obs,
+            b"cdn".as_slice(),
+        ),
+        (
+            "api.corp.example:8443",
+            "api.corp.example",
+            &sub_pki,
+            &sub_obs,
+            b"sub".as_slice(),
+        ),
+        (
+            "other.example.com:443",
+            "other.example.com",
+            &redir_pki,
+            &redir_obs,
+            b"redir".as_slice(),
+        ),
     ] {
         let req = format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
         let (resp, _, peer_certs) = send_over_connect_tls(
@@ -1307,9 +1352,7 @@ async fn guest_collision_stripping_and_anti_smuggling_guards() {
     let policy = EgressPolicy::from_target_options(&options, test_session())
         .unwrap()
         .with_resolved_auth(resolved);
-    let proxy = Arc::new(
-        EgressProxy::with_resolver_and_connector(policy, dns, connector).unwrap(),
-    );
+    let proxy = Arc::new(EgressProxy::with_resolver_and_connector(policy, dns, connector).unwrap());
     let ca_der = proxy.session_ca().unwrap().ca_cert_der();
 
     // 6a. Guest-supplied colliding headers + `Connection: authorization, x-api-key` stripping attack
@@ -1377,9 +1420,11 @@ async fn guest_collision_stripping_and_anti_smuggling_guards() {
     .await
     .unwrap();
     assert!(resp.ends_with(b"ok"));
-    assert!(observed.lock().unwrap()[0]
-        .raw
-        .starts_with("GET /api/v1?x=1 HTTP/1.1\r\n"));
+    assert!(
+        observed.lock().unwrap()[0]
+            .raw
+            .starts_with("GET /api/v1?x=1 HTTP/1.1\r\n")
+    );
 
     // 6d. Attack payloads that MUST return 400 or 403 and NEVER reach upstream:
     let attacks: &[(&str, &[u8], &str)] = &[
@@ -1586,9 +1631,7 @@ impl RbiSandboxLauncher for CountingLauncher {
     ) -> Result<RbiSandboxInstance, RbiError> {
         self.launches.fetch_add(1, Ordering::SeqCst);
         let (transport, _peer) = ChannelCdpTransport::pair(16);
-        Ok(RbiSandboxInstance::new(transport, || {
-            Box::pin(async {})
-        }))
+        Ok(RbiSandboxInstance::new(transport, || Box::pin(async {})))
     }
 }
 

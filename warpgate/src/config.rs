@@ -87,7 +87,9 @@ fn validate_raw_authorization_yaml(store: &yaml_serde::Value) -> Result<()> {
     if let Some(mode) = authz.get("mode").and_then(Value::as_str)
         && mode == "hybrid"
     {
-        bail!("authorization.mode: hybrid has been removed; configure either \"local\" or \"external\"");
+        bail!(
+            "authorization.mode: hybrid has been removed; configure either \"local\" or \"external\""
+        );
     }
     if let Some(authzen) = authz.get("authzen").and_then(Value::as_mapping)
         && (authzen.contains_key("model_id") || authzen.contains_key("model_id_header"))
@@ -428,8 +430,7 @@ sso_providers:
         let err = load_config(&params, false).unwrap_err();
         let chain = format!("{err:#}");
         assert!(
-            chain.contains("Invalid `rbi` configuration")
-                && chain.contains("icap:// or icaps://"),
+            chain.contains("Invalid `rbi` configuration") && chain.contains("icap:// or icaps://"),
             "unexpected error chain: {chain}"
         );
 
@@ -442,8 +443,7 @@ sso_providers:
         let err = load_config(&params, false).unwrap_err();
         let chain = format!("{err:#}");
         assert!(
-            chain.contains("Invalid `rbi` configuration")
-                && chain.contains("max_total_sessions"),
+            chain.contains("Invalid `rbi` configuration") && chain.contains("max_total_sessions"),
             "unexpected error chain: {chain}"
         );
 

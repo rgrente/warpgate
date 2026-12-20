@@ -29,8 +29,7 @@ pub const VSOCK_POLL_MAX_ATTEMPTS: usize = 200;
 pub const VSOCK_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Default placeholder immutable image digest used when no operator digest is configured.
-pub const DEFAULT_IMAGE_REF_PLACEHOLDER: &str =
-    "ghcr.io/warp-tech/warpgate-rbi-guest@sha256:0000000000000000000000000000000000000000000000000000000000000000";
+pub const DEFAULT_IMAGE_REF_PLACEHOLDER: &str = "ghcr.io/warp-tech/warpgate-rbi-guest@sha256:0000000000000000000000000000000000000000000000000000000000000000";
 
 /// Returns the expected host Kata hybrid vsock UDS path for `container_id`.
 pub fn kata_hvsock_path(container_id: &str) -> PathBuf {
@@ -223,7 +222,10 @@ impl CtrKataRuntime {
     ///
     /// Returns an explicit error if `kata.hvsock` does not materialize before the timeout so
     /// `spawn` fails closed and cleans up.
-    pub async fn resolve_vsock_uds_path(&self, spec: &RuntimeSpawnSpec) -> Result<PathBuf, BrokerError> {
+    pub async fn resolve_vsock_uds_path(
+        &self,
+        spec: &RuntimeSpawnSpec,
+    ) -> Result<PathBuf, BrokerError> {
         self.resolve_vsock_uds_path_in_root(
             Path::new(KATA_VM_RUN_ROOT),
             spec,
@@ -435,7 +437,9 @@ impl ContainerRuntime for CtrKataRuntime {
         let container_id = container_id_for_session(session_id);
 
         // Best-effort SIGKILL and task removal; container may already be stopped or absent.
-        let _ = self.run_ctr(&self.build_task_kill_args(&container_id)).await;
+        let _ = self
+            .run_ctr(&self.build_task_kill_args(&container_id))
+            .await;
         let _ = self.run_ctr(&self.build_task_rm_args(&container_id)).await;
 
         if let Err(err) = self
@@ -629,11 +633,14 @@ fn extract_qemu_guest_cid_from_cmdline(cmdline: &[u8], target_name: &str) -> Opt
         .filter_map(|s| std::str::from_utf8(s).ok())
         .collect();
     let matches_name = args.windows(2).any(|w| {
-        w[0] == "-name"
-            && (w[1] == target_name
-                || w[1]
-                    .strip_prefix(target_name)
-                    .is_some_and(|rest| rest.starts_with(',')))
+        matches!(
+            w,
+            ["-name", name]
+                if *name == target_name
+                    || name
+                        .strip_prefix(target_name)
+                        .is_some_and(|rest| rest.starts_with(','))
+        )
     });
     if !matches_name {
         return None;

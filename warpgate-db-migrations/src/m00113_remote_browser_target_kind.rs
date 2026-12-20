@@ -13,11 +13,7 @@ impl MigrationTrait for Migration {
                 .alter_table(
                     Table::alter()
                         .table(Alias::new("targets"))
-                        .modify_column(
-                            ColumnDef::new(Alias::new("kind"))
-                                .string_len(32)
-                                .not_null(),
-                        )
+                        .modify_column(ColumnDef::new(Alias::new("kind")).string_len(32).not_null())
                         .to_owned(),
                 )
                 .await?;
@@ -32,11 +28,7 @@ impl MigrationTrait for Migration {
                 .alter_table(
                     Table::alter()
                         .table(Alias::new("targets"))
-                        .modify_column(
-                            ColumnDef::new(Alias::new("kind"))
-                                .string_len(16)
-                                .not_null(),
-                        )
+                        .modify_column(ColumnDef::new(Alias::new("kind")).string_len(16).not_null())
                         .to_owned(),
                 )
                 .await?;

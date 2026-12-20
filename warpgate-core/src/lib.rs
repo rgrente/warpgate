@@ -3,8 +3,8 @@
 pub mod analytics;
 pub mod approvals;
 pub mod auth;
-pub mod authorization;
 mod auth_state_store;
+pub mod authorization;
 pub mod cluster;
 mod config_providers;
 pub mod consts;

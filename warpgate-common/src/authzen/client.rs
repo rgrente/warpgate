@@ -9,8 +9,8 @@ use uuid::Uuid;
 use super::types::{
     AuthorizationDecisionService, AuthzenBatchEvaluationsRequest, AuthzenClientError,
     AuthzenDecisionRequest, AuthzenResourceSearchRequest, AuthzenTargetResource, AuthzenTimeouts,
-    protocol_name, validate_auth_token, validate_custom_headers,
-    validate_resource_search_endpoint, validate_search,
+    protocol_name, validate_auth_token, validate_custom_headers, validate_resource_search_endpoint,
+    validate_search,
 };
 use crate::config::AuthzenAuthScheme;
 

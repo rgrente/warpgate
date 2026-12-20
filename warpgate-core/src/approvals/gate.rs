@@ -9,12 +9,12 @@ use warpgate_db_entities::SessionApprovalRequest;
 use warpgate_db_entities::SessionApprovalRequest::{Advertised, mark_consumed};
 
 use super::*;
+use crate::WarpgateServerHandle;
 use crate::authorization::AuthorizationProofSource;
 use crate::cluster::ClusterNotification;
 use crate::config_providers::{ApprovedTarget, TargetAuthorization};
 use crate::protocols::AdmittedTarget;
 use crate::services::Services;
-use crate::WarpgateServerHandle;
 
 #[must_use]
 #[allow(clippy::large_enum_variant)]
@@ -191,10 +191,7 @@ where
                 return Ok(Admission::Expired);
             }
         };
-        (
-            approved,
-            waited.load(std::sync::atomic::Ordering::SeqCst),
-        )
+        (approved, waited.load(std::sync::atomic::Ordering::SeqCst))
     } else {
         (ApprovedTarget::new(authorization), false)
     };

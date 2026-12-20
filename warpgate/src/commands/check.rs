@@ -68,9 +68,7 @@ pub async fn command(params: &GlobalParams) -> Result<()> {
                 }
                 .verify_key_matches_certificate()
                 .with_context(|| {
-                    format!(
-                        "Checking RBI remote broker `{name}` client certificate and key match"
-                    )
+                    format!("Checking RBI remote broker `{name}` client certificate and key match")
                 })?;
             }
         }

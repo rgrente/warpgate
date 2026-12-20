@@ -79,7 +79,9 @@ impl Api {
             RequestAuthorization::AdminToken => HashSet::new(),
             RequestAuthorization::Session(SessionAuthorization::Ticket { target_id, .. }) => {
                 if !services.authorizer.allows_ticket_access() {
-                    return Ok(target_list_error_response(&TargetListError::MissingIdentity));
+                    return Ok(target_list_error_response(
+                        &TargetListError::MissingIdentity,
+                    ));
                 }
                 all_targets
                     .iter()

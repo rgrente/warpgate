@@ -43,11 +43,7 @@ impl OrphanReapSource {
 }
 
 /// Emits a secret-free structured audit event when an orphaned RBI session is reaped.
-pub fn emit_orphan_reaped(
-    session_id: Uuid,
-    reason: OrphanReapReason,
-    source: OrphanReapSource,
-) {
+pub fn emit_orphan_reaped(session_id: Uuid, reason: OrphanReapReason, source: OrphanReapSource) {
     tracing::info!(
         target: "audit",
         _type = "rbi_orphan_reaped",

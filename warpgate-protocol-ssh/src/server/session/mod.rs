@@ -488,7 +488,13 @@ impl ServerSession {
         let Some(authorization) = self
             .services
             .authorizer
-            .authorize_target(&self.services.db, config_provider, &identity, target, &proof)
+            .authorize_target(
+                &self.services.db,
+                config_provider,
+                &identity,
+                target,
+                &proof,
+            )
             .await?
         else {
             warn!(

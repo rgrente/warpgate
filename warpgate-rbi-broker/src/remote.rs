@@ -1,9 +1,8 @@
-use std::fs;
-use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+use std::{fs, io};
 
 use rustls::RootCertStore;
 use rustls::server::WebPkiClientVerifier;
@@ -18,11 +17,11 @@ use uuid::Uuid;
 use crate::audit::emit_remote_peer_denied;
 use crate::broker::{BrokerService, GuestControlTarget};
 use crate::error::BrokerError;
-pub use crate::protocol::{QuicBiStream, REMOTE_CONTROL_READ_TIMEOUT, open_remote_tunnel_stream};
 use crate::protocol::{
     BrokerRequest, BrokerResponse, ErrorCode, REMOTE_BROKER_ALPN, RemoteStreamKind, read_frame,
     write_frame,
 };
+pub use crate::protocol::{QuicBiStream, REMOTE_CONTROL_READ_TIMEOUT, open_remote_tunnel_stream};
 use crate::vsock::{DEFAULT_CONTROL_VSOCK_PORT, DEFAULT_FILE_TRANSFER_VSOCK_PORT};
 
 /// Timeout for reading the initial 1-byte stream kind (and 16-byte `session_id` header).
@@ -109,10 +108,9 @@ impl RemoteQuicTlsConfig {
             ));
         }
 
-        let private_key =
-            PrivateKeyDer::from_pem_slice(&self.server_key_pem).map_err(|err| {
-                BrokerError::Transport(format!("invalid server private key PEM: {err}"))
-            })?;
+        let private_key = PrivateKeyDer::from_pem_slice(&self.server_key_pem).map_err(|err| {
+            BrokerError::Transport(format!("invalid server private key PEM: {err}"))
+        })?;
 
         let mut client_roots = RootCertStore::empty();
         for cert_res in CertificateDer::pem_slice_iter(&self.client_ca_pem) {
@@ -131,12 +129,14 @@ impl RemoteQuicTlsConfig {
         }
 
         // Strict mTLS: do NOT allow unauthenticated clients.
-        let client_verifier =
-            WebPkiClientVerifier::builder_with_provider(Arc::new(client_roots), Arc::clone(&provider))
-                .build()
-                .map_err(|err| {
-                    BrokerError::Transport(format!("failed to build WebPkiClientVerifier: {err}"))
-                })?;
+        let client_verifier = WebPkiClientVerifier::builder_with_provider(
+            Arc::new(client_roots),
+            Arc::clone(&provider),
+        )
+        .build()
+        .map_err(|err| {
+            BrokerError::Transport(format!("failed to build WebPkiClientVerifier: {err}"))
+        })?;
 
         let mut tls_config = rustls::ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
@@ -149,8 +149,8 @@ impl RemoteQuicTlsConfig {
         tls_config.alpn_protocols = vec![REMOTE_BROKER_ALPN.to_vec()];
         tls_config.max_early_data_size = 0;
 
-        let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls_config)
-            .map_err(|err| {
+        let quic_crypto =
+            quinn::crypto::rustls::QuicServerConfig::try_from(tls_config).map_err(|err| {
                 BrokerError::Transport(format!("failed to initialize QUIC server crypto: {err}"))
             })?;
 
@@ -326,8 +326,8 @@ async fn handle_remote_bi_stream(
     service: Arc<BrokerService>,
 ) {
     let mut kind_buf = [0u8; 1];
-    let read_kind = tokio::time::timeout(STREAM_HEADER_READ_TIMEOUT, recv.read_exact(&mut kind_buf))
-        .await;
+    let read_kind =
+        tokio::time::timeout(STREAM_HEADER_READ_TIMEOUT, recv.read_exact(&mut kind_buf)).await;
     match read_kind {
         Ok(Ok(())) => {}
         Ok(Err(err)) => {
@@ -443,7 +443,9 @@ async fn serve_cdp_pipe_stream(
     }
 
     let session_id = Uuid::from_bytes(id_buf);
-    let (target, mut cancel_rx) = match service.claim_remote_cdp_target_with_cancel(session_id).await
+    let (target, mut cancel_rx) = match service
+        .claim_remote_cdp_target_with_cancel(session_id)
+        .await
     {
         Ok(claimed) => claimed,
         Err(err) => {
@@ -612,19 +614,19 @@ async fn serve_file_transfer_stream(
     }
 
     let session_id = Uuid::from_bytes(id_buf);
-    let (target, mut cancel_rx) =
-        match service.lookup_remote_file_transfer_target(session_id).await {
-            Ok(found) => found,
-            Err(err) => {
-                tracing::warn!(
-                    session_id = %session_id,
-                    error = %err,
-                    "Rejected 0x05 file-transfer stream for inactive or unknown session"
-                );
-                let _ = send.reset(4u32.into());
-                return;
-            }
-        };
+    let (target, mut cancel_rx) = match service.lookup_remote_file_transfer_target(session_id).await
+    {
+        Ok(found) => found,
+        Err(err) => {
+            tracing::warn!(
+                session_id = %session_id,
+                error = %err,
+                "Rejected 0x05 file-transfer stream for inactive or unknown session"
+            );
+            let _ = send.reset(4u32.into());
+            return;
+        }
+    };
 
     match target {
         GuestControlTarget::KernelVsock { cid } => {
@@ -736,7 +738,8 @@ async fn connect_kernel_vsock_port(
             Ok(Err(_)) => {}
             Err(_) => return None,
         }
-        let Some(sleep_budget) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+        let Some(sleep_budget) = deadline.checked_duration_since(tokio::time::Instant::now())
+        else {
             return None;
         };
         if sleep_budget.is_zero() {
@@ -768,7 +771,8 @@ async fn connect_local_uds_bounded(
             Ok(Err(err)) => return Err(err),
             Err(_) => return Ok(None),
         }
-        let Some(sleep_budget) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+        let Some(sleep_budget) = deadline.checked_duration_since(tokio::time::Instant::now())
+        else {
             return Ok(None);
         };
         if sleep_budget.is_zero() {
@@ -818,7 +822,8 @@ pub(crate) async fn connect_kata_hvsock_port(
         if let Ok(Some(s)) = attempt_res {
             return Some(s);
         }
-        let Some(sleep_budget) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+        let Some(sleep_budget) = deadline.checked_duration_since(tokio::time::Instant::now())
+        else {
             return None;
         };
         if sleep_budget.is_zero() {

@@ -124,9 +124,7 @@ pub fn sanitize_destination_host(raw: &str) -> String {
     }
 
     // Strip any scheme prefix.
-    let without_scheme = trimmed
-        .split_once("://")
-        .map_or(trimmed, |(_, rest)| rest);
+    let without_scheme = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
 
     // Strip path, query, and fragment first.
     let authority = without_scheme
@@ -432,7 +430,10 @@ pub struct FileTransferAuditDetails<'a> {
 /// Emits a secret-free structured audit event when a controlled RBI file transfer passes the sas.
 ///
 /// Strictly excludes file contents, raw guest paths, and full URLs/queries.
-pub fn emit_file_transfer_allowed(session: &SessionMetadata, details: &FileTransferAuditDetails<'_>) {
+pub fn emit_file_transfer_allowed(
+    session: &SessionMetadata,
+    details: &FileTransferAuditDetails<'_>,
+) {
     let sanitized_filename = sanitize_filename_for_audit(details.filename);
     tracing::info!(
         target: "audit",

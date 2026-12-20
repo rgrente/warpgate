@@ -121,9 +121,12 @@ async fn peek_client_hello_inner<S: AsyncRead + Unpin>(
             .ok_or(TlsPeekError::ClientHelloTooLarge { max_bytes })?;
         read_at_least(stream, &mut raw_bytes, header_end, max_bytes).await?;
 
-        let header = raw_bytes
-            .get(parse_offset..header_end)
-            .ok_or(TlsPeekError::InvalidClientHello("record header out of bounds"))?;
+        let header =
+            raw_bytes
+                .get(parse_offset..header_end)
+                .ok_or(TlsPeekError::InvalidClientHello(
+                    "record header out of bounds",
+                ))?;
         let mut header_cursor = ByteCursor::new(header);
         let content_type = header_cursor.read_u8()?;
         let version_major = header_cursor.read_u8()?;
@@ -137,7 +140,9 @@ async fn peek_client_hello_inner<S: AsyncRead + Unpin>(
             return Err(TlsPeekError::NotTls);
         }
         if record_len == 0 || record_len > TLS_MAX_RECORD_PAYLOAD {
-            return Err(TlsPeekError::InvalidClientHello("invalid TLS record length"));
+            return Err(TlsPeekError::InvalidClientHello(
+                "invalid TLS record length",
+            ));
         }
 
         let record_end = header_end
@@ -148,9 +153,12 @@ async fn peek_client_hello_inner<S: AsyncRead + Unpin>(
         }
 
         read_at_least(stream, &mut raw_bytes, record_end, max_bytes).await?;
-        let payload = raw_bytes
-            .get(header_end..record_end)
-            .ok_or(TlsPeekError::InvalidClientHello("record payload out of bounds"))?;
+        let payload =
+            raw_bytes
+                .get(header_end..record_end)
+                .ok_or(TlsPeekError::InvalidClientHello(
+                    "record payload out of bounds",
+                ))?;
 
         handshake_buf.extend_from_slice(payload);
         parse_offset = record_end;
@@ -174,9 +182,12 @@ async fn peek_client_hello_inner<S: AsyncRead + Unpin>(
         if let Some(total) = expected_handshake_total
             && handshake_buf.len() >= total
         {
-            let client_hello_msg = handshake_buf
-                .get(..total)
-                .ok_or(TlsPeekError::InvalidClientHello("handshake length mismatch"))?;
+            let client_hello_msg =
+                handshake_buf
+                    .get(..total)
+                    .ok_or(TlsPeekError::InvalidClientHello(
+                        "handshake length mismatch",
+                    ))?;
             let server_name = parse_client_hello_sni_with_policy(client_hello_msg, require_sni)?;
             return Ok(PeekedClientHello {
                 server_name,
@@ -264,7 +275,9 @@ fn parse_client_hello_sni_with_policy(
     // legacy_session_id (1-byte length + data, max 32 bytes)
     let session_id_len = usize::from(body.read_u8()?);
     if session_id_len > 32 {
-        return Err(TlsPeekError::InvalidClientHello("session_id exceeds 32 bytes"));
+        return Err(TlsPeekError::InvalidClientHello(
+            "session_id exceeds 32 bytes",
+        ));
     }
     let _session_id = body.read_exact(session_id_len)?;
 
@@ -508,7 +521,8 @@ mod tests {
         ));
 
         // 4. Normal ClientHello with SNI and a benign non-ECH extension still succeeds.
-        let benign = build_client_hello_handshake(Some("app.example.com"), &[(0x002b, &[0x02, 0x03, 0x04])]);
+        let benign =
+            build_client_hello_handshake(Some("app.example.com"), &[(0x002b, &[0x02, 0x03, 0x04])]);
         assert_eq!(parse_client_hello_sni(&benign).unwrap(), "app.example.com");
     }
 }

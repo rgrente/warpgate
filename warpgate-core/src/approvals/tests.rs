@@ -444,16 +444,10 @@ async fn authzen_snapshot_requires_the_exact_consumed_ssh_web_approval() {
     assert_eq!(snapshot.sub, "alice-idp");
     assert_eq!(snapshot.groups, ["ops"]);
     assert!(
-        fresh_ssh_authzen_subject(
-            &db,
-            subject.session_id,
-            "prod",
-            UserId(Uuid::new_v4()),
-            &[],
-        )
-        .await
-        .unwrap()
-        .is_none()
+        fresh_ssh_authzen_subject(&db, subject.session_id, "prod", UserId(Uuid::new_v4()), &[],)
+            .await
+            .unwrap()
+            .is_none()
     );
     assert!(
         fresh_ssh_authzen_subject(

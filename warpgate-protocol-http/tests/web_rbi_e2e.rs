@@ -20,8 +20,8 @@ use time::OffsetDateTime;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::Mutex;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_util::sync::CancellationToken;
 use tracing::field::{Field, Visit};
 use tracing_subscriber::layer::{Context, SubscriberExt};
@@ -65,8 +65,7 @@ struct FieldCollector(BTreeMap<String, String>);
 
 impl Visit for FieldCollector {
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        self.0
-            .insert(field.name().to_owned(), format!("{value:?}"));
+        self.0.insert(field.name().to_owned(), format!("{value:?}"));
     }
 
     fn record_str(&mut self, field: &Field, value: &str) {
@@ -296,7 +295,10 @@ impl ContainerRuntime for MockGuestRuntime {
     }
 }
 
-async fn write_nul_json<W: AsyncWriteExt + Unpin>(writer: &mut W, json_str: &str) -> std::io::Result<()> {
+async fn write_nul_json<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+    json_str: &str,
+) -> std::io::Result<()> {
     writer.write_all(json_str.as_bytes()).await?;
     writer.write_all(&[0u8]).await?;
     writer.flush().await
@@ -525,7 +527,10 @@ impl E2eHarness {
 
     async fn post_create_session(&self, token: &str, target_id: TargetId) -> reqwest::Response {
         self.http_client
-            .post(format!("{}/@warpgate/api/web-rbi/sessions", self.base_url()))
+            .post(format!(
+                "{}/@warpgate/api/web-rbi/sessions",
+                self.base_url()
+            ))
             .header("X-Warpgate-Token", token)
             .json(&json!({
                 "target_id": target_id.0,
@@ -717,7 +722,14 @@ async fn authorized_user_creates_and_streams_while_unauthorized_user_is_denied_w
         0,
         "unauthorized request must never invoke broker spawn"
     );
-    assert!(harness.broker_client.list_sessions().await.unwrap().is_empty());
+    assert!(
+        harness
+            .broker_client
+            .list_sessions()
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     // 2. Authorized user Alice creates a session -> 201 Created.
     let session_id = harness.create_session_ok(&alice_token, target_id).await;
@@ -725,7 +737,10 @@ async fn authorized_user_creates_and_streams_while_unauthorized_user_is_denied_w
     // 3. GET /api/web-rbi/sessions lists the session for Alice, empty for Bob.
     let list_alice: Vec<Value> = harness
         .http_client
-        .get(format!("{}/@warpgate/api/web-rbi/sessions", harness.base_url()))
+        .get(format!(
+            "{}/@warpgate/api/web-rbi/sessions",
+            harness.base_url()
+        ))
         .header("X-Warpgate-Token", &alice_token)
         .send()
         .await
@@ -739,7 +754,10 @@ async fn authorized_user_creates_and_streams_while_unauthorized_user_is_denied_w
 
     let list_bob: Vec<Value> = harness
         .http_client
-        .get(format!("{}/@warpgate/api/web-rbi/sessions", harness.base_url()))
+        .get(format!(
+            "{}/@warpgate/api/web-rbi/sessions",
+            harness.base_url()
+        ))
         .header("X-Warpgate-Token", &bob_token)
         .send()
         .await
@@ -779,12 +797,18 @@ async fn authorized_user_creates_and_streams_while_unauthorized_user_is_denied_w
     }));
 
     // Verify broker session, cgroup, and per-session EgressProxy UDS are live.
-    assert_eq!(harness.broker_client.list_sessions().await.unwrap().len(), 1);
+    assert_eq!(
+        harness.broker_client.list_sessions().await.unwrap().len(),
+        1
+    );
     assert!(harness.cgroup.session_path(session_id.0).is_dir());
     let egress_sock = harness
         .egress_dir
         .join(format!("rbi-egress-{}.sock", session_id.0));
-    assert!(egress_sock.exists(), "per-session EgressProxy UDS must exist");
+    assert!(
+        egress_sock.exists(),
+        "per-session EgressProxy UDS must exist"
+    );
 
     // Exercise the live per-session EgressProxy UDS: disallowed origin must be rejected with 403.
     let mut egress_stream = UnixStream::connect(&egress_sock).await.unwrap();
@@ -890,7 +914,10 @@ async fn cross_user_denial_blocks_get_delete_and_ws_stream() {
         .await
         .unwrap();
     assert!(
-        matches!(bob_get.status(), StatusCode::FORBIDDEN | StatusCode::NOT_FOUND),
+        matches!(
+            bob_get.status(),
+            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+        ),
         "expected 403/404 for cross-user GET, got {}",
         bob_get.status()
     );
@@ -908,7 +935,10 @@ async fn cross_user_denial_blocks_get_delete_and_ws_stream() {
         .await
         .unwrap();
     assert!(
-        matches!(bob_del.status(), StatusCode::FORBIDDEN | StatusCode::NOT_FOUND),
+        matches!(
+            bob_del.status(),
+            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+        ),
         "expected 403/404 for cross-user DELETE, got {}",
         bob_del.status()
     );
@@ -930,7 +960,10 @@ async fn cross_user_denial_blocks_get_delete_and_ws_stream() {
     }
 
     // Verify Alice's session and broker sandbox remain completely intact!
-    assert_eq!(harness.broker_client.list_sessions().await.unwrap().len(), 1);
+    assert_eq!(
+        harness.broker_client.list_sessions().await.unwrap().len(),
+        1
+    );
     assert_eq!(harness.runtime.destroy_count(), 0);
 
     // Clean up Alice's session.
@@ -976,7 +1009,10 @@ async fn active_revocation_role_revocation_closes_ws_immediately_and_destroys_br
     let session_id = harness.create_session_ok(&alice_token, target_id).await;
     let mut ws = harness.connect_ws(&alice_token, session_id).await.unwrap();
     let _ = recv_until_connected_and_frame(&mut ws).await;
-    assert_eq!(harness.broker_client.list_sessions().await.unwrap().len(), 1);
+    assert_eq!(
+        harness.broker_client.list_sessions().await.unwrap().len(),
+        1
+    );
 
     // Revoke Alice's role assignment and trigger `close_sessions_without_role_access`.
     UserRoleAssignment::Entity::delete_many()
@@ -1026,7 +1062,7 @@ async fn active_revocation_role_revocation_closes_ws_immediately_and_destroys_br
 
 #[tokio::test]
 async fn active_revocation_live_target_policy_edit_closes_ws_immediately_and_destroys_broker_session()
-{
+ {
     let harness = E2eHarness::start().await;
 
     let (alice_id, alice_token) = harness.create_user_with_token("alice").await;
@@ -1051,7 +1087,10 @@ async fn active_revocation_live_target_policy_edit_closes_ws_immediately_and_des
     let session_id = harness.create_session_ok(&alice_token, target_id).await;
     let mut ws = harness.connect_ws(&alice_token, session_id).await.unwrap();
     let _ = recv_until_connected_and_frame(&mut ws).await;
-    assert_eq!(harness.broker_client.list_sessions().await.unwrap().len(), 1);
+    assert_eq!(
+        harness.broker_client.list_sessions().await.unwrap().len(),
+        1
+    );
 
     // Admin performs a live target-policy edit via real PUT /@warpgate/admin/api/targets/:id
     // tightening transfer_policy to deny-all; this invokes `services.close_sessions_for_target`.
@@ -1150,7 +1189,11 @@ async fn active_revocation_admin_termination_and_target_delete_close_ws_immediat
         .send()
         .await
         .unwrap();
-    assert!(close_resp.status().is_success(), "unexpected close status: {}", close_resp.status());
+    assert!(
+        close_resp.status().is_success(),
+        "unexpected close status: {}",
+        close_resp.status()
+    );
 
     wait_for_ws_close_immediately(&mut ws_a, Duration::from_secs(3)).await;
     assert!(close_start.elapsed() < Duration::from_secs(5));
@@ -1257,7 +1300,10 @@ async fn crash_orphan_reaping_and_secret_free_audit_verification() {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     loop {
         let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-        assert!(!rem.is_zero(), "timed out waiting for transfer_blocked WS message");
+        assert!(
+            !rem.is_zero(),
+            "timed out waiting for transfer_blocked WS message"
+        );
         let msg = tokio::time::timeout(rem, ws.next())
             .await
             .unwrap()
@@ -1420,7 +1466,10 @@ async fn rbi_session_recording_admin_api_range_live_stream_and_rbac() {
             .await
             .unwrap();
         assert!(
-            matches!(resp.status(), StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN),
+            matches!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            ),
             "expected 401/403 for non-admin on {path}, got {}",
             resp.status()
         );
@@ -1451,7 +1500,9 @@ async fn rbi_session_recording_admin_api_range_live_stream_and_rbac() {
     admin_ws_req
         .headers_mut()
         .insert("X-Warpgate-Token", harness.admin_token.parse().unwrap());
-    let (mut admin_ws, _) = tokio_tungstenite::connect_async(admin_ws_req).await.unwrap();
+    let (mut admin_ws, _) = tokio_tungstenite::connect_async(admin_ws_req)
+        .await
+        .unwrap();
 
     let first_msg = tokio::time::timeout(Duration::from_secs(3), admin_ws.next())
         .await
@@ -1507,7 +1558,10 @@ async fn rbi_session_recording_admin_api_range_live_stream_and_rbac() {
     let end_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while !saw_end {
         let rem = end_deadline.saturating_duration_since(tokio::time::Instant::now());
-        assert!(!rem.is_zero(), "timed out waiting for live stream end message");
+        assert!(
+            !rem.is_zero(),
+            "timed out waiting for live stream end message"
+        );
         let msg = tokio::time::timeout(rem, admin_ws.next())
             .await
             .unwrap()

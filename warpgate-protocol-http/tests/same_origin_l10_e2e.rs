@@ -4,24 +4,24 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::StreamExt;
 use http::StatusCode;
 use nix::unistd::getuid;
-use poem::listener::{Acceptor, Listener, TcpListener};
 use poem::Server;
+use poem::listener::{Acceptor, Listener, TcpListener};
 use sea_orm::{ActiveModelTrait, Set};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener as TokioTcpListener;
 use tokio::sync::Mutex;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use warpgate_common::helpers::hash::hash_password;
@@ -139,7 +139,8 @@ impl ContainerRuntime for MockGuestRuntime {
                                 let _ = write_half.write_all(&[0u8]).await;
                                 let _ = write_half.flush().await;
                             }
-                            if cmd.get("method").and_then(Value::as_str) == Some("Page.startScreencast")
+                            if cmd.get("method").and_then(Value::as_str)
+                                == Some("Page.startScreencast")
                             {
                                 let frame = json!({
                                     "method": "Page.screencastFrame",
@@ -204,8 +205,7 @@ impl L10Harness {
         let mut config = WarpgateConfig {
             store: WarpgateConfigStore::default(),
         };
-        config.store.database_url =
-            Secret::new(format!("sqlite://{}?mode=rwc", db_path.display()));
+        config.store.database_url = Secret::new(format!("sqlite://{}?mode=rwc", db_path.display()));
         config.store.external_host = external_host.map(str::to_owned);
         config.store.http.trust_x_forwarded_headers = true;
         let params = GlobalParams::new(config_path, false).unwrap();
@@ -229,11 +229,7 @@ impl L10Harness {
             max_sessions: 16,
             warm_pool_size: 0,
         };
-        let broker_service = Arc::new(BrokerService::new(
-            broker_cfg,
-            cgroup,
-            runtime.clone(),
-        ));
+        let broker_service = Arc::new(BrokerService::new(broker_cfg, cgroup, runtime.clone()));
         let broker_handle = broker_service.clone().start_background().await.unwrap();
         let rbi_manager = Arc::new(RbiClientManager::with_config(RbiManagerConfig {
             broker_socket_path: broker_sock,
@@ -586,7 +582,10 @@ async fn l10_so01_so02_cookies_fqdn_vs_ip_and_localhost() {
             || sc_fqdn.contains("Domain=portal.example.com"),
         "SO-01 expected Domain for portal.example.com, got: {sc_fqdn}"
     );
-    assert!(sc_fqdn.contains("SameSite=None"), "SO-01 expected SameSite=None for shared domain");
+    assert!(
+        sc_fqdn.contains("SameSite=None"),
+        "SO-01 expected SameSite=None for shared domain"
+    );
 
     // SO-02a: Request on Host: localhost against FQDN-configured server -> host-only (no Domain)
     let resp_localhost = client
@@ -610,8 +609,14 @@ async fn l10_so01_so02_cookies_fqdn_vs_ip_and_localhost() {
         .expect("missing session cookie on localhost")
         .to_owned();
     println!("[SO-02 localhost Set-Cookie] {sc_localhost}");
-    assert!(!sc_localhost.contains("Domain="), "SO-02 localhost must omit Domain");
-    assert!(sc_localhost.contains("Secure"), "SO-02 localhost must be Secure over HTTPS");
+    assert!(
+        !sc_localhost.contains("Domain="),
+        "SO-02 localhost must omit Domain"
+    );
+    assert!(
+        sc_localhost.contains("Secure"),
+        "SO-02 localhost must be Secure over HTTPS"
+    );
     let localhost_has_samesite_none = sc_localhost.contains("SameSite=None");
     println!("[SO-02 POST-FIX] localhost_has_samesite_none={localhost_has_samesite_none}");
     assert!(
@@ -665,8 +670,14 @@ async fn l10_so01_so02_cookies_fqdn_vs_ip_and_localhost() {
         .expect("missing session cookie on IP literal")
         .to_owned();
     println!("[SO-02 IP literal Set-Cookie] {sc_ip}");
-    assert!(!sc_ip.contains("Domain="), "SO-02 IP literal must omit Domain");
-    assert!(!sc_ip.contains("SameSite=None"), "SO-02 IP literal must not force SameSite=None");
+    assert!(
+        !sc_ip.contains("Domain="),
+        "SO-02 IP literal must omit Domain"
+    );
+    assert!(
+        !sc_ip.contains("SameSite=None"),
+        "SO-02 IP literal must not force SameSite=None"
+    );
 
     h1.abort();
     h2.abort();
@@ -701,7 +712,12 @@ async fn l10_full_gateway_same_origin_matrix() {
     // SO-03: Cookie tossing / session fixation resistance
     let tossed_cookie = "warpgate-http-session=attacker-fixed-session-id";
     let (login_resp, set_cookie) = harness
-        .login("portal.example.com", "alice", "alice-pw", Some(tossed_cookie))
+        .login(
+            "portal.example.com",
+            "alice",
+            "alice-pw",
+            Some(tossed_cookie),
+        )
         .await;
     assert_eq!(login_resp.status(), StatusCode::CREATED);
     let set_cookie = set_cookie.expect("SO-03 must rotate and issue Set-Cookie on login");
@@ -755,7 +771,9 @@ async fn l10_full_gateway_same_origin_matrix() {
         "SO-04 upstream warpgate-http-session cookie must be stripped, got: {set_cookies:?}"
     );
     assert!(
-        set_cookies.iter().any(|c| c.contains("app_session=legit-app-cookie")),
+        set_cookies
+            .iter()
+            .any(|c| c.contains("app_session=legit-app-cookie")),
         "SO-04 non-warpgate app cookie should pass through, got: {set_cookies:?}"
     );
     println!("[SO-04 PASS] upstream warpgate-http-session stripped; app_session preserved");
@@ -774,7 +792,11 @@ async fn l10_full_gateway_same_origin_matrix() {
         .send()
         .await
         .unwrap();
-    assert_eq!(r_so05.status(), StatusCode::UNAUTHORIZED, "SO-05 cross-site POST must 401");
+    assert_eq!(
+        r_so05.status(),
+        StatusCode::UNAUTHORIZED,
+        "SO-05 cross-site POST must 401"
+    );
     println!("[SO-05 PASS] cross-site POST rejected with 401");
 
     // SO-06: Same-site subdomain POST CSRF rejected on BOTH /@warpgate and /_warpgate
@@ -813,7 +835,11 @@ async fn l10_full_gateway_same_origin_matrix() {
         .send()
         .await
         .unwrap();
-    assert_eq!(r_null.status(), StatusCode::UNAUTHORIZED, "SO-07 Origin: null must 401");
+    assert_eq!(
+        r_null.status(),
+        StatusCode::UNAUTHORIZED,
+        "SO-07 Origin: null must 401"
+    );
 
     let r_ref = harness
         .client
@@ -827,7 +853,11 @@ async fn l10_full_gateway_same_origin_matrix() {
         .send()
         .await
         .unwrap();
-    assert_eq!(r_ref.status(), StatusCode::UNAUTHORIZED, "SO-07 cross-origin Referer must 401");
+    assert_eq!(
+        r_ref.status(),
+        StatusCode::UNAUTHORIZED,
+        "SO-07 cross-origin Referer must 401"
+    );
     println!("[SO-07 PASS] Origin: null and cross-origin Referer rejected with 401");
 
     // SO-08: Same-origin calls on target subdomain (app.portal.example.com)
@@ -921,7 +951,9 @@ async fn l10_full_gateway_same_origin_matrix() {
         .await
         .unwrap();
     assert_eq!(r_other_on_bound.status(), StatusCode::TEMPORARY_REDIRECT);
-    println!("[SO-16 PASS] bound target refused on main host (307); other target refused on bound host (307)");
+    println!(
+        "[SO-16 PASS] bound target refused on main host (307); other target refused on bound host (307)"
+    );
 
     // SO-17 & SO-26: Parity /@warpgate vs /_warpgate + security headers & Cache-Control
     for prefix in ["/@warpgate", "/_warpgate"] {
@@ -937,11 +969,17 @@ async fn l10_full_gateway_same_origin_matrix() {
             .unwrap();
         assert_eq!(r.status(), StatusCode::OK);
         let h = r.headers();
-        assert!(h.get("strict-transport-security").is_some(), "{prefix} missing HSTS");
+        assert!(
+            h.get("strict-transport-security").is_some(),
+            "{prefix} missing HSTS"
+        );
         assert_eq!(h.get("x-content-type-options").unwrap(), "nosniff");
         assert_eq!(h.get("referrer-policy").unwrap(), "same-origin");
         assert!(h.get("x-frame-options").is_some(), "{prefix} missing XFO");
-        assert!(h.get("content-security-policy").is_some(), "{prefix} missing CSP");
+        assert!(
+            h.get("content-security-policy").is_some(),
+            "{prefix} missing CSP"
+        );
         assert!(
             h.get("cache-control")
                 .and_then(|v| v.to_str().ok())
@@ -950,7 +988,9 @@ async fn l10_full_gateway_same_origin_matrix() {
             "{prefix} missing Cache-Control: no-store"
         );
     }
-    println!("[SO-17/SO-26 PASS] /@warpgate & /_warpgate parity + HSTS/XFO/XCTO/CSP/Cache-Control: no-store");
+    println!(
+        "[SO-17/SO-26 PASS] /@warpgate & /_warpgate parity + HSTS/XFO/XCTO/CSP/Cache-Control: no-store"
+    );
 
     // SO-19, SO-20, SO-21: WebSockets (create Web-RBI session first)
     let r_create = harness
@@ -972,40 +1012,81 @@ async fn l10_full_gateway_same_origin_matrix() {
 
     // SO-19: CSWSH rejected on web-auth-requests/stream & web-rbi/sessions/:id/stream
     for (path, origin, sfs) in [
-        ("/@warpgate/api/auth/web-auth-requests/stream", "https://evil.example", "cross-site"),
-        ("/@warpgate/api/auth/web-auth-requests/stream", "https://app.portal.example.com", "same-site"),
-        (&format!("/@warpgate/api/web-rbi/sessions/{rbi_sid}/stream"), "https://evil.example", "cross-site"),
-        (&format!("/@warpgate/api/web-rbi/sessions/{rbi_sid}/stream"), "https://app.portal.example.com", "same-site"),
+        (
+            "/@warpgate/api/auth/web-auth-requests/stream",
+            "https://evil.example",
+            "cross-site",
+        ),
+        (
+            "/@warpgate/api/auth/web-auth-requests/stream",
+            "https://app.portal.example.com",
+            "same-site",
+        ),
+        (
+            &format!("/@warpgate/api/web-rbi/sessions/{rbi_sid}/stream"),
+            "https://evil.example",
+            "cross-site",
+        ),
+        (
+            &format!("/@warpgate/api/web-rbi/sessions/{rbi_sid}/stream"),
+            "https://app.portal.example.com",
+            "same-site",
+        ),
     ] {
         let mut req = format!("ws://{}{}", harness.addr, path)
             .into_client_request()
             .unwrap();
-        req.headers_mut().insert("Host", "portal.example.com".parse().unwrap());
-        req.headers_mut().insert("X-Forwarded-Host", "portal.example.com".parse().unwrap());
-        req.headers_mut().insert("X-Forwarded-Proto", "https".parse().unwrap());
-        req.headers_mut().insert("Cookie", alice_cookie.parse().unwrap());
+        req.headers_mut()
+            .insert("Host", "portal.example.com".parse().unwrap());
+        req.headers_mut()
+            .insert("X-Forwarded-Host", "portal.example.com".parse().unwrap());
+        req.headers_mut()
+            .insert("X-Forwarded-Proto", "https".parse().unwrap());
+        req.headers_mut()
+            .insert("Cookie", alice_cookie.parse().unwrap());
         req.headers_mut().insert("Origin", origin.parse().unwrap());
-        req.headers_mut().insert("Sec-Fetch-Site", sfs.parse().unwrap());
+        req.headers_mut()
+            .insert("Sec-Fetch-Site", sfs.parse().unwrap());
         let err = tokio_tungstenite::connect_async(req)
             .await
             .expect_err("SO-19 CSWSH must be rejected");
         let msg = err.to_string();
-        assert!(msg.contains("401"), "SO-19 expected 401 for {path} origin={origin}, got: {msg}");
+        assert!(
+            msg.contains("401"),
+            "SO-19 expected 401 for {path} origin={origin}, got: {msg}"
+        );
     }
     println!("[SO-19 PASS] CSWSH rejected (401) on web-auth-requests & web-rbi streams");
 
     // SO-21: Bob cannot attach to Alice's Web-RBI session (404)
-    let (_, bob_sc) = harness.login("portal.example.com", "bob", "bob-pw", None).await;
+    let (_, bob_sc) = harness
+        .login("portal.example.com", "bob", "bob-pw", None)
+        .await;
     let bob_cookie = cookie_pair(&bob_sc.unwrap());
-    let mut bob_ws_req = format!("ws://{}/@warpgate/api/web-rbi/sessions/{rbi_sid}/stream", harness.addr)
-        .into_client_request()
-        .unwrap();
-    bob_ws_req.headers_mut().insert("Host", "portal.example.com".parse().unwrap());
-    bob_ws_req.headers_mut().insert("X-Forwarded-Host", "portal.example.com".parse().unwrap());
-    bob_ws_req.headers_mut().insert("X-Forwarded-Proto", "https".parse().unwrap());
-    bob_ws_req.headers_mut().insert("Cookie", bob_cookie.parse().unwrap());
-    bob_ws_req.headers_mut().insert("Origin", "https://portal.example.com".parse().unwrap());
-    bob_ws_req.headers_mut().insert("Sec-Fetch-Site", "same-origin".parse().unwrap());
+    let mut bob_ws_req = format!(
+        "ws://{}/@warpgate/api/web-rbi/sessions/{rbi_sid}/stream",
+        harness.addr
+    )
+    .into_client_request()
+    .unwrap();
+    bob_ws_req
+        .headers_mut()
+        .insert("Host", "portal.example.com".parse().unwrap());
+    bob_ws_req
+        .headers_mut()
+        .insert("X-Forwarded-Host", "portal.example.com".parse().unwrap());
+    bob_ws_req
+        .headers_mut()
+        .insert("X-Forwarded-Proto", "https".parse().unwrap());
+    bob_ws_req
+        .headers_mut()
+        .insert("Cookie", bob_cookie.parse().unwrap());
+    bob_ws_req
+        .headers_mut()
+        .insert("Origin", "https://portal.example.com".parse().unwrap());
+    bob_ws_req
+        .headers_mut()
+        .insert("Sec-Fetch-Site", "same-origin".parse().unwrap());
     let bob_err = tokio_tungstenite::connect_async(bob_ws_req)
         .await
         .expect_err("SO-21 cross-user WS attach must fail");
@@ -1016,15 +1097,30 @@ async fn l10_full_gateway_same_origin_matrix() {
     println!("[SO-21 PASS] cross-user WS attach rejected with 404");
 
     // SO-20: Alice legitimate same-origin WS upgrade succeeds (101)
-    let mut alice_ws_req = format!("ws://{}/@warpgate/api/web-rbi/sessions/{rbi_sid}/stream", harness.addr)
-        .into_client_request()
-        .unwrap();
-    alice_ws_req.headers_mut().insert("Host", "portal.example.com".parse().unwrap());
-    alice_ws_req.headers_mut().insert("X-Forwarded-Host", "portal.example.com".parse().unwrap());
-    alice_ws_req.headers_mut().insert("X-Forwarded-Proto", "https".parse().unwrap());
-    alice_ws_req.headers_mut().insert("Cookie", alice_cookie.parse().unwrap());
-    alice_ws_req.headers_mut().insert("Origin", "https://portal.example.com".parse().unwrap());
-    alice_ws_req.headers_mut().insert("Sec-Fetch-Site", "same-origin".parse().unwrap());
+    let mut alice_ws_req = format!(
+        "ws://{}/@warpgate/api/web-rbi/sessions/{rbi_sid}/stream",
+        harness.addr
+    )
+    .into_client_request()
+    .unwrap();
+    alice_ws_req
+        .headers_mut()
+        .insert("Host", "portal.example.com".parse().unwrap());
+    alice_ws_req
+        .headers_mut()
+        .insert("X-Forwarded-Host", "portal.example.com".parse().unwrap());
+    alice_ws_req
+        .headers_mut()
+        .insert("X-Forwarded-Proto", "https".parse().unwrap());
+    alice_ws_req
+        .headers_mut()
+        .insert("Cookie", alice_cookie.parse().unwrap());
+    alice_ws_req
+        .headers_mut()
+        .insert("Origin", "https://portal.example.com".parse().unwrap());
+    alice_ws_req
+        .headers_mut()
+        .insert("Sec-Fetch-Site", "same-origin".parse().unwrap());
     let (mut ws_stream, ws_resp) = tokio_tungstenite::connect_async(alice_ws_req)
         .await
         .expect("SO-20 legitimate same-origin WS must connect");
@@ -1034,7 +1130,10 @@ async fn l10_full_gateway_same_origin_matrix() {
     let first_msg = tokio::time::timeout(Duration::from_secs(5), ws_stream.next())
         .await
         .expect("SO-20 should receive initial WS message");
-    assert!(first_msg.is_some(), "SO-20 WS closed unexpectedly before logout");
+    assert!(
+        first_msg.is_some(),
+        "SO-20 WS closed unexpectedly before logout"
+    );
     println!("[SO-20 PASS] legitimate same-origin Web-RBI WS 101 established and active");
 
     // SO-25: Backchannel logout invalid/unknown provider checks
@@ -1101,7 +1200,10 @@ async fn l10_full_gateway_same_origin_matrix() {
         .json()
         .await
         .unwrap();
-    assert!(post_logout_info["username"].is_null(), "SO-22 /api/info must return username: null after logout");
+    assert!(
+        post_logout_info["username"].is_null(),
+        "SO-22 /api/info must return username: null after logout"
+    );
     let post_logout_targets = harness
         .client
         .get(harness.url("/@warpgate/api/targets"))
@@ -1113,7 +1215,9 @@ async fn l10_full_gateway_same_origin_matrix() {
         .await
         .unwrap();
     assert_eq!(post_logout_targets.status(), StatusCode::UNAUTHORIZED);
-    println!("[SO-22 PASS] old cookie rejected after logout (info username=null, /api/targets=401)");
+    println!(
+        "[SO-22 PASS] old cookie rejected after logout (info username=null, /api/targets=401)"
+    );
 
     // SO-23: Verify active Web-RBI WS closes immediately and sandbox is destroyed on logout
     let ws_closed_after_logout = tokio::time::timeout(Duration::from_millis(2000), async {
@@ -1164,7 +1268,9 @@ async fn l10_full_gateway_same_origin_matrix() {
         StatusCode::OK,
         "SO-23 Alice's logout must not terminate Bob's concurrent Web-RBI session"
     );
-    println!("[SO-23 PASS] Alice's Web-RBI terminated & destroyed; Bob's concurrent session intact");
+    println!(
+        "[SO-23 PASS] Alice's Web-RBI terminated & destroyed; Bob's concurrent session intact"
+    );
 
     up_task.abort();
 }

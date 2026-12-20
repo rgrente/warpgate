@@ -37,8 +37,8 @@ use warpgate_rbi::{
     ResolvedEgressAuth, SessionMetadata,
 };
 use warpgate_rbi_broker::{
-    GUEST_SAS_IN_SUBDIR, GUEST_SAS_OUT_SUBDIR, GUEST_SAS_UPLOAD_FILE_MODE,
-    GuestFileTransferConfig, prepare_guest_sas_dirs, serve_file_transfer_uds,
+    GUEST_SAS_IN_SUBDIR, GUEST_SAS_OUT_SUBDIR, GUEST_SAS_UPLOAD_FILE_MODE, GuestFileTransferConfig,
+    prepare_guest_sas_dirs, serve_file_transfer_uds,
 };
 use warpgate_web_clients_common::PostApprovalCheck;
 
@@ -229,7 +229,10 @@ async fn cdp_driver_always_intercepts_file_chooser_and_sets_download_behavior() 
         "/run/warpgate-rbi-guest/sas/out"
     );
 
-    driver.apply_child_target_policies("page-1", &policy).await.unwrap();
+    driver
+        .apply_child_target_policies("page-1", &policy)
+        .await
+        .unwrap();
     let mut methods = Vec::new();
     for _ in 0..6 {
         let v: serde_json::Value =
@@ -373,9 +376,7 @@ async fn e2e_upload_download_sha256_recording_early_cancel_icap_and_revocation()
                     .write_all(b"ICAP/1.0 200 OK\r\nX-Infection-Found: Threat=Eicar-Test\r\n\r\n")
                     .await;
             } else {
-                let _ = s
-                    .write_all(b"ICAP/1.0 204 No Modifications\r\n\r\n")
-                    .await;
+                let _ = s.write_all(b"ICAP/1.0 204 No Modifications\r\n\r\n").await;
             }
         }
     });
@@ -433,7 +434,14 @@ async fn e2e_upload_download_sha256_recording_early_cancel_icap_and_revocation()
         },
     });
     let sid = manager
-        .create_session(&services, make_auth(alice_id, target), None, None, None, allow_check())
+        .create_session(
+            &services,
+            make_auth(alice_id, target),
+            None,
+            None,
+            None,
+            allow_check(),
+        )
         .await
         .unwrap();
     let session = manager.lookup_user_session(sid, &alice).await.unwrap();
@@ -519,7 +527,10 @@ async fn e2e_upload_download_sha256_recording_early_cancel_icap_and_revocation()
         let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
         if v["method"] == "DOM.setFileInputFiles" {
             assert_eq!(v["params"]["backendNodeId"], 42);
-            assert_eq!(v["params"]["files"][0], guest_uploaded.to_string_lossy().as_ref());
+            assert_eq!(
+                v["params"]["files"][0],
+                guest_uploaded.to_string_lossy().as_ref()
+            );
             saw_set_files = true;
         }
     }
@@ -624,15 +635,23 @@ async fn e2e_upload_download_sha256_recording_early_cancel_icap_and_revocation()
     })
     .await;
     assert_eq!(dl_sha, expected_dl_sha);
-    assert!(!dl_guest_path.exists(), "guest download must be unlinked after pull");
+    assert!(
+        !dl_guest_path.exists(),
+        "guest download must be unlinked after pull"
+    );
 
     // 5. Revoking session wipes host staging dir immediately
     let session_sas_dir = ft_handle.sas().session_dir().to_path_buf();
     assert!(session_sas_dir.join(format!("{dl_tid}.verified")).exists());
-    session.revoke(warpgate_rbi::SessionRevokeReason::AdminRevoked).await;
+    session
+        .revoke(warpgate_rbi::SessionRevokeReason::AdminRevoked)
+        .await;
     manager.remove_session(sid).await;
     tokio::time::sleep(Duration::from_millis(250)).await;
-    assert!(!session_sas_dir.exists(), "revocation must wipe staging dir");
+    assert!(
+        !session_sas_dir.exists(),
+        "revocation must wipe staging dir"
+    );
 
     // 6. Verify RemoteBrowserRecorder captured file_transfer_allowed and file_transfer_blocked SHA-256 PolicyEvents
     let recs = Recording::Entity::find()
@@ -652,24 +671,39 @@ async fn e2e_upload_download_sha256_recording_early_cancel_icap_and_revocation()
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    let has_upload_allowed = items.iter().any(|item| matches!(
-        item,
-        RemoteBrowserRecordingItem::PolicyEvent { event, detail, .. }
-            if event == "file_transfer_allowed" && detail.contains(&expected_pdf_sha)
-    ));
-    let has_eicar_blocked = items.iter().any(|item| matches!(
-        item,
-        RemoteBrowserRecordingItem::PolicyEvent { event, detail, .. }
-            if event == "file_transfer_blocked" && detail.contains("icap_infected")
-    ));
-    let has_download_allowed = items.iter().any(|item| matches!(
-        item,
-        RemoteBrowserRecordingItem::PolicyEvent { event, detail, .. }
-            if event == "file_transfer_allowed" && detail.contains(&expected_dl_sha)
-    ));
-    assert!(has_upload_allowed, "missing upload PolicyEvent in {items:?}");
-    assert!(has_eicar_blocked, "missing EICAR blocked PolicyEvent in {items:?}");
-    assert!(has_download_allowed, "missing download PolicyEvent in {items:?}");
+    let has_upload_allowed = items.iter().any(|item| {
+        matches!(
+            item,
+            RemoteBrowserRecordingItem::PolicyEvent { event, detail, .. }
+                if event == "file_transfer_allowed" && detail.contains(&expected_pdf_sha)
+        )
+    });
+    let has_eicar_blocked = items.iter().any(|item| {
+        matches!(
+            item,
+            RemoteBrowserRecordingItem::PolicyEvent { event, detail, .. }
+                if event == "file_transfer_blocked" && detail.contains("icap_infected")
+        )
+    });
+    let has_download_allowed = items.iter().any(|item| {
+        matches!(
+            item,
+            RemoteBrowserRecordingItem::PolicyEvent { event, detail, .. }
+                if event == "file_transfer_allowed" && detail.contains(&expected_dl_sha)
+        )
+    });
+    assert!(
+        has_upload_allowed,
+        "missing upload PolicyEvent in {items:?}"
+    );
+    assert!(
+        has_eicar_blocked,
+        "missing EICAR blocked PolicyEvent in {items:?}"
+    );
+    assert!(
+        has_download_allowed,
+        "missing download PolicyEvent in {items:?}"
+    );
 
     // Ensure unused warning doesn't trigger for helpers
     let _ = (spawn_mock_icap, RbiClientMessage::RequestKeyframe);

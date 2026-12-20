@@ -1100,11 +1100,8 @@ mod tests {
                 .is_err()
         );
 
-        let wrong_protocol = ExternalAuthorizationProof::from_verified_decision(
-            user_id,
-            target_id,
-            Protocol::Ssh,
-        );
+        let wrong_protocol =
+            ExternalAuthorizationProof::from_verified_decision(user_id, target_id, Protocol::Ssh);
         assert!(
             make_decision()
                 .into_authorized_with_proof(Some(wrong_protocol))

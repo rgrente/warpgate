@@ -120,16 +120,12 @@ impl ResolvedEgressAuth {
             RemoteBrowserHttpAuth::Basic(auth) => {
                 validate_egress_basic_username(&auth.username)
                     .map_err(|e| (EgressAuthFailureReason::InvalidCredentialFormat, e))?;
-                let resolved_pw = auth
-                    .password
-                    .resolve(secret_resolver)
-                    .await
-                    .map_err(|e| {
-                        (
-                            EgressAuthFailureReason::SecretResolutionFailed,
-                            format!("failed to resolve basic auth password: {e}"),
-                        )
-                    })?;
+                let resolved_pw = auth.password.resolve(secret_resolver).await.map_err(|e| {
+                    (
+                        EgressAuthFailureReason::SecretResolutionFailed,
+                        format!("failed to resolve basic auth password: {e}"),
+                    )
+                })?;
                 let password = Zeroizing::new(resolved_pw.expose_secret().clone());
                 validate_egress_basic_credentials(&auth.username, &password)
                     .map_err(|e| (EgressAuthFailureReason::InvalidCredentialFormat, e))?;
@@ -171,14 +167,13 @@ impl ResolvedEgressAuth {
                 for header in &auth.headers {
                     let parsed_name = validate_egress_header_name(&header.name)
                         .map_err(|e| (EgressAuthFailureReason::InvalidCredentialFormat, e))?;
-                    let name = HeaderName::from_bytes(parsed_name.as_str().as_bytes()).map_err(
-                        |_| {
+                    let name =
+                        HeaderName::from_bytes(parsed_name.as_str().as_bytes()).map_err(|_| {
                             (
                                 EgressAuthFailureReason::InvalidCredentialFormat,
                                 format!("invalid HTTP header name '{}'", header.name),
                             )
-                        },
-                    )?;
+                        })?;
                     if !seen.insert(name.clone()) {
                         return Err((
                             EgressAuthFailureReason::InvalidCredentialFormat,
@@ -189,10 +184,7 @@ impl ResolvedEgressAuth {
                         header.value.resolve(secret_resolver).await.map_err(|e| {
                             (
                                 EgressAuthFailureReason::SecretResolutionFailed,
-                                format!(
-                                    "failed to resolve custom header '{}': {e}",
-                                    name.as_str()
-                                ),
+                                format!("failed to resolve custom header '{}': {e}", name.as_str()),
                             )
                         })?;
                     let val = Zeroizing::new(resolved_val.expose_secret().clone());
@@ -206,58 +198,64 @@ impl ResolvedEgressAuth {
 
         let has_http_auth = !injected_headers.is_empty();
 
-        let (upstream_tls_config, mtls_enabled, mtls_cert_sha256) =
-            if let Some(mtls) = &options.egress_auth.client_certificate {
-                let cert_pem = mtls.certificate.expose_secret();
-                let certs = validate_egress_mtls_certificate_pem(cert_pem)
-                    .map_err(|e| (EgressAuthFailureReason::InvalidClientCertificate, e))?;
-                let leaf_digest = Sha256::digest(certs[0].as_ref());
-                let sha256_hex = data_encoding::HEXLOWER.encode(&leaf_digest);
-
-                let resolved_key =
-                    mtls.private_key
-                        .resolve(secret_resolver)
-                        .await
-                        .map_err(|e| {
-                            (
-                                EgressAuthFailureReason::SecretResolutionFailed,
-                                format!("failed to resolve client certificate private key: {e}"),
-                            )
-                        })?;
-                let key_pem = Zeroizing::new(resolved_key.expose_secret().clone());
-                if key_pem.trim().is_empty() {
-                    return Err((
-                        EgressAuthFailureReason::InvalidClientCertificate,
-                        "client certificate private key must not be empty".to_owned(),
-                    ));
-                }
-
-                let cfg = build_upstream_client_config(
-                    &options.tls,
-                    Some((cert_pem.as_bytes(), key_pem.as_bytes())),
-                    has_http_auth,
+        let (upstream_tls_config, mtls_enabled, mtls_cert_sha256) = if let Some(mtls) =
+            &options.egress_auth.client_certificate
+        {
+            let cert_pem = mtls.certificate.expose_secret();
+            let certs = validate_egress_mtls_certificate_pem(cert_pem)
+                .map_err(|e| (EgressAuthFailureReason::InvalidClientCertificate, e))?;
+            let leaf = certs.first().ok_or_else(|| {
+                (
+                    EgressAuthFailureReason::InvalidClientCertificate,
+                    "client certificate chain is empty".to_owned(),
                 )
+            })?;
+            let leaf_digest = Sha256::digest(leaf.as_ref());
+            let sha256_hex = data_encoding::HEXLOWER.encode(&leaf_digest);
+
+            let resolved_key = mtls
+                .private_key
+                .resolve(secret_resolver)
+                .await
                 .map_err(|e| {
                     (
-                        EgressAuthFailureReason::InvalidClientCertificate,
-                        format!("invalid mTLS client certificate or private key: {e}"),
+                        EgressAuthFailureReason::SecretResolutionFailed,
+                        format!("failed to resolve client certificate private key: {e}"),
                     )
                 })?;
-                // Drop and zeroize the private key PEM buffer immediately after constructing ClientConfig.
-                drop(key_pem);
+            let key_pem = Zeroizing::new(resolved_key.expose_secret().clone());
+            if key_pem.trim().is_empty() {
+                return Err((
+                    EgressAuthFailureReason::InvalidClientCertificate,
+                    "client certificate private key must not be empty".to_owned(),
+                ));
+            }
 
-                (Some(cfg), true, Some(sha256_hex))
-            } else {
-                let cfg = build_upstream_client_config(&options.tls, None, has_http_auth).map_err(
-                    |e| {
-                        (
-                            EgressAuthFailureReason::InvalidClientCertificate,
-                            format!("failed to build upstream TLS config: {e}"),
-                        )
-                    },
-                )?;
-                (Some(cfg), false, None)
-            };
+            let cfg = build_upstream_client_config(
+                &options.tls,
+                Some((cert_pem.as_bytes(), key_pem.as_bytes())),
+                has_http_auth,
+            )
+            .map_err(|e| {
+                (
+                    EgressAuthFailureReason::InvalidClientCertificate,
+                    format!("invalid mTLS client certificate or private key: {e}"),
+                )
+            })?;
+            // Drop and zeroize the private key PEM buffer immediately after constructing ClientConfig.
+            drop(key_pem);
+
+            (Some(cfg), true, Some(sha256_hex))
+        } else {
+            let cfg =
+                build_upstream_client_config(&options.tls, None, has_http_auth).map_err(|e| {
+                    (
+                        EgressAuthFailureReason::InvalidClientCertificate,
+                        format!("failed to build upstream TLS config: {e}"),
+                    )
+                })?;
+            (Some(cfg), false, None)
+        };
 
         Ok(Self {
             http_mode,
@@ -365,9 +363,8 @@ impl EgressPolicy {
         session: SessionMetadata,
     ) -> Result<Self, EgressProxyError> {
         let target_origin = NormalizedOrigin::parse_from_url(&options.url)?;
-        let mut allowed_origins = OriginAllowlist::from_strings(
-            options.allowed_origins.iter().map(String::as_str),
-        )?;
+        let mut allowed_origins =
+            OriginAllowlist::from_strings(options.allowed_origins.iter().map(String::as_str))?;
         allowed_origins.insert(target_origin.clone());
 
         Ok(Self {

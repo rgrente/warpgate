@@ -18,8 +18,8 @@ use tokio::net::UnixStream;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tracing::field::{Field, Visit};
-use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::Layer;
+use tracing_subscriber::layer::{Context, SubscriberExt};
 use uuid::Uuid;
 use warpgate_common::{TargetId, TargetRemoteBrowserOptions, TargetSessionId, Tls, UserId};
 #[cfg(unix)]
@@ -362,8 +362,7 @@ struct FieldCollector(HashMap<String, String>);
 
 impl Visit for FieldCollector {
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        self.0
-            .insert(field.name().to_owned(), format!("{value:?}"));
+        self.0.insert(field.name().to_owned(), format!("{value:?}"));
     }
 
     fn record_str(&mut self, field: &Field, value: &str) {
@@ -397,19 +396,50 @@ fn origin_normalization_and_allowlist_matching() {
     .unwrap();
 
     // Default ports 80 and 443 normalize identically.
-    assert!(allowlist.is_allowed(&NormalizedOrigin::parse_origin("https://app.example.com:443").unwrap()));
-    assert!(allowlist.is_allowed(&NormalizedOrigin::parse_origin("https://app.example.com").unwrap()));
-    assert!(allowlist.is_allowed(&NormalizedOrigin::from_connect_authority("APP.EXAMPLE.COM:443").unwrap()));
-    assert!(allowlist.is_allowed(&NormalizedOrigin::parse_origin("http://legacy.example.com").unwrap()));
-    assert!(allowlist.is_allowed(&NormalizedOrigin::from_http_host_header("legacy.example.com:80").unwrap()));
-    assert!(allowlist.is_allowed(&NormalizedOrigin::from_connect_authority("custom.example.com:8443").unwrap()));
-    assert!(allowlist.is_allowed(&NormalizedOrigin::from_connect_authority("[2001:db8::1]:443").unwrap()));
+    assert!(
+        allowlist
+            .is_allowed(&NormalizedOrigin::parse_origin("https://app.example.com:443").unwrap())
+    );
+    assert!(
+        allowlist.is_allowed(&NormalizedOrigin::parse_origin("https://app.example.com").unwrap())
+    );
+    assert!(
+        allowlist
+            .is_allowed(&NormalizedOrigin::from_connect_authority("APP.EXAMPLE.COM:443").unwrap())
+    );
+    assert!(
+        allowlist.is_allowed(&NormalizedOrigin::parse_origin("http://legacy.example.com").unwrap())
+    );
+    assert!(
+        allowlist
+            .is_allowed(&NormalizedOrigin::from_http_host_header("legacy.example.com:80").unwrap())
+    );
+    assert!(
+        allowlist.is_allowed(
+            &NormalizedOrigin::from_connect_authority("custom.example.com:8443").unwrap()
+        )
+    );
+    assert!(
+        allowlist
+            .is_allowed(&NormalizedOrigin::from_connect_authority("[2001:db8::1]:443").unwrap())
+    );
 
     // Non-matching scheme, port, or host are denied.
-    assert!(!allowlist.is_allowed(&NormalizedOrigin::parse_origin("http://app.example.com:443").unwrap()));
-    assert!(!allowlist.is_allowed(&NormalizedOrigin::parse_origin("https://app.example.com:8443").unwrap()));
-    assert!(!allowlist.is_allowed(&NormalizedOrigin::parse_origin("https://sub.app.example.com").unwrap()));
-    assert!(!allowlist.is_allowed(&NormalizedOrigin::parse_origin("https://evil.example.com").unwrap()));
+    assert!(
+        !allowlist
+            .is_allowed(&NormalizedOrigin::parse_origin("http://app.example.com:443").unwrap())
+    );
+    assert!(
+        !allowlist
+            .is_allowed(&NormalizedOrigin::parse_origin("https://app.example.com:8443").unwrap())
+    );
+    assert!(
+        !allowlist
+            .is_allowed(&NormalizedOrigin::parse_origin("https://sub.app.example.com").unwrap())
+    );
+    assert!(
+        !allowlist.is_allowed(&NormalizedOrigin::parse_origin("https://evil.example.com").unwrap())
+    );
 
     // Credentials, queries, and non-root paths are rejected by strict parse_origin.
     assert!(NormalizedOrigin::parse_origin("https://user:pass@app.example.com").is_err());
@@ -418,7 +448,9 @@ fn origin_normalization_and_allowlist_matching() {
     assert!(NormalizedOrigin::parse_origin("ftp://app.example.com").is_err());
 
     // parse_from_url extracts normalized origin from full URLs.
-    let target = NormalizedOrigin::parse_from_url("https://user:pw@app.example.com/start?tab=1#top").unwrap();
+    let target =
+        NormalizedOrigin::parse_from_url("https://user:pw@app.example.com/start?tab=1#top")
+            .unwrap();
     assert_eq!(target.scheme, OriginScheme::Https);
     assert_eq!(target.host, "app.example.com");
     assert_eq!(target.port, 443);
@@ -472,19 +504,41 @@ async fn http_proxy_enforces_allowlist_and_forces_connection_close() {
     task.await.unwrap().unwrap();
 
     let resp_str = String::from_utf8(resp).unwrap();
-    assert!(resp_str.starts_with("HTTP/1.1 200 OK\r\n"), "resp: {resp_str}");
-    assert!(resp_str.to_ascii_lowercase().contains("connection: close\r\n"));
-    assert!(!resp_str.to_ascii_lowercase().contains("connection: keep-alive"));
+    assert!(
+        resp_str.starts_with("HTTP/1.1 200 OK\r\n"),
+        "resp: {resp_str}"
+    );
+    assert!(
+        resp_str
+            .to_ascii_lowercase()
+            .contains("connection: close\r\n")
+    );
+    assert!(
+        !resp_str
+            .to_ascii_lowercase()
+            .contains("connection: keep-alive")
+    );
     assert!(resp_str.ends_with("hello-allowed"));
 
     // Verify upstream received origin-form path and Connection: close (not keep-alive).
     let upstream_reqs = seen_requests.lock().unwrap().clone();
     assert_eq!(upstream_reqs.len(), 1);
     assert!(upstream_reqs[0].starts_with("GET /hello?x=1 HTTP/1.1\r\n"));
-    assert!(upstream_reqs[0].to_ascii_lowercase().contains("connection: close\r\n"));
+    assert!(
+        upstream_reqs[0]
+            .to_ascii_lowercase()
+            .contains("connection: close\r\n")
+    );
     assert!(!upstream_reqs[0].to_ascii_lowercase().contains("keep-alive"));
-    assert!(!upstream_reqs[0].to_ascii_lowercase().contains("proxy-connection"));
-    assert_eq!(connector.connect_calls(), vec![SocketAddr::new(public_ip, 80)]);
+    assert!(
+        !upstream_reqs[0]
+            .to_ascii_lowercase()
+            .contains("proxy-connection")
+    );
+    assert_eq!(
+        connector.connect_calls(),
+        vec![SocketAddr::new(public_ip, 80)]
+    );
 
     // 2. Denied plain HTTP request -> 403 Forbidden BEFORE DNS or upstream connect.
     let lookups_before = dns.lookup_count();
@@ -510,8 +564,16 @@ async fn http_proxy_enforces_allowlist_and_forces_connection_close() {
     ));
     let resp2_str = String::from_utf8(resp2).unwrap();
     assert!(resp2_str.starts_with("HTTP/1.1 403 Forbidden\r\n"));
-    assert_eq!(dns.lookup_count(), lookups_before, "denied origin must not trigger DNS");
-    assert_eq!(connector.connect_calls().len(), connects_before, "denied origin must not connect");
+    assert_eq!(
+        dns.lookup_count(),
+        lookups_before,
+        "denied origin must not trigger DNS"
+    );
+    assert_eq!(
+        connector.connect_calls().len(),
+        connects_before,
+        "denied origin must not connect"
+    );
 
     // 3. Denied CONNECT request -> 403 Forbidden BEFORE DNS or upstream connect.
     let (mut client3, server_side3) = tokio::io::duplex(4096);
@@ -519,7 +581,9 @@ async fn http_proxy_enforces_allowlist_and_forces_connection_close() {
     let task3 = tokio::spawn(async move { proxy_clone.handle_stream(server_side3).await });
 
     client3
-        .write_all(b"CONNECT denied.example.com:443 HTTP/1.1\r\nHost: denied.example.com:443\r\n\r\n")
+        .write_all(
+            b"CONNECT denied.example.com:443 HTTP/1.1\r\nHost: denied.example.com:443\r\n\r\n",
+        )
         .await
         .unwrap();
 
@@ -529,7 +593,11 @@ async fn http_proxy_enforces_allowlist_and_forces_connection_close() {
         task3.await.unwrap(),
         Err(EgressProxyError::OriginNotAllowed(_))
     ));
-    assert!(String::from_utf8(resp3).unwrap().starts_with("HTTP/1.1 403 Forbidden\r\n"));
+    assert!(
+        String::from_utf8(resp3)
+            .unwrap()
+            .starts_with("HTTP/1.1 403 Forbidden\r\n")
+    );
     assert_eq!(dns.lookup_count(), lookups_before);
     assert_eq!(connector.connect_calls().len(), connects_before);
 
@@ -552,7 +620,11 @@ async fn http_proxy_enforces_allowlist_and_forces_connection_close() {
         task4.await.unwrap(),
         Err(EgressProxyError::InvalidRequest(_))
     ));
-    assert!(String::from_utf8(resp4).unwrap().starts_with("HTTP/1.1 400 Bad Request\r\n"));
+    assert!(
+        String::from_utf8(resp4)
+            .unwrap()
+            .starts_with("HTTP/1.1 400 Bad Request\r\n")
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -634,7 +706,11 @@ fn ip_filter_gates_private_ranges_on_allow_private_egress() {
         let ip: IpAddr = ip_str.parse().unwrap();
         // Blocked when allow_private_egress == false.
         let denied = check_ip(ip, false, &[]);
-        assert_eq!(denied.unwrap_err().1, IpBlockReason::PrivateRange, "ip={ip_str}");
+        assert_eq!(
+            denied.unwrap_err().1,
+            IpBlockReason::PrivateRange,
+            "ip={ip_str}"
+        );
 
         // Permitted when allow_private_egress == true (and canonicalized).
         let allowed = check_ip(ip, true, &[]);
@@ -701,22 +777,33 @@ async fn dns_rebinding_allows_first_public_ip_and_blocks_second_private_or_forbi
     let (mut c1, s1) = tokio::io::duplex(4096);
     let p1 = Arc::clone(&proxy);
     let t1 = tokio::spawn(async move { p1.handle_stream(s1).await });
-    c1.write_all(b"GET http://rebind.example.com/step1 HTTP/1.1\r\nHost: rebind.example.com\r\n\r\n")
-        .await
-        .unwrap();
+    c1.write_all(
+        b"GET http://rebind.example.com/step1 HTTP/1.1\r\nHost: rebind.example.com\r\n\r\n",
+    )
+    .await
+    .unwrap();
     let mut r1 = Vec::new();
     c1.read_to_end(&mut r1).await.unwrap();
     t1.await.unwrap().unwrap();
-    assert!(String::from_utf8(r1).unwrap().starts_with("HTTP/1.1 200 OK\r\n"));
-    assert_eq!(connector.connect_calls(), vec![SocketAddr::new(public_ip, 80)]);
+    assert!(
+        String::from_utf8(r1)
+            .unwrap()
+            .starts_with("HTTP/1.1 200 OK\r\n")
+    );
+    assert_eq!(
+        connector.connect_calls(),
+        vec![SocketAddr::new(public_ip, 80)]
+    );
 
     // 2nd request: DNS rebinds to RFC1918 private IP -> blocked with 403, no upstream connect.
     let (mut c2, s2) = tokio::io::duplex(4096);
     let p2 = Arc::clone(&proxy);
     let t2 = tokio::spawn(async move { p2.handle_stream(s2).await });
-    c2.write_all(b"GET http://rebind.example.com/step2 HTTP/1.1\r\nHost: rebind.example.com\r\n\r\n")
-        .await
-        .unwrap();
+    c2.write_all(
+        b"GET http://rebind.example.com/step2 HTTP/1.1\r\nHost: rebind.example.com\r\n\r\n",
+    )
+    .await
+    .unwrap();
     let mut r2 = Vec::new();
     c2.read_to_end(&mut r2).await.unwrap();
     assert!(matches!(
@@ -726,16 +813,22 @@ async fn dns_rebinding_allows_first_public_ip_and_blocks_second_private_or_forbi
             ..
         })
     ));
-    assert!(String::from_utf8(r2).unwrap().starts_with("HTTP/1.1 403 Forbidden\r\n"));
+    assert!(
+        String::from_utf8(r2)
+            .unwrap()
+            .starts_with("HTTP/1.1 403 Forbidden\r\n")
+    );
     assert_eq!(connector.connect_calls().len(), 1);
 
     // 3rd request: DNS rebinds to IPv4-mapped metadata IP -> blocked with 403, no upstream connect.
     let (mut c3, s3) = tokio::io::duplex(4096);
     let p3 = Arc::clone(&proxy);
     let t3 = tokio::spawn(async move { p3.handle_stream(s3).await });
-    c3.write_all(b"GET http://rebind.example.com/step3 HTTP/1.1\r\nHost: rebind.example.com\r\n\r\n")
-        .await
-        .unwrap();
+    c3.write_all(
+        b"GET http://rebind.example.com/step3 HTTP/1.1\r\nHost: rebind.example.com\r\n\r\n",
+    )
+    .await
+    .unwrap();
     let mut r3 = Vec::new();
     c3.read_to_end(&mut r3).await.unwrap();
     assert!(matches!(
@@ -745,7 +838,11 @@ async fn dns_rebinding_allows_first_public_ip_and_blocks_second_private_or_forbi
             ..
         })
     ));
-    assert!(String::from_utf8(r3).unwrap().starts_with("HTTP/1.1 403 Forbidden\r\n"));
+    assert!(
+        String::from_utf8(r3)
+            .unwrap()
+            .starts_with("HTTP/1.1 403 Forbidden\r\n")
+    );
     assert_eq!(connector.connect_calls().len(), 1);
 
     // Verify resolve_and_pin also fails closed on empty resolution.
@@ -825,7 +922,8 @@ async fn tls_client_hello_peek_unit_cases() {
 #[tokio::test]
 async fn connect_sni_matching_succeeds_and_bad_sni_or_non_tls_rejected_before_upstream_connect() {
     let app_bundle = TestCertBundle::generate("App Test CA", "app.example.com");
-    let https_addr = spawn_mock_https_server(app_bundle.server_config(), "tls-passthrough-ok").await;
+    let https_addr =
+        spawn_mock_https_server(app_bundle.server_config(), "tls-passthrough-ok").await;
 
     let public_ip = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
     let dns = Arc::new(MockDnsResolver::new());
@@ -843,9 +941,8 @@ async fn connect_sni_matching_succeeds_and_bad_sni_or_non_tls_rejected_before_up
         ..Default::default()
     };
     let policy = EgressPolicy::from_target_options(&options, test_session()).unwrap();
-    let proxy = Arc::new(
-        EgressProxy::with_resolver_and_connector(policy, dns, connector.clone()).unwrap(),
-    );
+    let proxy =
+        Arc::new(EgressProxy::with_resolver_and_connector(policy, dns, connector.clone()).unwrap());
 
     // 1. Mismatched SNI -> rejected BEFORE upstream connect.
     let (mut c_bad_sni, s_bad_sni) = tokio::io::duplex(8192);
@@ -930,7 +1027,10 @@ async fn connect_sni_matching_succeeds_and_bad_sni_or_non_tls_rejected_before_up
 
     let body_str = String::from_utf8(body).unwrap();
     assert!(body_str.ends_with("tls-passthrough-ok"), "body: {body_str}");
-    assert_eq!(connector.connect_calls(), vec![SocketAddr::new(public_ip, 443)]);
+    assert_eq!(
+        connector.connect_calls(),
+        vec![SocketAddr::new(public_ip, 443)]
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -940,7 +1040,8 @@ async fn connect_sni_matching_succeeds_and_bad_sni_or_non_tls_rejected_before_up
 #[tokio::test]
 async fn selective_tls_termination_only_on_target_origin_keeps_idp_passthrough() {
     // Target uses an UNTRUSTED self-signed cert (wrong hostname/CA that client does NOT trust).
-    let untrusted_target_bundle = TestCertBundle::generate("Untrusted Self-Signed", "wrong-cn.local");
+    let untrusted_target_bundle =
+        TestCertBundle::generate("Untrusted Self-Signed", "wrong-cn.local");
     let target_addr = spawn_mock_https_server(
         untrusted_target_bundle.server_config(),
         "target-terminated-ok",
@@ -980,9 +1081,7 @@ async fn selective_tls_termination_only_on_target_origin_keeps_idp_passthrough()
         &NormalizedOrigin::parse_origin("https://idp.example.com:443").unwrap()
     ));
 
-    let proxy = Arc::new(
-        EgressProxy::with_resolver_and_connector(policy, dns, connector).unwrap(),
-    );
+    let proxy = Arc::new(EgressProxy::with_resolver_and_connector(policy, dns, connector).unwrap());
     let session_ca = proxy
         .session_ca()
         .expect("session CA must be generated when tls.verify == false");
@@ -1024,7 +1123,11 @@ async fn selective_tls_termination_only_on_target_origin_keeps_idp_passthrough()
     target_tls.read_to_end(&mut target_resp).await.unwrap();
     drop(target_tls);
     let _ = t1.await.unwrap();
-    assert!(String::from_utf8(target_resp).unwrap().ends_with("target-terminated-ok"));
+    assert!(
+        String::from_utf8(target_resp)
+            .unwrap()
+            .ends_with("target-terminated-ok")
+    );
 
     // 2. CONNECT to IdP origin: client trusts ONLY the IdP's own CA (NOT the ephemeral session CA).
     //    Proxy MUST keep IdP as an end-to-end TLS pass-through tunnel!
@@ -1053,14 +1156,20 @@ async fn selective_tls_termination_only_on_target_origin_keeps_idp_passthrough()
     assert_eq!(idp_peer_certs[0], idp_bundle.leaf_der);
 
     idp_tls
-        .write_all(b"GET /oauth2/authorize HTTP/1.1\r\nHost: idp.example.com\r\nConnection: close\r\n\r\n")
+        .write_all(
+            b"GET /oauth2/authorize HTTP/1.1\r\nHost: idp.example.com\r\nConnection: close\r\n\r\n",
+        )
         .await
         .unwrap();
     let mut idp_resp = Vec::new();
     idp_tls.read_to_end(&mut idp_resp).await.unwrap();
     drop(idp_tls);
     let _ = t2.await.unwrap();
-    assert!(String::from_utf8(idp_resp).unwrap().ends_with("idp-passthrough-ok"));
+    assert!(
+        String::from_utf8(idp_resp)
+            .unwrap()
+            .ends_with("idp-passthrough-ok")
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1088,9 +1197,7 @@ async fn uds_listener_serves_http_and_connect_and_cleans_up_socket() {
         ..Default::default()
     };
     let policy = EgressPolicy::from_target_options(&options, test_session()).unwrap();
-    let proxy = Arc::new(
-        EgressProxy::with_resolver_and_connector(policy, dns, connector).unwrap(),
-    );
+    let proxy = Arc::new(EgressProxy::with_resolver_and_connector(policy, dns, connector).unwrap());
 
     let tmp_dir = tempfile::tempdir().unwrap();
     let uds_path = tmp_dir.path().join("vsock-egress.sock");
@@ -1116,9 +1223,11 @@ async fn uds_listener_serves_http_and_connect_and_cleans_up_socket() {
 
     // 2. HTTPS CONNECT over UDS
     let mut u2 = UnixStream::connect(handle.socket_path()).await.unwrap();
-    u2.write_all(b"CONNECT uds-app.example.com:443 HTTP/1.1\r\nHost: uds-app.example.com:443\r\n\r\n")
-        .await
-        .unwrap();
+    u2.write_all(
+        b"CONNECT uds-app.example.com:443 HTTP/1.1\r\nHost: uds-app.example.com:443\r\n\r\n",
+    )
+    .await
+    .unwrap();
     let mut established = [0u8; 39];
     u2.read_exact(&mut established).await.unwrap();
     assert_eq!(&established, b"HTTP/1.1 200 Connection Established\r\n\r\n");
@@ -1136,11 +1245,18 @@ async fn uds_listener_serves_http_and_connect_and_cleans_up_socket() {
         .unwrap();
     let mut https_resp = Vec::new();
     tls.read_to_end(&mut https_resp).await.unwrap();
-    assert!(String::from_utf8(https_resp).unwrap().ends_with("uds-https-ok"));
+    assert!(
+        String::from_utf8(https_resp)
+            .unwrap()
+            .ends_with("uds-https-ok")
+    );
 
     // 3. Shutdown cleans up socket file
     handle.shutdown().await;
-    assert!(!uds_path.exists(), "socket file should be removed after shutdown");
+    assert!(
+        !uds_path.exists(),
+        "socket file should be removed after shutdown"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1151,7 +1267,9 @@ async fn uds_listener_serves_http_and_connect_and_cleans_up_socket() {
 async fn audit_events_are_emitted_with_required_fields_and_strictly_exclude_secrets() {
     // Unit-check sanitizer directly first.
     assert_eq!(
-        sanitize_destination_host("https://alice:SuperSecret@Evil.Example.COM:8443/steal?token=XYZ#frag"),
+        sanitize_destination_host(
+            "https://alice:SuperSecret@Evil.Example.COM:8443/steal?token=XYZ#frag"
+        ),
         "evil.example.com"
     );
     assert_eq!(
@@ -1205,14 +1323,33 @@ async fn audit_events_are_emitted_with_required_fields_and_strictly_exclude_secr
         .filter(|ev| ev.get("session_id").map(String::as_str) == Some(session_id_str.as_str()))
         .cloned()
         .collect();
-    assert_eq!(events.len(), 1, "expected exactly 1 audit event, got {events:?}");
+    assert_eq!(
+        events.len(),
+        1,
+        "expected exactly 1 audit event, got {events:?}"
+    );
 
     let ev = &events[0];
-    assert_eq!(ev.get("_type").map(String::as_str), Some("rbi_egress_blocked"));
-    assert_eq!(ev.get("session_id").map(String::as_str), Some(session.session_id.to_string().as_str()));
-    assert_eq!(ev.get("user_id").map(String::as_str), Some(session.user_id.to_string().as_str()));
-    assert_eq!(ev.get("target_id").map(String::as_str), Some(session.target_id.to_string().as_str()));
-    assert_eq!(ev.get("destination_host").map(String::as_str), Some("blocked.example.com"));
+    assert_eq!(
+        ev.get("_type").map(String::as_str),
+        Some("rbi_egress_blocked")
+    );
+    assert_eq!(
+        ev.get("session_id").map(String::as_str),
+        Some(session.session_id.to_string().as_str())
+    );
+    assert_eq!(
+        ev.get("user_id").map(String::as_str),
+        Some(session.user_id.to_string().as_str())
+    );
+    assert_eq!(
+        ev.get("target_id").map(String::as_str),
+        Some(session.target_id.to_string().as_str())
+    );
+    assert_eq!(
+        ev.get("destination_host").map(String::as_str),
+        Some("blocked.example.com")
+    );
     assert_eq!(
         ev.get("reason").map(String::as_str),
         Some(EgressBlockReason::OriginNotAllowed.as_str())
@@ -1246,9 +1383,18 @@ async fn audit_events_are_emitted_with_required_fields_and_strictly_exclude_secr
     )
     .unwrap_err();
     let err_msg = err.to_string();
-    assert!(!err_msg.contains("TOP_SECRET_PASS"), "parse_origin leaked password: {err_msg}");
-    assert!(!err_msg.contains("LEAKED_QUERY"), "parse_origin leaked query: {err_msg}");
-    assert!(!err_msg.contains("alice"), "parse_origin leaked username: {err_msg}");
+    assert!(
+        !err_msg.contains("TOP_SECRET_PASS"),
+        "parse_origin leaked password: {err_msg}"
+    );
+    assert!(
+        !err_msg.contains("LEAKED_QUERY"),
+        "parse_origin leaked query: {err_msg}"
+    );
+    assert!(
+        !err_msg.contains("alice"),
+        "parse_origin leaked username: {err_msg}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1349,9 +1495,7 @@ async fn origin_form_http_request_with_scheme_in_query_string_succeeds() {
         ..Default::default()
     };
     let policy = EgressPolicy::from_target_options(&options, test_session()).unwrap();
-    let proxy = Arc::new(
-        EgressProxy::with_resolver_and_connector(policy, dns, connector).unwrap(),
-    );
+    let proxy = Arc::new(EgressProxy::with_resolver_and_connector(policy, dns, connector).unwrap());
 
     let (mut client, server_side) = tokio::io::duplex(8192);
     let p = Arc::clone(&proxy);
@@ -1370,7 +1514,10 @@ async fn origin_form_http_request_with_scheme_in_query_string_succeeds() {
     task.await.unwrap().unwrap();
 
     let resp_str = String::from_utf8(resp).unwrap();
-    assert!(resp_str.starts_with("HTTP/1.1 200 OK\r\n"), "resp: {resp_str}");
+    assert!(
+        resp_str.starts_with("HTTP/1.1 200 OK\r\n"),
+        "resp: {resp_str}"
+    );
     assert!(resp_str.ends_with("oauth-callback-ok"));
 
     let upstream_reqs = seen_requests.lock().unwrap().clone();
@@ -1402,9 +1549,7 @@ async fn http_post_content_length_and_chunked_framing_and_hardening() {
     let policy = EgressPolicy::from_target_options(&options, test_session())
         .unwrap()
         .with_http_body_timeout(Duration::from_millis(200));
-    let proxy = Arc::new(
-        EgressProxy::with_resolver_and_connector(policy, dns, connector).unwrap(),
-    );
+    let proxy = Arc::new(EgressProxy::with_resolver_and_connector(policy, dns, connector).unwrap());
 
     // 1. Valid POST with Content-Length AND `Connection: content-length, x-drop-me`.
     //    `x-drop-me` must be stripped, while `Content-Length` MUST be preserved.
@@ -1465,7 +1610,10 @@ async fn http_post_content_length_and_chunked_framing_and_hardening() {
         let recorded = seen.lock().unwrap();
         assert_eq!(recorded.len(), 2);
         let (ref head, ref body) = recorded[1];
-        assert!(head.to_ascii_lowercase().contains("transfer-encoding: chunked\r\n"));
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("transfer-encoding: chunked\r\n")
+        );
         assert_eq!(body, "5\r\nhello\r\n6\r\n-chunk\r\n0\r\n\r\n");
     }
 
@@ -1483,8 +1631,15 @@ async fn http_post_content_length_and_chunked_framing_and_hardening() {
     .unwrap();
     let mut r3 = Vec::new();
     c3.read_to_end(&mut r3).await.unwrap();
-    assert!(matches!(t3.await.unwrap(), Err(EgressProxyError::InvalidRequest(_))));
-    assert!(String::from_utf8(r3).unwrap().starts_with("HTTP/1.1 400 Bad Request\r\n"));
+    assert!(matches!(
+        t3.await.unwrap(),
+        Err(EgressProxyError::InvalidRequest(_))
+    ));
+    assert!(
+        String::from_utf8(r3)
+            .unwrap()
+            .starts_with("HTTP/1.1 400 Bad Request\r\n")
+    );
 
     // 4. Reject chunked size with leading '+' -> 400 Bad Request.
     let (mut c4, s4) = tokio::io::duplex(4096);
@@ -1500,8 +1655,15 @@ async fn http_post_content_length_and_chunked_framing_and_hardening() {
     .unwrap();
     let mut r4 = Vec::new();
     c4.read_to_end(&mut r4).await.unwrap();
-    assert!(matches!(t4.await.unwrap(), Err(EgressProxyError::InvalidRequest(_))));
-    assert!(String::from_utf8(r4).unwrap().starts_with("HTTP/1.1 400 Bad Request\r\n"));
+    assert!(matches!(
+        t4.await.unwrap(),
+        Err(EgressProxyError::InvalidRequest(_))
+    ));
+    assert!(
+        String::from_utf8(r4)
+            .unwrap()
+            .starts_with("HTTP/1.1 400 Bad Request\r\n")
+    );
 
     // 5. Reject chunked payload missing trailing CRLF -> 400 Bad Request.
     let (mut c5, s5) = tokio::io::duplex(4096);
@@ -1517,8 +1679,15 @@ async fn http_post_content_length_and_chunked_framing_and_hardening() {
     .unwrap();
     let mut r5 = Vec::new();
     c5.read_to_end(&mut r5).await.unwrap();
-    assert!(matches!(t5.await.unwrap(), Err(EgressProxyError::InvalidRequest(_))));
-    assert!(String::from_utf8(r5).unwrap().starts_with("HTTP/1.1 400 Bad Request\r\n"));
+    assert!(matches!(
+        t5.await.unwrap(),
+        Err(EgressProxyError::InvalidRequest(_))
+    ));
+    assert!(
+        String::from_utf8(r5)
+            .unwrap()
+            .starts_with("HTTP/1.1 400 Bad Request\r\n")
+    );
 
     // 5b. Reject chunk extension containing bare LF or bare CR -> 400 Bad Request (smuggling defense).
     for (path, bad_chunk_body) in [
@@ -1545,7 +1714,10 @@ async fn http_post_content_length_and_chunked_framing_and_hardening() {
         let mut r_ext = Vec::new();
         c_ext.read_to_end(&mut r_ext).await.unwrap();
         assert!(
-            matches!(t_ext.await.unwrap(), Err(EgressProxyError::InvalidRequest(_))),
+            matches!(
+                t_ext.await.unwrap(),
+                Err(EgressProxyError::InvalidRequest(_))
+            ),
             "expected InvalidRequest for {path}"
         );
         assert!(
@@ -1574,7 +1746,11 @@ async fn http_post_content_length_and_chunked_framing_and_hardening() {
         t6.await.unwrap(),
         Err(EgressProxyError::Io(ref io_err)) if io_err.kind() == std::io::ErrorKind::TimedOut
     ));
-    assert!(String::from_utf8(r6).unwrap().starts_with("HTTP/1.1 408 Request Timeout\r\n"));
+    assert!(
+        String::from_utf8(r6)
+            .unwrap()
+            .starts_with("HTTP/1.1 408 Request Timeout\r\n")
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1619,9 +1795,8 @@ async fn cloud_metadata_and_host_management_ips_blocked_through_proxy_even_with_
     let policy = EgressPolicy::from_target_options(&options, test_session())
         .unwrap()
         .with_host_management_ips([mgmt_v4, mgmt_v6]);
-    let proxy = Arc::new(
-        EgressProxy::with_resolver_and_connector(policy, dns, connector.clone()).unwrap(),
-    );
+    let proxy =
+        Arc::new(EgressProxy::with_resolver_and_connector(policy, dns, connector.clone()).unwrap());
 
     // 1. AWS IPv6 IMDS (fd00:ec2::254) and Alibaba metadata (100.100.100.200) must be blocked
     //    even with allow_private_egress == true.
@@ -1671,23 +1846,32 @@ async fn cloud_metadata_and_host_management_ips_blocked_through_proxy_even_with_
             ..
         })
     ));
-    assert!(String::from_utf8(r_conn).unwrap().starts_with("HTTP/1.1 403 Forbidden\r\n"));
+    assert!(
+        String::from_utf8(r_conn)
+            .unwrap()
+            .starts_with("HTTP/1.1 403 Forbidden\r\n")
+    );
     assert!(connector.connect_calls().is_empty());
 
     // 3. Control check: non-management private IP succeeds when allow_private_egress == true.
     let (mut c_ok, s_ok) = tokio::io::duplex(4096);
     let p_ok = Arc::clone(&proxy);
     let t_ok = tokio::spawn(async move { p_ok.handle_stream(s_ok).await });
-    c_ok.write_all(b"GET http://ok-private.internal/health HTTP/1.1\r\nHost: ok-private.internal\r\n\r\n")
-        .await
-        .unwrap();
+    c_ok.write_all(
+        b"GET http://ok-private.internal/health HTTP/1.1\r\nHost: ok-private.internal\r\n\r\n",
+    )
+    .await
+    .unwrap();
     let mut r_ok = Vec::new();
     c_ok.read_to_end(&mut r_ok).await.unwrap();
     t_ok.await.unwrap().unwrap();
     let r_ok_str = String::from_utf8(r_ok).unwrap();
     assert!(r_ok_str.starts_with("HTTP/1.1 200 OK\r\n"));
     assert!(r_ok_str.ends_with("private-ok"));
-    assert_eq!(connector.connect_calls(), vec![SocketAddr::new(allowed_private, 80)]);
+    assert_eq!(
+        connector.connect_calls(),
+        vec![SocketAddr::new(allowed_private, 80)]
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1738,9 +1922,7 @@ async fn uds_shutdown_tears_down_active_connect_tunnel_and_enforces_concurrency_
         ..Default::default()
     };
     let policy = EgressPolicy::from_target_options(&options, test_session()).unwrap();
-    let proxy = Arc::new(
-        EgressProxy::with_resolver_and_connector(policy, dns, connector).unwrap(),
-    );
+    let proxy = Arc::new(EgressProxy::with_resolver_and_connector(policy, dns, connector).unwrap());
 
     let tmp_dir = tempfile::tempdir().unwrap();
     let uds_path = tmp_dir.path().join("teardown.sock");
@@ -1754,7 +1936,9 @@ async fn uds_shutdown_tears_down_active_connect_tunnel_and_enforces_concurrency_
     // Connection 1: establish an active long-lived CONNECT TLS tunnel.
     let mut u_tunnel = UnixStream::connect(handle.socket_path()).await.unwrap();
     u_tunnel
-        .write_all(b"CONNECT tunnel.example.com:443 HTTP/1.1\r\nHost: tunnel.example.com:443\r\n\r\n")
+        .write_all(
+            b"CONNECT tunnel.example.com:443 HTTP/1.1\r\nHost: tunnel.example.com:443\r\n\r\n",
+        )
         .await
         .unwrap();
     let mut established = [0u8; 39];
@@ -1802,7 +1986,10 @@ async fn uds_shutdown_tears_down_active_connect_tunnel_and_enforces_concurrency_
         .expect("3rd connection did not complete after permit was released")
         .unwrap();
     let u3_str = String::from_utf8(u3_resp).unwrap();
-    assert!(u3_str.starts_with("HTTP/1.1 200 OK\r\n"), "u3_str: {u3_str}");
+    assert!(
+        u3_str.starts_with("HTTP/1.1 200 OK\r\n"),
+        "u3_str: {u3_str}"
+    );
     assert!(u3_str.ends_with("concurrency-ok"));
 
     // Now revoke/shutdown the session while the CONNECT TLS tunnel is STILL ACTIVE.
@@ -1825,7 +2012,10 @@ async fn uds_shutdown_tears_down_active_connect_tunnel_and_enforces_concurrency_
         .expect("upstream side of active tunnel did not observe EOF on shutdown")
         .expect("upstream EOF channel closed");
 
-    assert!(!uds_path.exists(), "socket file must be removed after shutdown");
+    assert!(
+        !uds_path.exists(),
+        "socket file must be removed after shutdown"
+    );
 }
 
 #[tokio::test]
@@ -1938,8 +2128,7 @@ fn wildcard_origin_allowlist_matching_and_validation() {
             .is_allowed(&NormalizedOrigin::parse_origin("https://tutu.orange.com:8443").unwrap())
     );
     assert!(
-        !wildcard_only
-            .is_allowed(&NormalizedOrigin::parse_origin("https://s.woopic.com").unwrap())
+        !wildcard_only.is_allowed(&NormalizedOrigin::parse_origin("https://s.woopic.com").unwrap())
     );
     assert!(
         !wildcard_only
@@ -2085,7 +2274,10 @@ async fn egress_proxy_enforces_wildcard_origins_for_http_and_connect() {
     c_http.read_to_end(&mut http_resp).await.unwrap();
     t.await.unwrap().unwrap();
     let http_resp_str = String::from_utf8(http_resp).unwrap();
-    assert!(http_resp_str.starts_with("HTTP/1.1 200 OK\r\n"), "{http_resp_str}");
+    assert!(
+        http_resp_str.starts_with("HTTP/1.1 200 OK\r\n"),
+        "{http_resp_str}"
+    );
     assert!(http_resp_str.ends_with("wildcard-http-ok"));
 
     // 2. HTTPS CONNECT to wildcard subdomain with matching SNI -> 200 OK end-to-end TLS tunnel.

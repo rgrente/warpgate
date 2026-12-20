@@ -202,8 +202,8 @@ async fn peer_cred_allows_and_denies_on_real_uds() {
     assert!(matches!(err, BrokerError::UnauthorizedPeer { .. }));
 
     // 5. Empty allowlist fails closed.
-    let err = verify_peer_cred(&server_streams[4], &PeerAuthPolicy::allow_uids(vec![]))
-        .unwrap_err();
+    let err =
+        verify_peer_cred(&server_streams[4], &PeerAuthPolicy::allow_uids(vec![])).unwrap_err();
     assert!(matches!(err, BrokerError::UnauthorizedPeer { .. }));
 
     drop(clients);
@@ -283,9 +283,7 @@ fn declarative_protocol_roundtrips_and_rejects_unknown_fields() {
         format!(
             r#"{{"type":"spawn_session","session_id":"{session_id}","profile":"custom_unapproved"}}"#
         ),
-        format!(
-            r#"{{"type":"destroy_session","session_id":"{session_id}","extra":true}}"#
-        ),
+        format!(r#"{{"type":"destroy_session","session_id":"{session_id}","extra":true}}"#),
         r#"{"type":"list_sessions","filter":"*"}"#.to_owned(),
     ];
 
@@ -409,10 +407,7 @@ fn cgroup_v2_manager_falls_back_to_cgroup_procs_when_kill_file_unwritable() {
     fs::write(dir.join("cgroup.procs"), "0\n1\n99999999\n").unwrap();
 
     let method = mgr.kill_session_cgroup(session_id).unwrap();
-    assert_eq!(
-        method,
-        CgroupKillMethod::ProcsFallback { signaled_pids: 0 }
-    );
+    assert_eq!(method, CgroupKillMethod::ProcsFallback { signaled_pids: 0 });
 
     mgr.destroy_session_cgroup(session_id).unwrap();
     assert!(!dir.exists());
@@ -455,14 +450,20 @@ fn ctr_kata_runtime_builds_hardened_args_and_parses_containers() {
     };
 
     let args = runtime.build_run_args(&spec);
-    assert!(args.windows(2).any(|w| w == ["--runtime", "io.containerd.kata.v2"]));
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["--runtime", "io.containerd.kata.v2"])
+    );
     assert!(args.windows(2).any(|w| {
         w == [
             "--runtime-config-path",
             "/etc/warpgate-rbi/kata-configuration.toml",
         ]
     }));
-    assert!(args.windows(2).any(|w| w == ["--cgroup", spec.cgroup_path.as_str()]));
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["--cgroup", spec.cgroup_path.as_str()])
+    );
     assert!(args.iter().any(|a| a == "--read-only"));
 
     // Writable tmpfs mounts required under `--read-only` rootfs, WITHOUT overlaying `/etc/ssl/certs`.
@@ -858,8 +859,8 @@ async fn startup_and_periodic_orphan_reconciliation_emits_audit_events() {
         .expect("expired lease must be reaped");
     assert_eq!(entry.reason, OrphanReapReason::LeaseExpired);
     let all_events = captured.events.lock().unwrap().clone();
-    let ev = find_event(&all_events, expired_direct)
-        .expect("rbi_orphan_reaped event must be emitted");
+    let ev =
+        find_event(&all_events, expired_direct).expect("rbi_orphan_reaped event must be emitted");
     assert_eq!(
         ev.get("_type").map(String::as_str),
         Some("rbi_orphan_reaped")
@@ -956,11 +957,7 @@ async fn guest_single_shot_handshake_writes_policy_and_ca_with_0755_0644_and_clo
         & 0o777;
     assert_eq!(dir_mode, TMPFS_DIR_MODE);
 
-    let policy_mode = fs::metadata(&ack.policy_path)
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
+    let policy_mode = fs::metadata(&ack.policy_path).unwrap().permissions().mode() & 0o777;
     assert_eq!(policy_mode, TMPFS_FILE_MODE);
 
     let ca_mode = fs::metadata(&fs_paths.ca_cert_path)
@@ -1143,11 +1140,9 @@ async fn guest_loopback_proxy_forwards_streams_and_rejects_non_loopback_bind() {
     });
 
     // Bind guest loopback proxy on 127.0.0.1:0 (ephemeral loopback port for parallel test safety).
-    let forwarder = LoopbackProxyForwarder::new(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        dialer,
-    )
-    .unwrap();
+    let forwarder =
+        LoopbackProxyForwarder::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), dialer)
+            .unwrap();
     let proxy_handle = forwarder.start().await.unwrap();
     assert_eq!(
         proxy_handle.local_addr().ip(),
@@ -1321,8 +1316,7 @@ fn deploy_seccomp_and_kata_config_enforce_required_hardening() {
     }
 
     // Validate kata-configuration.toml
-    let kata_cfg =
-        fs::read_to_string(manifest_dir.join("deploy/kata-configuration.toml")).unwrap();
+    let kata_cfg = fs::read_to_string(manifest_dir.join("deploy/kata-configuration.toml")).unwrap();
     for required_line in [
         r#"internetworking_model = "none""#,
         "disable_vhost_net = true",
@@ -1411,7 +1405,9 @@ fn deploy_seccomp_and_kata_config_enforce_required_hardening() {
         "runtime stage must pin debian:trixie-slim@sha256:..."
     );
     assert!(
-        !containerfile.lines().any(|line| line.trim_start().starts_with("VOLUME ")),
+        !containerfile
+            .lines()
+            .any(|line| line.trim_start().starts_with("VOLUME ")),
         "Containerfile must not declare VOLUME directives"
     );
     for required_pkg in ["chromium", "ffmpeg", "xvfb", "ca-certificates", "libnss3"] {
@@ -1498,10 +1494,9 @@ async fn guest_handshake_bridges_open_control_stream_to_child_cdp_fds_3_and_4() 
             ),
         ]);
         let mut spawned = spawn_command_with_cdp_pipe(cmd).unwrap();
-        let outcome =
-            bridge_stream_to_cdp_pipe(stream, spawned.to_chromium, spawned.from_chromium)
-                .await
-                .unwrap();
+        let outcome = bridge_stream_to_cdp_pipe(stream, spawned.to_chromium, spawned.from_chromium)
+            .await
+            .unwrap();
         let status = match tokio::time::timeout(Duration::from_secs(2), spawned.child.wait()).await
         {
             Ok(res) => res.unwrap(),
@@ -1687,7 +1682,10 @@ async fn chromium_seccomp_bpf_enforced_in_child_blocks_af_vsock() {
             "{x32_check}",
             "sys.exit(0)\n",
         )
-        .replace("{sys_io_uring_setup}", &libc::SYS_io_uring_setup.to_string())
+        .replace(
+            "{sys_io_uring_setup}",
+            &libc::SYS_io_uring_setup.to_string(),
+        )
         .replace("{x32_check}", &x32_check),
     ]);
     #[allow(unsafe_code)]
@@ -2085,12 +2083,10 @@ async fn loopback_proxy_forwarder_bounds_concurrent_connections() {
     });
 
     let dialer = Arc::new(UdsEgressDialer::new(&egress_sock));
-    let forwarder = LoopbackProxyForwarder::new(
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
-        dialer,
-    )
-    .unwrap()
-    .with_max_concurrent_connections(2);
+    let forwarder =
+        LoopbackProxyForwarder::new(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), dialer)
+            .unwrap()
+            .with_max_concurrent_connections(2);
     let handle = forwarder.start().await.unwrap();
 
     // Hold 2 active connections to saturate the concurrency limit.
@@ -2242,7 +2238,10 @@ async fn destroy_session_during_starting_cleans_up_vm_and_frees_max_sessions_slo
         "cancelled Starting VM must be destroyed immediately"
     );
     assert!(
-        runtime.inner.destroyed_sessions().contains(&cancelled_session),
+        runtime
+            .inner
+            .destroyed_sessions()
+            .contains(&cancelled_session),
         "runtime.destroy must be invoked for cancelled Starting session"
     );
     assert!(
@@ -2527,7 +2526,10 @@ impl TestMtlsPki {
         let (ca_cert_pem, ca_issuer) = make_ca("Warpgate RBI Test Root CA");
         let (_untrusted_ca_pem, untrusted_issuer) = make_ca("Untrusted Rogue CA");
 
-        let sign_leaf = |cn: &str, sans: Vec<String>, eku: ExtendedKeyUsagePurpose, issuer: &Issuer<'_, KeyPair>| {
+        let sign_leaf = |cn: &str,
+                         sans: Vec<String>,
+                         eku: ExtendedKeyUsagePurpose,
+                         issuer: &Issuer<'_, KeyPair>| {
             let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
             let mut params = CertificateParams::new(sans).unwrap();
             let mut dn = DistinguishedName::new();
@@ -2699,7 +2701,10 @@ async fn remote_quic_broker_enforces_strict_mtls_and_rejects_missing_or_untruste
     // 2. Client certificate signed by an untrusted CA MUST fail the QUIC+mTLS handshake.
     let untrusted_ep = build_test_quic_client_endpoint(
         &pki.ca_cert_pem,
-        Some((&pki.untrusted_client_cert_pem, &pki.untrusted_client_key_pem)),
+        Some((
+            &pki.untrusted_client_cert_pem,
+            &pki.untrusted_client_key_pem,
+        )),
     );
     let untrusted_outcome = tokio::time::timeout(Duration::from_secs(5), async {
         let conn = untrusted_ep
@@ -2725,7 +2730,9 @@ async fn remote_quic_broker_enforces_strict_mtls_and_rejects_missing_or_untruste
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|e| e.get("event").map(String::as_str) == Some("rbi_broker_remote_peer_denied"))
+                .filter(|e| {
+                    e.get("event").map(String::as_str) == Some("rbi_broker_remote_peer_denied")
+                })
                 .count();
             if count >= 2 {
                 break;
@@ -2916,9 +2923,9 @@ async fn remote_quic_heartbeat_ttl_expiry_reaps_orphan_vm_cgroup_and_frees_max_s
 async fn guest_file_transfer_stage_pull_unlink_symlink_and_traversal() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use warpgate_rbi_broker::{
-        GuestFileTransferConfig, GuestFileTransferErrorCode, GuestFileTransferRequest,
-        GuestFileTransferResponse, DEFAULT_GUEST_SAS_DIR, GUEST_SAS_IN_SUBDIR,
-        GUEST_SAS_OUT_SUBDIR, GUEST_SAS_UPLOAD_FILE_MODE, handle_file_transfer_stream,
+        DEFAULT_GUEST_SAS_DIR, GUEST_SAS_IN_SUBDIR, GUEST_SAS_OUT_SUBDIR,
+        GUEST_SAS_UPLOAD_FILE_MODE, GuestFileTransferConfig, GuestFileTransferErrorCode,
+        GuestFileTransferRequest, GuestFileTransferResponse, handle_file_transfer_stream,
         prepare_guest_sas_dirs,
     };
 
@@ -2949,8 +2956,14 @@ async fn guest_file_transfer_stage_pull_unlink_symlink_and_traversal() {
         managed["DownloadDirectory"],
         format!("{DEFAULT_GUEST_SAS_DIR}/{GUEST_SAS_OUT_SUBDIR}")
     );
-    assert_eq!(managed["FileSystemReadBlockedForUrls"], serde_json::json!(["*"]));
-    assert_eq!(managed["FileSystemWriteBlockedForUrls"], serde_json::json!(["*"]));
+    assert_eq!(
+        managed["FileSystemReadBlockedForUrls"],
+        serde_json::json!(["*"])
+    );
+    assert_eq!(
+        managed["FileSystemWriteBlockedForUrls"],
+        serde_json::json!(["*"])
+    );
 
     let ft_cfg = GuestFileTransferConfig {
         sas_dir: sas_dir.clone(),
@@ -2966,7 +2979,9 @@ async fn guest_file_transfer_stage_pull_unlink_symlink_and_traversal() {
     let (mut client, server) = tokio::io::duplex(4096);
     let cfg_clone = ft_cfg.clone();
     let srv = tokio::spawn(async move {
-        handle_file_transfer_stream(server, &cfg_clone).await.unwrap();
+        handle_file_transfer_stream(server, &cfg_clone)
+            .await
+            .unwrap();
     });
     write_frame(
         &mut client,
@@ -2986,7 +3001,13 @@ async fn guest_file_transfer_stage_pull_unlink_symlink_and_traversal() {
         GuestFileTransferResponse::UploadStaged { guest_path } => guest_path,
         other => panic!("expected UploadStaged, got {other:?}"),
     };
-    assert!(guest_path.starts_with(sas_dir.join(GUEST_SAS_IN_SUBDIR).join(transfer_id.to_string())));
+    assert!(
+        guest_path.starts_with(
+            sas_dir
+                .join(GUEST_SAS_IN_SUBDIR)
+                .join(transfer_id.to_string())
+        )
+    );
     assert_eq!(guest_path.file_name().unwrap(), "report.pdf");
     assert_eq!(fs::read(&guest_path).unwrap(), payload);
     assert_eq!(
@@ -2998,7 +3019,9 @@ async fn guest_file_transfer_stage_pull_unlink_symlink_and_traversal() {
     let (mut client, server) = tokio::io::duplex(4096);
     let cfg_clone = ft_cfg.clone();
     let srv = tokio::spawn(async move {
-        handle_file_transfer_stream(server, &cfg_clone).await.unwrap();
+        handle_file_transfer_stream(server, &cfg_clone)
+            .await
+            .unwrap();
     });
     write_frame(
         &mut client,
@@ -3008,7 +3031,10 @@ async fn guest_file_transfer_stage_pull_unlink_symlink_and_traversal() {
     .unwrap();
     let resp: GuestFileTransferResponse = read_frame(&mut client).await.unwrap().unwrap();
     srv.await.unwrap();
-    assert!(matches!(resp, GuestFileTransferResponse::UploadCleaned { .. }));
+    assert!(matches!(
+        resp,
+        GuestFileTransferResponse::UploadCleaned { .. }
+    ));
     assert!(!guest_path.exists());
 
     // 3. PullDownload streams regular file and immediately unlinks it in guest.
@@ -3019,7 +3045,9 @@ async fn guest_file_transfer_stage_pull_unlink_symlink_and_traversal() {
     let (mut client, server) = tokio::io::duplex(4096);
     let cfg_clone = ft_cfg.clone();
     let srv = tokio::spawn(async move {
-        handle_file_transfer_stream(server, &cfg_clone).await.unwrap();
+        handle_file_transfer_stream(server, &cfg_clone)
+            .await
+            .unwrap();
     });
     write_frame(
         &mut client,
@@ -3039,7 +3067,10 @@ async fn guest_file_transfer_stage_pull_unlink_symlink_and_traversal() {
     client.read_exact(&mut got).await.unwrap();
     srv.await.unwrap();
     assert_eq!(got, dl_bytes);
-    assert!(!dl_path.exists(), "guest download file MUST be unlinked immediately");
+    assert!(
+        !dl_path.exists(),
+        "guest download file MUST be unlinked immediately"
+    );
 
     // 4. Symlink attack inside sas/out/<guid> is rejected via O_NOFOLLOW.
     let secret_file = tmp.path().join("secret.txt");
@@ -3050,7 +3081,9 @@ async fn guest_file_transfer_stage_pull_unlink_symlink_and_traversal() {
     let (mut client, server) = tokio::io::duplex(4096);
     let cfg_clone = ft_cfg.clone();
     let srv = tokio::spawn(async move {
-        handle_file_transfer_stream(server, &cfg_clone).await.unwrap();
+        handle_file_transfer_stream(server, &cfg_clone)
+            .await
+            .unwrap();
     });
     write_frame(
         &mut client,
@@ -3076,7 +3109,9 @@ async fn guest_file_transfer_stage_pull_unlink_symlink_and_traversal() {
         let (mut client, server) = tokio::io::duplex(4096);
         let cfg_clone = ft_cfg.clone();
         let srv = tokio::spawn(async move {
-            handle_file_transfer_stream(server, &cfg_clone).await.unwrap();
+            handle_file_transfer_stream(server, &cfg_clone)
+                .await
+                .unwrap();
         });
         write_frame(
             &mut client,
@@ -3194,7 +3229,10 @@ async fn remote_quic_0x05_file_transfer_tunnel_bridges_host_initiated_rpcs() {
     send.write_all(b"hello").await.unwrap();
     send.flush().await.unwrap();
     let resp: GuestFileTransferResponse = read_frame(&mut recv).await.unwrap().unwrap();
-    assert!(matches!(resp, GuestFileTransferResponse::UploadStaged { .. }));
+    assert!(matches!(
+        resp,
+        GuestFileTransferResponse::UploadStaged { .. }
+    ));
 
     let _ = shutdown_tx.send(true);
     let _ = ft_task.await;
@@ -3430,4 +3468,3 @@ async fn remote_quic_cdp_pipe_rejects_double_claim_unknown_and_destroying_sessio
     client_ep.close(0u32.into(), b"done");
     server_handle.shutdown().await;
 }
-

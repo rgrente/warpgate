@@ -61,7 +61,10 @@ pub struct Rfc3507IcapClient {
 
 impl Rfc3507IcapClient {
     /// Builds a validated RFC 3507 client for a named operator-managed scanner profile.
-    pub fn new(profile_name: impl Into<String>, config: &IcapScannerConfig) -> Result<Self, String> {
+    pub fn new(
+        profile_name: impl Into<String>,
+        config: &IcapScannerConfig,
+    ) -> Result<Self, String> {
         let profile_name = profile_name.into();
         config.validate(&profile_name)?;
 
@@ -80,10 +83,16 @@ impl Rfc3507IcapClient {
             .host_str()
             .ok_or_else(|| format!("missing host in ICAP URL for profile {profile_name:?}"))?
             .to_owned();
-        let port = parsed
-            .port()
-            .unwrap_or(if use_tls { DEFAULT_ICAPS_PORT } else { DEFAULT_ICAP_PORT });
-        let default_port = if use_tls { DEFAULT_ICAPS_PORT } else { DEFAULT_ICAP_PORT };
+        let port = parsed.port().unwrap_or(if use_tls {
+            DEFAULT_ICAPS_PORT
+        } else {
+            DEFAULT_ICAP_PORT
+        });
+        let default_port = if use_tls {
+            DEFAULT_ICAPS_PORT
+        } else {
+            DEFAULT_ICAP_PORT
+        };
         let host_header = if port == default_port {
             host.clone()
         } else {
@@ -128,10 +137,11 @@ impl Rfc3507IcapClient {
             let server_name = ServerName::try_from(server_name_str)
                 .map_err(|_| "invalid TLS server name".to_owned())?;
             let connector = TlsConnector::from(Arc::clone(tls_cfg));
-            let tls_stream = tokio::time::timeout(self.connect_timeout, connector.connect(server_name, tcp))
-                .await
-                .map_err(|_| "TLS handshake timeout".to_owned())?
-                .map_err(|e| format!("TLS handshake failed: {e}"))?;
+            let tls_stream =
+                tokio::time::timeout(self.connect_timeout, connector.connect(server_name, tcp))
+                    .await
+                    .map_err(|_| "TLS handshake timeout".to_owned())?
+                    .map_err(|e| format!("TLS handshake failed: {e}"))?;
             Ok(Box::new(tls_stream))
         } else {
             Ok(Box::new(tcp))
@@ -214,7 +224,8 @@ impl Rfc3507IcapClient {
                 };
             }
 
-            let eof_after_preview = u64::try_from(preview_advertised).unwrap_or(u64::MAX) >= size_bytes;
+            let eof_after_preview =
+                u64::try_from(preview_advertised).unwrap_or(u64::MAX) >= size_bytes;
             let terminator = if eof_after_preview {
                 b"0; ieof\r\n\r\n".as_slice()
             } else {
@@ -257,7 +268,10 @@ impl Rfc3507IcapClient {
             if n == 0 {
                 break;
             }
-            if let Err(e) = write_chunk(&mut *stream, &buf[..n]).await {
+            let Some(chunk) = buf.get(..n) else {
+                break;
+            };
+            if let Err(e) = write_chunk(&mut *stream, chunk).await {
                 return IcapVerdict::Unavailable {
                     reason: format!("failed streaming body chunk to ICAP: {e}"),
                 };
@@ -308,7 +322,10 @@ impl IcapScanner for Rfc3507IcapClient {
 trait IcapStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> IcapStream for T {}
 
-async fn write_chunk<W: AsyncWrite + Unpin + ?Sized>(writer: &mut W, chunk: &[u8]) -> std::io::Result<()> {
+async fn write_chunk<W: AsyncWrite + Unpin + ?Sized>(
+    writer: &mut W,
+    chunk: &[u8],
+) -> std::io::Result<()> {
     let header = format!("{:x}\r\n", chunk.len());
     writer.write_all(header.as_bytes()).await?;
     writer.write_all(chunk).await?;
@@ -327,8 +344,9 @@ async fn read_icap_response_head<R: AsyncRead + Unpin + ?Sized>(
     let mut buf = Vec::with_capacity(512);
     let mut tmp = [0u8; 1024];
     loop {
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            let head_bytes = &buf[..pos];
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+            && let Some(head_bytes) = buf.get(..pos)
+        {
             return parse_icap_head(head_bytes);
         }
         if buf.len() >= MAX_ICAP_HEADER_BYTES {
@@ -343,7 +361,9 @@ async fn read_icap_response_head<R: AsyncRead + Unpin + ?Sized>(
         }
         let remaining = MAX_ICAP_HEADER_BYTES.saturating_sub(buf.len());
         let take = n.min(remaining);
-        buf.extend_from_slice(&tmp[..take]);
+        if let Some(slice) = tmp.get(..take) {
+            buf.extend_from_slice(slice);
+        }
         if take < n {
             return Err("ICAP response headers exceeded maximum size".to_owned());
         }
@@ -351,7 +371,8 @@ async fn read_icap_response_head<R: AsyncRead + Unpin + ?Sized>(
 }
 
 fn parse_icap_head(raw: &[u8]) -> Result<ParsedIcapHead, String> {
-    let text = std::str::from_utf8(raw).map_err(|_| "ICAP response headers are not valid UTF-8".to_owned())?;
+    let text = std::str::from_utf8(raw)
+        .map_err(|_| "ICAP response headers are not valid UTF-8".to_owned())?;
     let mut lines = text.split("\r\n");
     let status_line = lines
         .next()
@@ -450,7 +471,8 @@ mod tests {
 
     use rcgen::generate_simple_self_signed;
     use rustls::ServerConfig;
-    use rustls_pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+    use rustls_pki_types::pem::PemObject;
+    use rustls_pki_types::{CertificateDer, PrivateKeyDer};
     use tempfile::NamedTempFile;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -714,7 +736,9 @@ mod tests {
                 };
                 if let Ok(mut tls) = acceptor.accept(tcp).await {
                     let _ = read_until_end_of_chunked(&mut tls).await;
-                    let _ = tls.write_all(b"ICAP/1.0 204 No Modifications\r\n\r\n").await;
+                    let _ = tls
+                        .write_all(b"ICAP/1.0 204 No Modifications\r\n\r\n")
+                        .await;
                 }
             }
         });

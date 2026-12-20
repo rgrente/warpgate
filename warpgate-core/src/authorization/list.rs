@@ -8,9 +8,8 @@ use warpgate_common::authzen::{
 };
 use warpgate_common::{AuthorizationMode, Target, TargetId, UserId, WarpgateError};
 
-use super::ExternalAuthorizer;
-use super::audit;
 use super::proof::{AuthorizationProofSource, SubjectLookupError};
+use super::{ExternalAuthorizer, audit};
 
 const SEARCH_PAGE_LIMIT: u64 = 100;
 const SEARCH_MAX_PAGES: usize = 10;

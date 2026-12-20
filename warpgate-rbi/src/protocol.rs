@@ -42,7 +42,11 @@ pub fn encode_wrbi_v2_h264_frame(
     timestamp_ms: u32,
     is_keyframe: bool,
 ) -> Vec<u8> {
-    let flags = if is_keyframe { WRBI_V2_FLAG_KEYFRAME } else { 0 };
+    let flags = if is_keyframe {
+        WRBI_V2_FLAG_KEYFRAME
+    } else {
+        0
+    };
     let mut buf = Vec::with_capacity(WRBI_V2_HEADER_LEN + annex_b.len());
     buf.extend_from_slice(WRBI_MAGIC);
     buf.push(WRBI_V2_VERSION);
@@ -59,35 +63,55 @@ pub fn encode_wrbi_v2_h264_frame(
 
 /// Decodes and validates a 24-byte `WRBI v2` binary header, returning `(header, payload_slice)`.
 pub fn decode_wrbi_v2_header(frame: &[u8]) -> Option<(WrbiV2Header, &[u8])> {
-    if frame.len() < WRBI_V2_HEADER_LEN {
+    let (header_bytes, payload) = frame.split_at_checked(WRBI_V2_HEADER_LEN)?;
+    let [
+        m0,
+        m1,
+        m2,
+        m3,
+        version,
+        format,
+        flags,
+        reserved,
+        w0,
+        w1,
+        h0,
+        h1,
+        s0,
+        s1,
+        s2,
+        s3,
+        s4,
+        s5,
+        s6,
+        s7,
+        t0,
+        t1,
+        t2,
+        t3,
+    ] = <[u8; WRBI_V2_HEADER_LEN]>::try_from(header_bytes).ok()?;
+    if [m0, m1, m2, m3] != *WRBI_MAGIC {
         return None;
     }
-    if &frame[0..4] != WRBI_MAGIC {
+    if version != WRBI_V2_VERSION {
         return None;
     }
-    if frame[4] != WRBI_V2_VERSION {
-        return None;
-    }
-    let format = frame[5];
     if format != WRBI_V2_FORMAT_H264_ANNEX_B {
         return None;
     }
-    let flags = frame[6];
     if (flags & !WRBI_V2_FLAG_KEYFRAME) != 0 {
         return None;
     }
-    if frame[7] != 0 {
+    if reserved != 0 {
         return None;
     }
-    let width = u16::from_be_bytes([frame[8], frame[9]]);
-    let height = u16::from_be_bytes([frame[10], frame[11]]);
+    let width = u16::from_be_bytes([w0, w1]);
+    let height = u16::from_be_bytes([h0, h1]);
     if width == 0 || height == 0 {
         return None;
     }
-    let seq = u64::from_be_bytes([
-        frame[12], frame[13], frame[14], frame[15], frame[16], frame[17], frame[18], frame[19],
-    ]);
-    let timestamp_ms = u32::from_be_bytes([frame[20], frame[21], frame[22], frame[23]]);
+    let seq = u64::from_be_bytes([s0, s1, s2, s3, s4, s5, s6, s7]);
+    let timestamp_ms = u32::from_be_bytes([t0, t1, t2, t3]);
     Some((
         WrbiV2Header {
             format,
@@ -97,7 +121,7 @@ pub fn decode_wrbi_v2_header(frame: &[u8]) -> Option<(WrbiV2Header, &[u8])> {
             seq,
             timestamp_ms,
         },
-        &frame[WRBI_V2_HEADER_LEN..],
+        payload,
     ))
 }
 
@@ -106,28 +130,22 @@ pub fn decode_wrbi_v2_header(frame: &[u8]) -> Option<(WrbiV2Header, &[u8])> {
 /// (IDR slice) or `nal_unit_type == 7` (SPS).
 pub fn is_h264_keyframe_au(annex_b: &[u8]) -> bool {
     let mut i = 0usize;
-    while i + 3 < annex_b.len() {
-        let nal_pos = if i + 4 < annex_b.len()
-            && annex_b[i] == 0x00
-            && annex_b[i + 1] == 0x00
-            && annex_b[i + 2] == 0x00
-            && annex_b[i + 3] == 0x01
-        {
-            Some(i + 4)
-        } else if annex_b[i] == 0x00 && annex_b[i + 1] == 0x00 && annex_b[i + 2] == 0x01 {
-            Some(i + 3)
-        } else {
-            None
-        };
-
-        if let Some(pos) = nal_pos {
-            let nal_byte = annex_b[pos];
-            if (nal_byte & 0x80) == 0 && matches!(nal_byte & 0x1F, 5 | 7) {
-                return true;
+    while let Some(rest) = annex_b.get(i..) {
+        match rest {
+            [0x00, 0x00, 0x00, 0x01, nal_byte, ..] => {
+                if (nal_byte & 0x80) == 0 && matches!(nal_byte & 0x1F, 5 | 7) {
+                    return true;
+                }
+                i += 5;
             }
-            i = pos + 1;
-        } else {
-            i += 1;
+            [0x00, 0x00, 0x01, nal_byte, ..] => {
+                if (nal_byte & 0x80) == 0 && matches!(nal_byte & 0x1F, 5 | 7) {
+                    return true;
+                }
+                i += 4;
+            }
+            [_, _, _, _, ..] => i += 1,
+            _ => break,
         }
     }
     false
@@ -348,9 +366,7 @@ impl RbiClientMessage {
             // unit variants, so explicitly require that only `"type"` is present.
             let obj: serde_json::Map<String, serde_json::Value> = serde_json::from_str(raw)?;
             if obj.len() != 1 {
-                return Err(serde::de::Error::custom(
-                    "unknown field on control message",
-                ));
+                return Err(serde::de::Error::custom("unknown field on control message"));
             }
         }
         Ok(msg)
@@ -595,8 +611,11 @@ mod tests {
 
     #[test]
     fn wrbi_v2_header_encodes_and_decodes_exact_wire_layout() {
-        let au = vec![0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xE0, 0x1F, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88];
-        let encoded = encode_wrbi_v2_h264_frame(&au, 1920, 1080, 0x0102_0304_0506_0708, 0x1122_3344, true);
+        let au = vec![
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xE0, 0x1F, 0x00, 0x00, 0x00, 0x01, 0x65, 0x88,
+        ];
+        let encoded =
+            encode_wrbi_v2_h264_frame(&au, 1920, 1080, 0x0102_0304_0506_0708, 0x1122_3344, true);
 
         assert_eq!(encoded.len(), WRBI_V2_HEADER_LEN + au.len());
         assert_eq!(&encoded[0..4], b"WRBI");
@@ -675,7 +694,9 @@ mod tests {
         // 3-byte start code IDR (nal_unit_type = 5 -> 0x25)
         assert!(is_h264_keyframe_au(&[0x00, 0x00, 0x01, 0x25, 0x88]));
         // 4-byte start code SPS (nal_unit_type = 7 -> 0x67)
-        assert!(is_h264_keyframe_au(&[0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xE0, 0x1F]));
+        assert!(is_h264_keyframe_au(&[
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xE0, 0x1F
+        ]));
         // AUD + PPS + IDR (mixed 4-byte and 3-byte start codes)
         assert!(is_h264_keyframe_au(&[
             0x00, 0x00, 0x00, 0x01, 0x09, 0x10, // AUD (type 9)
@@ -684,7 +705,9 @@ mod tests {
         ]));
 
         // Non-IDR P-slice (type 1 -> 0x41)
-        assert!(!is_h264_keyframe_au(&[0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x22]));
+        assert!(!is_h264_keyframe_au(&[
+            0x00, 0x00, 0x00, 0x01, 0x41, 0x9A, 0x22
+        ]));
         assert!(!is_h264_keyframe_au(&[0x00, 0x00, 0x01, 0x41, 0x9A, 0x22]));
         // SEI + PPS + non-IDR slice
         assert!(!is_h264_keyframe_au(&[
@@ -736,9 +759,7 @@ mod tests {
             )
             .is_err()
         );
-        assert!(
-            RbiClientMessage::parse(r#"{"type":"request_keyframe","force":true}"#).is_err()
-        );
+        assert!(RbiClientMessage::parse(r#"{"type":"request_keyframe","force":true}"#).is_err());
     }
 
     #[test]

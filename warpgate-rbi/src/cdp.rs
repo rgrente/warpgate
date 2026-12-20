@@ -1455,9 +1455,7 @@ impl CdpDriver {
                 let backend_node_id = params
                     .and_then(|p| p.get("backendNodeId"))
                     .and_then(Value::as_i64);
-                let multiple = params
-                    .and_then(|p| p.get("mode"))
-                    .and_then(Value::as_str)
+                let multiple = params.and_then(|p| p.get("mode")).and_then(Value::as_str)
                     == Some("selectMultiple");
                 return Ok(Some(CdpDriverEvent::FileChooserOpened {
                     cdp_session_id: cdp_session_id.map(ToOwned::to_owned),

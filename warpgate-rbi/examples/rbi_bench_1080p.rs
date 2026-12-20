@@ -76,8 +76,7 @@ impl Visit for TimingVisitor {
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        self.0
-            .insert(field.name().to_owned(), format!("{value:?}"));
+        self.0.insert(field.name().to_owned(), format!("{value:?}"));
     }
 }
 
@@ -85,8 +84,9 @@ impl<S: tracing::Subscriber> Layer<S> for TelemetryCaptureLayer {
     fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
         let mut visitor = TimingVisitor(HashMap::new());
         event.record(&mut visitor);
-        if visitor.0.get("message").map(String::as_str) == Some("RBI first frame delivered") {
-            let mut guard = self.timings.lock().unwrap();
+        if visitor.0.get("message").map(String::as_str) == Some("RBI first frame delivered")
+            && let Ok(mut guard) = self.timings.lock()
+        {
             guard.spawn_ms = visitor.0.get("spawn_ms").and_then(|v| v.parse().ok());
             guard.handshake_ms = visitor.0.get("handshake_ms").and_then(|v| v.parse().ok());
             guard.target_attach_ms = visitor
@@ -115,7 +115,7 @@ struct Args {
 }
 
 impl Args {
-    fn parse() -> Self {
+    fn parse() -> Result<Self, String> {
         let mut broker_socket = PathBuf::from("/run/warpgate-rbi/broker.sock");
         let mut egress_dir = PathBuf::from("/run/warpgate-rbi/egress");
         let mut cgroup_parent: Option<PathBuf> = None;
@@ -129,33 +129,63 @@ impl Args {
         let mut first_frame_timeout_secs: u64 = 30;
 
         let mut it = std::env::args().skip(1);
+        let next_val =
+            |it: &mut std::iter::Skip<std::env::Args>, flag: &str| -> Result<String, String> {
+                it.next().ok_or_else(|| format!("missing value for {flag}"))
+            };
         while let Some(arg) = it.next() {
             match arg.as_str() {
-                "--broker-socket" => broker_socket = PathBuf::from(it.next().unwrap()),
-                "--egress-dir" => egress_dir = PathBuf::from(it.next().unwrap()),
-                "--cgroup-parent" => cgroup_parent = Some(PathBuf::from(it.next().unwrap())),
-                "--target-url" => target_url = it.next().unwrap(),
-                "--mode" => mode = it.next().unwrap(),
-                "--width" => width = it.next().unwrap().parse().unwrap(),
-                "--height" => height = it.next().unwrap().parse().unwrap(),
-                "--warmup-secs" => warmup_secs = it.next().unwrap().parse().unwrap(),
-                "--window-secs" => window_secs = it.next().unwrap().parse().unwrap(),
-                "--trials" => trials = it.next().unwrap().parse().unwrap(),
-                "--first-frame-timeout-secs" => {
-                    first_frame_timeout_secs = it.next().unwrap().parse().unwrap();
+                "--broker-socket" => {
+                    broker_socket = PathBuf::from(next_val(&mut it, "--broker-socket")?)
                 }
-                other => panic!("Unknown argument: {other}"),
+                "--egress-dir" => egress_dir = PathBuf::from(next_val(&mut it, "--egress-dir")?),
+                "--cgroup-parent" => {
+                    cgroup_parent = Some(PathBuf::from(next_val(&mut it, "--cgroup-parent")?));
+                }
+                "--target-url" => target_url = next_val(&mut it, "--target-url")?,
+                "--mode" => mode = next_val(&mut it, "--mode")?,
+                "--width" => {
+                    width = next_val(&mut it, "--width")?
+                        .parse()
+                        .map_err(|e| format!("invalid --width: {e}"))?;
+                }
+                "--height" => {
+                    height = next_val(&mut it, "--height")?
+                        .parse()
+                        .map_err(|e| format!("invalid --height: {e}"))?;
+                }
+                "--warmup-secs" => {
+                    warmup_secs = next_val(&mut it, "--warmup-secs")?
+                        .parse()
+                        .map_err(|e| format!("invalid --warmup-secs: {e}"))?;
+                }
+                "--window-secs" => {
+                    window_secs = next_val(&mut it, "--window-secs")?
+                        .parse()
+                        .map_err(|e| format!("invalid --window-secs: {e}"))?;
+                }
+                "--trials" => {
+                    trials = next_val(&mut it, "--trials")?
+                        .parse()
+                        .map_err(|e| format!("invalid --trials: {e}"))?;
+                }
+                "--first-frame-timeout-secs" => {
+                    first_frame_timeout_secs = next_val(&mut it, "--first-frame-timeout-secs")?
+                        .parse()
+                        .map_err(|e| format!("invalid --first-frame-timeout-secs: {e}"))?;
+                }
+                other => return Err(format!("Unknown argument: {other}")),
             }
         }
-        assert!(
-            !target_url.is_empty(),
-            "--target-url is required (e.g. http://172.17.0.1:18080/fixture.html)"
-        );
-        assert!(
-            matches!(mode.as_str(), "wrbi-v1" | "wrbi-v2"),
-            "--mode must be wrbi-v1 or wrbi-v2"
-        );
-        Self {
+        if target_url.is_empty() {
+            return Err(
+                "--target-url is required (e.g. http://172.17.0.1:18080/fixture.html)".to_owned(),
+            );
+        }
+        if !matches!(mode.as_str(), "wrbi-v1" | "wrbi-v2") {
+            return Err("--mode must be wrbi-v1 or wrbi-v2".to_owned());
+        }
+        Ok(Self {
             broker_socket,
             egress_dir,
             cgroup_parent,
@@ -167,7 +197,7 @@ impl Args {
             window_secs,
             trials,
             first_frame_timeout_secs,
-        }
+        })
     }
 }
 
@@ -241,11 +271,19 @@ fn read_self_rss_and_hwm_mib() -> (Option<f64>, Option<f64>) {
     let mut hwm = None;
     for line in raw.lines() {
         if let Some(rest) = line.strip_prefix("VmRSS:") {
-            if let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()) {
+            if let Some(kb) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<f64>().ok())
+            {
                 rss = Some(kb / 1024.0);
             }
         } else if let Some(rest) = line.strip_prefix("VmHWM:") {
-            if let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse::<f64>().ok()) {
+            if let Some(kb) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<f64>().ok())
+            {
                 hwm = Some(kb / 1024.0);
             }
         }
@@ -258,7 +296,7 @@ fn percentile_ms(sorted: &[f64], p: f64) -> Option<f64> {
         return None;
     }
     let idx = (((sorted.len() - 1) as f64) * p).round() as usize;
-    Some(round2(sorted[idx.min(sorted.len() - 1)]))
+    sorted.get(idx.min(sorted.len() - 1)).copied().map(round2)
 }
 
 fn round2(v: f64) -> f64 {
@@ -266,8 +304,8 @@ fn round2(v: f64) -> f64 {
 }
 
 #[tokio::main]
-async fn main() {
-    let args = Args::parse();
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args = Args::parse()?;
 
     let capture = TelemetryCaptureLayer::default();
     let timings_ref = Arc::clone(&capture.timings);
@@ -279,17 +317,15 @@ async fn main() {
         .with(capture)
         .init();
 
-    let tmp_dir = tempfile::tempdir().expect("create temp warpgate state dir");
+    let tmp_dir = tempfile::tempdir()?;
     let config_path = tmp_dir.path().join("warpgate.yaml");
     let db_path = tmp_dir.path().join("db.sqlite");
     let mut wg_cfg = WarpgateConfig {
         store: WarpgateConfigStore::default(),
     };
     wg_cfg.store.database_url = Secret::new(format!("sqlite://{}?mode=rwc", db_path.display()));
-    let params = GlobalParams::new(config_path, false).expect("GlobalParams");
-    let services = Services::new(wg_cfg, None, params)
-        .await
-        .expect("Services::new");
+    let params = GlobalParams::new(config_path, false)?;
+    let services = Services::new(wg_cfg, None, params).await?;
 
     let want_h264 = args.mode == "wrbi-v2";
     let rbi_cfg = RbiManagerConfig {
@@ -343,8 +379,7 @@ async fn main() {
         provider: Set(None),
     }
     .insert(&services.db)
-    .await
-    .expect("seed bench user");
+    .await?;
 
     DbRole::ActiveModel {
         id: Set(role_id),
@@ -354,8 +389,7 @@ async fn main() {
         provider: Set(None),
     }
     .insert(&services.db)
-    .await
-    .expect("seed bench role");
+    .await?;
 
     DbUserRoleAssignment::ActiveModel {
         user_id: Set(user_id),
@@ -365,15 +399,14 @@ async fn main() {
         revoked_at: Set(None),
     }
     .insert(&services.db)
-    .await
-    .expect("seed bench user-role");
+    .await?;
 
     DbTarget::ActiveModel {
         id: Set(target_id),
         name: Set(target_name.clone()),
         description: Set(String::new()),
         kind: Set(DbTarget::TargetKind::RemoteBrowser),
-        options: Set(serde_json::to_value(&target_options).unwrap()),
+        options: Set(serde_json::to_value(&target_options)?),
         rate_limit_bytes_per_second: Set(None),
         group_id: Set(None),
         ticket_max_duration_seconds: Set(None),
@@ -384,29 +417,27 @@ async fn main() {
         provider: Set(None),
     }
     .insert(&services.db)
-    .await
-    .expect("seed bench target");
+    .await?;
 
     DbTargetRoleAssignment::ActiveModel {
         target_id: Set(target_id),
         role_id: Set(role_id),
     }
     .insert(&services.db)
-    .await
-    .expect("seed bench target-role");
+    .await?;
 
     let full_user = RequestAuthorization::UserToken {
         user_id,
         username: username.clone(),
     }
     .as_full_user()
-    .expect("FullUserAuthorization");
+    .ok_or("failed to build FullUserAuthorization")?;
 
     let mut trial_results = Vec::with_capacity(args.trials);
 
     for trial in 1..=args.trials {
-        {
-            *timings_ref.lock().unwrap() = StageTimings::default();
+        if let Ok(mut guard) = timings_ref.lock() {
+            *guard = StageTimings::default();
         }
 
         let target = Target {
@@ -444,12 +475,11 @@ async fn main() {
                 Some((args.width, args.height)),
                 Box::new(|| Box::pin(async { true })),
             )
-            .await
-            .expect("create_session");
+            .await?;
         let session = manager
             .lookup_user_session(session_id, &full_user)
             .await
-            .expect("lookup_user_session");
+            .ok_or("lookup_user_session returned None")?;
         session.cancel_disconnect_timer().await;
 
         let cgroup_dir = args
@@ -484,10 +514,11 @@ async fn main() {
                     break;
                 }
             } else if first_frame_wall_ms.is_none() && now >= ff_deadline {
-                panic!(
+                return Err(format!(
                     "Timed out waiting {}s for first frame on trial {trial}",
                     args.first_frame_timeout_secs
-                );
+                )
+                .into());
             }
 
             if let (Some(ms), Some(cg)) = (measure_start, cgroup_dir.as_deref()) {
@@ -553,7 +584,10 @@ async fn main() {
                         }
                     }
                     RbiServerMessage::Phase(SessionPhase::Closed { reason, message }) => {
-                        panic!("Session closed prematurely during trial {trial}: {reason:?} {message:?}");
+                        return Err(format!(
+                            "Session closed prematurely during trial {trial}: {reason:?} {message:?}"
+                        )
+                        .into());
                     }
                     RbiServerMessage::Frame { width, height, .. } => {
                         obs_w = width;
@@ -567,9 +601,8 @@ async fn main() {
                         if let (Some(ms), Some(me)) = (measure_start, measure_end) {
                             if recv_at >= ms && recv_at < me {
                                 if cg_cpu_start.is_none() {
-                                    cg_cpu_start = cgroup_dir
-                                        .as_deref()
-                                        .and_then(read_cgroup_usage_usec);
+                                    cg_cpu_start =
+                                        cgroup_dir.as_deref().and_then(read_cgroup_usage_usec);
                                 }
                                 if let Some(prev) = last_frame_at {
                                     inter_frame_ms
@@ -599,9 +632,8 @@ async fn main() {
                         if let (Some(ms), Some(me)) = (measure_start, measure_end) {
                             if recv_at >= ms && recv_at < me {
                                 if cg_cpu_start.is_none() {
-                                    cg_cpu_start = cgroup_dir
-                                        .as_deref()
-                                        .and_then(read_cgroup_usage_usec);
+                                    cg_cpu_start =
+                                        cgroup_dir.as_deref().and_then(read_cgroup_usage_usec);
                                 }
                                 if let Some(prev) = last_frame_at {
                                     inter_frame_ms
@@ -632,9 +664,9 @@ async fn main() {
 
         let cg_cpu_end = cgroup_dir.as_deref().and_then(read_cgroup_usage_usec);
         let vm_cgroup_cpu_pct = match (cg_cpu_start, cg_cpu_end) {
-            (Some(s), Some(e)) if e >= s => {
-                Some(round2(((e - s) as f64 / (actual_window_s * 1_000_000.0)) * 100.0))
-            }
+            (Some(s), Some(e)) if e >= s => Some(round2(
+                ((e - s) as f64 / (actual_window_s * 1_000_000.0)) * 100.0,
+            )),
             _ => None,
         };
         let vm_cgroup_memory_peak_mib = cgroup_dir
@@ -662,7 +694,10 @@ async fn main() {
         }
         let teardown_ms = teardown_start.elapsed().as_millis() as u64;
 
-        let captured = timings_ref.lock().unwrap().clone();
+        let captured = timings_ref
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
         inter_frame_ms.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
 
         let observed_transport = if wrbi_v2_frames > 0 {
@@ -737,5 +772,6 @@ async fn main() {
         target_url: args.target_url,
         trials: trial_results,
     };
-    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    println!("{}", serde_json::to_string_pretty(&report)?);
+    Ok(())
 }

@@ -30,11 +30,15 @@ impl VsockStream {
     /// Connects to `(cid, port)` over `AF_VSOCK` (`SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC`).
     pub async fn connect(cid: u32, port: u32) -> io::Result<Self> {
         let fd = create_vsock_fd()?;
+        // SAFETY: `libc::sockaddr_vm` is a C POD struct; zero-initialization is valid before setting fields.
+        #[allow(unsafe_code)]
         let mut addr: libc::sockaddr_vm = unsafe { zeroed() };
         addr.svm_family = libc::AF_VSOCK as libc::sa_family_t;
         addr.svm_port = port;
         addr.svm_cid = cid;
 
+        // SAFETY: `fd` is a valid open `AF_VSOCK` socket and `addr` is a properly initialized `sockaddr_vm`.
+        #[allow(unsafe_code)]
         let rc = unsafe {
             libc::connect(
                 fd.as_raw_fd(),
@@ -55,6 +59,8 @@ impl VsockStream {
         guard.retain_ready();
         let mut so_err: libc::c_int = 0;
         let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: `async_fd` owns a valid socket fd; `so_err` and `len` are valid stack pointers matching `SO_ERROR`.
+        #[allow(unsafe_code)]
         let rc = unsafe {
             libc::getsockopt(
                 async_fd.as_raw_fd(),
@@ -94,6 +100,8 @@ impl AsyncRead for VsockStream {
             };
 
             let unfilled = buf.initialize_unfilled();
+            // SAFETY: `self.inner` owns a valid socket fd and `unfilled` is an initialized writable byte slice.
+            #[allow(unsafe_code)]
             let rc = unsafe {
                 libc::read(
                     self.inner.as_raw_fd(),
@@ -128,6 +136,8 @@ impl AsyncWrite for VsockStream {
                 Poll::Pending => return Poll::Pending,
             };
 
+            // SAFETY: `self.inner` owns a valid socket fd and `buf` is a valid readable byte slice.
+            #[allow(unsafe_code)]
             let rc = unsafe {
                 libc::write(
                     self.inner.as_raw_fd(),
@@ -152,6 +162,8 @@ impl AsyncWrite for VsockStream {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        // SAFETY: `self.inner` owns a valid socket fd; `SHUT_WR` is a valid `shutdown(2)` flag.
+        #[allow(unsafe_code)]
         let rc = unsafe { libc::shutdown(self.inner.as_raw_fd(), libc::SHUT_WR) };
         if rc == 0 {
             Poll::Ready(Ok(()))
@@ -176,11 +188,15 @@ impl VsockListener {
     /// Binds an `AF_VSOCK` listener on `(cid, port)`.
     pub fn bind(cid: u32, port: u32) -> io::Result<Self> {
         let fd = create_vsock_fd()?;
+        // SAFETY: `libc::sockaddr_vm` is a C POD struct; zero-initialization is valid before setting fields.
+        #[allow(unsafe_code)]
         let mut addr: libc::sockaddr_vm = unsafe { zeroed() };
         addr.svm_family = libc::AF_VSOCK as libc::sa_family_t;
         addr.svm_port = port;
         addr.svm_cid = cid;
 
+        // SAFETY: `fd` is a valid open `AF_VSOCK` socket and `addr` is a properly initialized `sockaddr_vm`.
+        #[allow(unsafe_code)]
         let bind_rc = unsafe {
             libc::bind(
                 fd.as_raw_fd(),
@@ -191,6 +207,8 @@ impl VsockListener {
         if bind_rc != 0 {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: `fd` is a valid bound socket fd.
+        #[allow(unsafe_code)]
         let listen_rc = unsafe { libc::listen(fd.as_raw_fd(), 128) };
         if listen_rc != 0 {
             return Err(io::Error::last_os_error());
@@ -204,8 +222,12 @@ impl VsockListener {
     pub async fn accept(&self) -> io::Result<(VsockStream, u32)> {
         loop {
             let mut guard = self.inner.readable().await?;
+            // SAFETY: `libc::sockaddr_vm` is a C POD struct; zero-initialization is valid before `accept4` writes into it.
+            #[allow(unsafe_code)]
             let mut peer: libc::sockaddr_vm = unsafe { zeroed() };
             let mut len = size_of::<libc::sockaddr_vm>() as libc::socklen_t;
+            // SAFETY: `self.inner` owns a valid listening `AF_VSOCK` socket and `peer`/`len` are valid stack pointers.
+            #[allow(unsafe_code)]
             let conn_fd = unsafe {
                 libc::accept4(
                     self.inner.as_raw_fd(),
@@ -215,6 +237,8 @@ impl VsockListener {
                 )
             };
             if conn_fd >= 0 {
+                // SAFETY: `accept4` returned a newly created, valid, uniquely owned file descriptor.
+                #[allow(unsafe_code)]
                 let owned = unsafe { OwnedFd::from_raw_fd(conn_fd) };
                 return Ok((VsockStream::from_owned_fd(owned)?, peer.svm_cid));
             }
@@ -229,6 +253,8 @@ impl VsockListener {
 }
 
 fn create_vsock_fd() -> io::Result<OwnedFd> {
+    // SAFETY: `libc::socket` with valid `AF_VSOCK` constants has no pointer preconditions.
+    #[allow(unsafe_code)]
     let fd = unsafe {
         libc::socket(
             libc::AF_VSOCK,
@@ -239,5 +265,7 @@ fn create_vsock_fd() -> io::Result<OwnedFd> {
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `fd >= 0` is a newly created, uniquely owned socket file descriptor.
+    #[allow(unsafe_code)]
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }

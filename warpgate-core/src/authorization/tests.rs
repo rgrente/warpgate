@@ -21,12 +21,16 @@ use warpgate_common::{
     TargetOptions, Tls, User, UserId, UserSessionId, WarpgateConfig, WarpgateConfigStore,
 };
 use warpgate_db_entities::Parameters::{ConfigMigrationValues, set_config_migration_values};
-use warpgate_db_entities::{Parameters, SessionApprovalRequest, Target as TargetEntity, Ticket, User as UserEntity};
+use warpgate_db_entities::{
+    Parameters, SessionApprovalRequest, Target as TargetEntity, Ticket, User as UserEntity,
+};
 use warpgate_db_migrations::migrate_database;
 use warpgate_sso::VerifiedOidcClaims;
 
 use super::*;
-use crate::approvals::{ApprovalDecision, record_decision, record_decision_with_oidc_claims, try_web_approval_bypass};
+use crate::approvals::{
+    ApprovalDecision, record_decision, record_decision_with_oidc_claims, try_web_approval_bypass,
+};
 use crate::auth_state_store::AuthStateStore;
 use crate::cluster::Cluster;
 use crate::config_providers::{AuthorizedIdentity, DatabaseConfigProvider};
@@ -326,7 +330,10 @@ async fn external_authorizer_evaluates_pdp_projects_forward_claims_and_rechecks_
         )
         .await
         .unwrap();
-    assert!(denied.is_none(), "mid-flight identity drift must fail closed");
+    assert!(
+        denied.is_none(),
+        "mid-flight identity drift must fail closed"
+    );
 
     let seen = requests_task.await.unwrap();
     assert_eq!(seen.len(), 2);
@@ -359,8 +366,9 @@ async fn external_mode_denies_all_ticket_paths_before_lookup_and_spend() {
     .unwrap();
 
     let (base_url, _task) = mock_pdp_server(vec![]).await;
-    let ext_authorizer =
-        Arc::new(TargetAuthorizer::from_config(Some(&external_config(&base_url, false, 600))).unwrap());
+    let ext_authorizer = Arc::new(
+        TargetAuthorizer::from_config(Some(&external_config(&base_url, false, 600))).unwrap(),
+    );
     let ext_services = make_services(&db, ext_authorizer).await;
 
     // M1.1: validate_ticket & authorize_and_spend_ticket fail closed BEFORE spending
@@ -554,8 +562,9 @@ async fn try_web_approval_bypass_enforces_fresh_user_oidc_proof_within_min_grace
     .unwrap();
 
     let (base_url, _task) = mock_pdp_server(vec![]).await;
-    let ext_authorizer =
-        Arc::new(TargetAuthorizer::from_config(Some(&external_config(&base_url, false, 120))).unwrap());
+    let ext_authorizer = Arc::new(
+        TargetAuthorizer::from_config(Some(&external_config(&base_url, false, 120))).unwrap(),
+    );
     let services = make_services(&db, ext_authorizer).await;
 
     let ip = Some("10.0.0.1".parse().unwrap());
@@ -622,7 +631,13 @@ async fn try_web_approval_bypass_enforces_fresh_user_oidc_proof_within_min_grace
     assert!(
         !services
             .authorizer
-            .has_fresh_native_oidc_proof(&db, user.id, "prod", Protocol::Ssh, Duration::from_secs(120))
+            .has_fresh_native_oidc_proof(
+                &db,
+                user.id,
+                "prod",
+                Protocol::Ssh,
+                Duration::from_secs(120)
+            )
             .await
             .unwrap(),
         "Admin approval row must never satisfy user OIDC proof"
@@ -766,8 +781,9 @@ async fn revalidate_target_authorization_enforces_snapshot_equality_and_external
         (200, r#"{"decision":false}"#.to_owned()),
     ])
     .await;
-    let ext_authz =
-        Arc::new(TargetAuthorizer::from_config(Some(&external_config(&base_url, false, 600))).unwrap());
+    let ext_authz = Arc::new(
+        TargetAuthorizer::from_config(Some(&external_config(&base_url, false, 600))).unwrap(),
+    );
     let services = make_services(&db, ext_authz).await;
     let user_info = AuthStateUserInfo {
         id: user.id,

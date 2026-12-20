@@ -166,10 +166,7 @@ pub(crate) fn subject_from_verified_claims(
     }
     // An absent/malformed configured authorization claim is not equivalent to
     // a verified empty group set and therefore cannot authorize a request.
-    let groups = claims
-        .groups()
-        .ok_or(SubjectLookupError::Missing)?
-        .to_vec();
+    let groups = claims.groups().ok_or(SubjectLookupError::Missing)?.to_vec();
     let extra_claims = filter_forwarded_claims(claims.extra_claims(), forward_claims);
     Ok(AuthzenSubject {
         issuer: claims.issuer().to_owned(),

@@ -92,15 +92,21 @@ where
 
     let post_approval_check = web_client_post_approval_check(ctx, session);
 
-    Ok(match start(authorization, Some(proof), post_approval_check).await {
-        Ok(session_id) => {
-            session.record_web_client_session(session_id);
-            CreateWebClientSessionResponse::Created(Json(WebClientSessionCreated { session_id }))
-        }
-        Err(WarpgateError::SessionLimitReached) => CreateWebClientSessionResponse::TooManyRequests,
-        Err(WarpgateError::InvalidTarget) => CreateWebClientSessionResponse::NotFound,
-        Err(e) => return Err(e.into()),
-    })
+    Ok(
+        match start(authorization, Some(proof), post_approval_check).await {
+            Ok(session_id) => {
+                session.record_web_client_session(session_id);
+                CreateWebClientSessionResponse::Created(Json(WebClientSessionCreated {
+                    session_id,
+                }))
+            }
+            Err(WarpgateError::SessionLimitReached) => {
+                CreateWebClientSessionResponse::TooManyRequests
+            }
+            Err(WarpgateError::InvalidTarget) => CreateWebClientSessionResponse::NotFound,
+            Err(e) => return Err(e.into()),
+        },
+    )
 }
 
 pub async fn get_web_client_session<S, M>(

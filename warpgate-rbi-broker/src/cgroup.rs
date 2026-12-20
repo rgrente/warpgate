@@ -1,8 +1,7 @@
-use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::thread;
 use std::time::Duration;
+use std::{fs, thread};
 
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
@@ -103,7 +102,10 @@ impl CgroupManager {
 
         let write_result = (|| -> Result<(), BrokerError> {
             fs::write(dir.join("cpu.max"), limits.cpu_max_value()).map_err(|err| {
-                BrokerError::Cgroup(format!("failed to write cpu.max in {}: {err}", dir.display()))
+                BrokerError::Cgroup(format!(
+                    "failed to write cpu.max in {}: {err}",
+                    dir.display()
+                ))
             })?;
             fs::write(dir.join("memory.max"), limits.memory_max_bytes.to_string()).map_err(
                 |err| {

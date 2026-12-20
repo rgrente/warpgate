@@ -362,10 +362,8 @@ pub async fn record_decision_with_oidc_claims(
     else {
         return Ok(false);
     };
-    let extra_claims = warpgate_common::authzen::filter_forwarded_claims(
-        claims.extra_claims(),
-        forward_claims,
-    );
+    let extra_claims =
+        warpgate_common::authzen::filter_forwarded_claims(claims.extra_claims(), forward_claims);
     let groups_payload = if extra_claims.is_empty() {
         serde_json::json!(groups)
     } else {

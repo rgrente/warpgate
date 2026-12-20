@@ -558,7 +558,9 @@ mod tests {
         assert!(!is_safe_redirect_target("https://evil.com/path"));
         assert!(!is_safe_redirect_target("http://evil.com"));
         assert!(!is_safe_redirect_target("/\t/evil.com"));
-        assert!(!is_safe_redirect_target("/foo\r\nLocation: https://evil.com"));
+        assert!(!is_safe_redirect_target(
+            "/foo\r\nLocation: https://evil.com"
+        ));
     }
 
     #[test]

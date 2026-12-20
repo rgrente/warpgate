@@ -1527,10 +1527,7 @@ impl RbiServerConfig {
                         format!("broker_transports[{idx}].client_certificate"),
                         client_certificate,
                     )?;
-                    validate_rbi_path(
-                        format!("broker_transports[{idx}].client_key"),
-                        client_key,
-                    )?;
+                    validate_rbi_path(format!("broker_transports[{idx}].client_key"), client_key)?;
                     for ip in management_ips {
                         if ip.is_unspecified() {
                             return Err(RbiConfigError::UnspecifiedManagementIp {
@@ -1722,7 +1719,10 @@ mod tests {
         ] {
             let mut bad = ok.clone();
             bad.url = bad_url.into();
-            assert!(bad.validate("corp-av").is_err(), "expected {bad_url:?} rejected");
+            assert!(
+                bad.validate("corp-av").is_err(),
+                "expected {bad_url:?} rejected"
+            );
         }
 
         assert!(ok.validate("bad/profile").is_err());
@@ -1861,7 +1861,10 @@ mod tests {
         assert_eq!(parsed.sas_root_dir, None);
         assert!(parsed.enable_h264_capture);
         assert_eq!(parsed.profile, RbiSessionProfileConfig::Standard);
-        assert_eq!(parsed.max_sessions_per_user, DEFAULT_RBI_MAX_SESSIONS_PER_USER);
+        assert_eq!(
+            parsed.max_sessions_per_user,
+            DEFAULT_RBI_MAX_SESSIONS_PER_USER
+        );
         assert_eq!(parsed.max_total_sessions, DEFAULT_RBI_MAX_TOTAL_SESSIONS);
         assert_eq!(parsed.max_buffered_frames, DEFAULT_RBI_MAX_BUFFERED_FRAMES);
         assert_eq!(

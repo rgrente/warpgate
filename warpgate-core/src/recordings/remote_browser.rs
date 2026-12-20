@@ -110,16 +110,27 @@ pub enum RemoteBrowserRecordingItem {
 pub enum RbiIndexEntry {
     /// Byte offset in `data.ndjson` of an H.264 keyframe (`keyframe == true`)
     /// or periodic WRBI v1 `ImageFrame` seek anchor (at least every 2s or 1 MiB).
-    Keyframe { time: f32, offset: usize },
-    Resize { time: f32, width: u16, height: u16 },
-    Input { time: f32 },
+    Keyframe {
+        time: f32,
+        offset: usize,
+    },
+    Resize {
+        time: f32,
+        width: u16,
+        height: u16,
+    },
+    Input {
+        time: f32,
+    },
     /// Navigation, policy, or recording-gap marker rendered on the scrubber timeline.
     Event {
         time: f32,
         kind: String,
         label: String,
     },
-    End { time: f32 },
+    End {
+        time: f32,
+    },
 }
 
 /// Sanitizes a navigation URL for session recording persistence.
@@ -202,28 +213,22 @@ pub fn sanitize_recording_label(raw: &str, max_len: usize) -> String {
 /// `5` (IDR slice) or `7` (SPS).
 pub fn is_h264_keyframe_annex_b(annex_b: &[u8]) -> bool {
     let mut i = 0usize;
-    while i + 3 < annex_b.len() {
-        let nal_pos = if i + 4 < annex_b.len()
-            && annex_b[i] == 0x00
-            && annex_b[i + 1] == 0x00
-            && annex_b[i + 2] == 0x00
-            && annex_b[i + 3] == 0x01
-        {
-            Some(i + 4)
-        } else if annex_b[i] == 0x00 && annex_b[i + 1] == 0x00 && annex_b[i + 2] == 0x01 {
-            Some(i + 3)
-        } else {
-            None
-        };
-
-        if let Some(pos) = nal_pos {
-            let nal_byte = annex_b[pos];
-            if (nal_byte & 0x80) == 0 && matches!(nal_byte & 0x1F, 5 | 7) {
-                return true;
+    while let Some(rest) = annex_b.get(i..) {
+        match rest {
+            [0x00, 0x00, 0x00, 0x01, nal_byte, ..] => {
+                if (nal_byte & 0x80) == 0 && matches!(nal_byte & 0x1F, 5 | 7) {
+                    return true;
+                }
+                i += 5;
             }
-            i = pos + 1;
-        } else {
-            i += 1;
+            [0x00, 0x00, 0x01, nal_byte, ..] => {
+                if (nal_byte & 0x80) == 0 && matches!(nal_byte & 0x1F, 5 | 7) {
+                    return true;
+                }
+                i += 4;
+            }
+            [_, _, _, _, ..] => i += 1,
+            _ => break,
         }
     }
     false
@@ -362,9 +367,7 @@ impl QueueState {
         if should_audit {
             self.last_gap_audit_at = Some(now);
             let ctx = &self.audit_ctx;
-            let user_id = ctx
-                .user_id
-                .map_or_else(String::new, |id| id.0.to_string());
+            let user_id = ctx.user_id.map_or_else(String::new, |id| id.0.to_string());
             let target_id = ctx
                 .target_id
                 .map_or_else(String::new, |id| id.0.to_string());
@@ -1130,7 +1133,13 @@ impl RemoteBrowserRecorder {
         max_queued_bytes: usize,
         start_gate: Arc<tokio::sync::Notify>,
     ) -> Result<Self> {
-        Self::init_with_limits(opener, max_queued_frames, max_queued_bytes, Some(start_gate)).await
+        Self::init_with_limits(
+            opener,
+            max_queued_frames,
+            max_queued_bytes,
+            Some(start_gate),
+        )
+        .await
     }
 }
 
@@ -1355,9 +1364,7 @@ mod tests {
     #[test]
     fn h264_keyframe_and_image_magic_detection() {
         assert!(is_h264_keyframe_annex_b(SAMPLE_IDR_AU));
-        assert!(is_h264_keyframe_annex_b(&[
-            0x00, 0x00, 0x01, 0x25, 0x88
-        ]));
+        assert!(is_h264_keyframe_annex_b(&[0x00, 0x00, 0x01, 0x25, 0x88]));
         assert!(is_h264_keyframe_annex_b(&[
             0x00, 0x00, 0x00, 0x01, 0x67, 0x42
         ]));
@@ -1419,7 +1426,13 @@ mod tests {
         let data_text = String::from_utf8(data_bytes.clone()).unwrap();
         let index_text = String::from_utf8(index_bytes).unwrap();
 
-        for secret in ["alice", "TOPSECRET", "OAUTH_CODE", "OTHER_CODE", "FRAG_TOKEN"] {
+        for secret in [
+            "alice",
+            "TOPSECRET",
+            "OAUTH_CODE",
+            "OTHER_CODE",
+            "FRAG_TOKEN",
+        ] {
             assert!(
                 !data_text.contains(secret) && !index_text.contains(secret),
                 "leaked {secret} into recording files"
@@ -1440,10 +1453,7 @@ mod tests {
         assert_eq!(keyframes.len(), 2);
 
         for offset in keyframes {
-            let line = data_bytes[offset..]
-                .split(|b| *b == b'\n')
-                .next()
-                .unwrap();
+            let line = data_bytes[offset..].split(|b| *b == b'\n').next().unwrap();
             let item: RemoteBrowserRecordingItem = serde_json::from_slice(line).unwrap();
             match item {
                 RemoteBrowserRecordingItem::H264Frame { keyframe, data, .. } => {
@@ -1459,9 +1469,24 @@ mod tests {
             .filter(|l| l.contains(r#""type":"navigation""#))
             .count();
         assert_eq!(nav_count, 1);
-        assert!(entries.iter().any(|e| matches!(e, RbiIndexEntry::Resize { width: 1280, height: 720, .. })));
-        assert!(entries.iter().any(|e| matches!(e, RbiIndexEntry::Input { .. })));
-        assert!(entries.iter().any(|e| matches!(e, RbiIndexEntry::Event { kind, .. } if kind == "egress_blocked")));
+        assert!(entries.iter().any(|e| matches!(
+            e,
+            RbiIndexEntry::Resize {
+                width: 1280,
+                height: 720,
+                ..
+            }
+        )));
+        assert!(
+            entries
+                .iter()
+                .any(|e| matches!(e, RbiIndexEntry::Input { .. }))
+        );
+        assert!(
+            entries.iter().any(
+                |e| matches!(e, RbiIndexEntry::Event { kind, .. } if kind == "egress_blocked")
+            )
+        );
         assert!(matches!(entries.last(), Some(RbiIndexEntry::End { .. })));
     }
 
@@ -1470,12 +1495,15 @@ mod tests {
         let env = TestEnv::new().await;
         let rec: RemoteBrowserRecorder = env
             .recordings
-            .start(&env.session_id, RemoteBrowserRecordingMetadata::RemoteBrowser {
-                target_name: "fallback".into(),
-                target_host: "example.com".into(),
-                initial_width: 800,
-                initial_height: 600,
-            })
+            .start(
+                &env.session_id,
+                RemoteBrowserRecordingMetadata::RemoteBrowser {
+                    target_name: "fallback".into(),
+                    target_host: "example.com".into(),
+                    initial_width: 800,
+                    initial_height: 600,
+                },
+            )
             .await
             .unwrap()
             .unwrap();
@@ -1499,8 +1527,12 @@ mod tests {
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
         assert_eq!(items.len(), 2);
-        assert!(matches!(&items[0], RemoteBrowserRecordingItem::ImageFrame { format, .. } if format == "jpeg"));
-        assert!(matches!(&items[1], RemoteBrowserRecordingItem::ImageFrame { format, .. } if format == "webp"));
+        assert!(
+            matches!(&items[0], RemoteBrowserRecordingItem::ImageFrame { format, .. } if format == "jpeg")
+        );
+        assert!(
+            matches!(&items[1], RemoteBrowserRecordingItem::ImageFrame { format, .. } if format == "webp")
+        );
 
         let entries: Vec<RbiIndexEntry> = String::from_utf8(index_bytes)
             .unwrap()
@@ -1554,7 +1586,10 @@ mod tests {
         .unwrap();
         let opener = RecordingWriterOpener {
             storage,
-            completion: crate::recordings::writer::RecordingCompletion::new(env.db.clone(), model.id),
+            completion: crate::recordings::writer::RecordingCompletion::new(
+                env.db.clone(),
+                model.id,
+            ),
             model,
             db: env.db.clone(),
             live: env.recordings.live.clone(),
@@ -1564,10 +1599,9 @@ mod tests {
         };
         let construction = opener.completion.register_writer().await;
         // Max 2 frames, max 64 bytes while writer is paused at `gate`.
-        let rec =
-            RemoteBrowserRecorder::new_with_test_gate(&opener, 2, 64, Arc::clone(&gate))
-                .await
-                .unwrap();
+        let rec = RemoteBrowserRecorder::new_with_test_gate(&opener, 2, 64, Arc::clone(&gate))
+            .await
+            .unwrap();
         construction.finished(None).await.unwrap();
         rec.attach_audit_context(
             UserId(Uuid::new_v4()),
@@ -1613,7 +1647,11 @@ mod tests {
                 _ => None,
             })
             .expect("expected RecordingGap marker");
-        assert!(gap.0 >= 3, "expected at least 3 dropped frames, got {}", gap.0);
+        assert!(
+            gap.0 >= 3,
+            "expected at least 3 dropped frames, got {}",
+            gap.0
+        );
         assert_eq!(gap.1, GAP_REASON_BACKPRESSURE);
 
         let entries: Vec<RbiIndexEntry> = String::from_utf8(index_bytes)
@@ -1629,9 +1667,7 @@ mod tests {
 
         let audit_events = capture.0.lock().unwrap();
         assert!(
-            audit_events
-                .iter()
-                .any(|(ev, _)| ev == "rbi_recording_gap"),
+            audit_events.iter().any(|(ev, _)| ev == "rbi_recording_gap"),
             "expected rbi_recording_gap audit warning, got {audit_events:?}"
         );
     }
@@ -1721,7 +1757,11 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(gaps.len(), 2, "expected 2 RecordingGap markers, got {gaps:?}");
+        assert_eq!(
+            gaps.len(),
+            2,
+            "expected 2 RecordingGap markers, got {gaps:?}"
+        );
         assert_eq!(gaps[0], (1, GAP_REASON_BACKPRESSURE));
         assert_eq!(gaps[1], (1, GAP_REASON_OVERSIZED_FRAME));
     }

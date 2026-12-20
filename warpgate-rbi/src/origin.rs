@@ -455,12 +455,11 @@ fn validate_wildcard_host(host: &str, raw_label: &str) -> Result<String, EgressP
         });
     }
 
-    let parsed_suffix = Url::parse(&format!("https://{suffix}")).map_err(|_| {
-        EgressProxyError::InvalidOrigin {
+    let parsed_suffix =
+        Url::parse(&format!("https://{suffix}")).map_err(|_| EgressProxyError::InvalidOrigin {
             origin: sanitize_for_error(raw_label),
             reason: "wildcard domain suffix is invalid".to_owned(),
-        }
-    })?;
+        })?;
 
     let canonical_suffix = match parsed_suffix.host() {
         Some(Host::Domain(domain)) => domain.to_ascii_lowercase(),

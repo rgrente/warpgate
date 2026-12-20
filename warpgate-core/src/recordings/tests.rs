@@ -4,7 +4,6 @@
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
-
 use poem::http::{Method, StatusCode};
 use poem::listener::{Acceptor, Listener, TcpListener};
 use poem::{Request, Response};

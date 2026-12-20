@@ -191,7 +191,8 @@ impl RbiSandboxLauncher for RecordingMockLauncher {
         let _ = peer.outbound_events.send(attach_evt).await;
         self.peers.lock().await.push((session_id, peer));
 
-        let mut inst = RbiSandboxInstance::without_teardown(Arc::clone(&transport) as Arc<dyn CdpTransport>);
+        let mut inst =
+            RbiSandboxInstance::without_teardown(Arc::clone(&transport) as Arc<dyn CdpTransport>);
         if self.enable_h264 {
             let (tx, rx) = mpsc::channel(32);
             self.media_txs.lock().unwrap().push((session_id, tx));
@@ -210,14 +211,19 @@ impl RbiSandboxLauncher for RecordingMockLauncher {
         cancel: CancellationToken,
         _policy_event_sink: Option<warpgate_rbi::PolicyEventSink>,
     ) -> Result<RbiSandboxInstance, RbiError> {
-        self.launch_cancellable(session_id, options, metadata, viewport, resolved_auth, cancel)
-            .await
+        self.launch_cancellable(
+            session_id,
+            options,
+            metadata,
+            viewport,
+            resolved_auth,
+            cancel,
+        )
+        .await
     }
 }
 
-async fn wait_for_ended_recording(
-    services: &Services,
-) -> Recording::Model {
+async fn wait_for_ended_recording(services: &Services) -> Recording::Model {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if let Some(model) = Recording::Entity::find()
@@ -456,7 +462,12 @@ async fn wrbi_v2_records_all_frames_pre_outbox_even_for_wrbi_v1_or_slow_viewer_a
     )));
     assert!(items.iter().any(|i| matches!(
         i,
-        RemoteBrowserRecordingItem::PointerInput { x: 320, y: 240, buttons: 1, .. }
+        RemoteBrowserRecordingItem::PointerInput {
+            x: 320,
+            y: 240,
+            buttons: 1,
+            ..
+        }
     )));
     assert!(items.iter().any(|i| matches!(
         i,
@@ -569,14 +580,21 @@ async fn wrbi_v1_jpeg_fallback_records_rate_capped_image_frames() {
         .iter()
         .filter(|i| matches!(i, RemoteBrowserRecordingItem::ImageFrame { format, .. } if format == "jpeg"))
         .count();
-    assert_eq!(img_count, 2, "expected 10 fps cap to retain 2 frames, got {img_count}");
+    assert_eq!(
+        img_count, 2,
+        "expected 10 fps cap to retain 2 frames, got {img_count}"
+    );
 
     let entries: Vec<RbiIndexEntry> = String::from_utf8(index_bytes)
         .unwrap()
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert!(entries.iter().any(|e| matches!(e, RbiIndexEntry::Keyframe { .. })));
+    assert!(
+        entries
+            .iter()
+            .any(|e| matches!(e, RbiIndexEntry::Keyframe { .. }))
+    );
     assert!(matches!(entries.last(), Some(RbiIndexEntry::End { .. })));
 }
 
@@ -618,7 +636,8 @@ async fn termination_paths_timeout_crash_and_egress_auth_failed_finalize_recordi
     {
         let (_dir, services) = make_services(true).await;
         let launcher = Arc::new(RecordingMockLauncher::new(false));
-        let manager = RbiClientManager::with_launcher(RbiManagerConfig::default(), launcher.clone());
+        let manager =
+            RbiClientManager::with_launcher(RbiManagerConfig::default(), launcher.clone());
         let user_id = UserId(Uuid::new_v4());
         let target = make_rbi_target("crash-app", "https://crash.example.com/");
         let sid = manager

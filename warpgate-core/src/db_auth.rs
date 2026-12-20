@@ -434,6 +434,9 @@ mod tests {
             supported_credential_kinds(true),
             &[CredentialKind::Password, CredentialKind::WebUserApproval]
         );
-        assert_eq!(supported_credential_kinds(false), &[CredentialKind::Password]);
+        assert_eq!(
+            supported_credential_kinds(false),
+            &[CredentialKind::Password]
+        );
     }
 }

@@ -337,9 +337,7 @@ pub fn is_valid_canonical_mime_type(mime: &str) -> bool {
             return false;
         }
         bytes.all(|b| {
-            b.is_ascii_lowercase()
-                || b.is_ascii_digit()
-                || matches!(b, b'.' | b'+' | b'-' | b'_')
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'+' | b'-' | b'_')
         })
     };
     valid_part(top) && valid_part(sub)
@@ -1317,10 +1315,9 @@ pub fn validate_egress_header_value(value: &str) -> Result<(), String> {
     if value.is_empty() {
         return Err("custom header value must not be empty".to_owned());
     }
-    if value
-        .bytes()
-        .any(|b| b == b'\r' || b == b'\n' || b == b'\0' || (b != b'\t' && !(0x20..=0x7e).contains(&b)))
-    {
+    if value.bytes().any(|b| {
+        b == b'\r' || b == b'\n' || b == b'\0' || (b != b'\t' && !(0x20..=0x7e).contains(&b))
+    }) {
         return Err(
             "custom header value must contain only visible ASCII characters, spaces, or tabs"
                 .to_owned(),
@@ -1374,8 +1371,9 @@ pub fn validate_egress_mtls_pair(
         .map_err(|e| format!("invalid client private key PEM: {e}"))?;
     let mut cfg = configure_tls_connector(ServerVerification::Skip, crypto_level)
         .map_err(|e| format!("failed to initialize TLS config for mTLS validation: {e}"))?;
-    set_client_certificate(&mut cfg, cert_pem.as_bytes(), key_pem.as_bytes())
-        .map_err(|e| format!("client certificate and private key do not match or are invalid: {e}"))?;
+    set_client_certificate(&mut cfg, cert_pem.as_bytes(), key_pem.as_bytes()).map_err(|e| {
+        format!("client certificate and private key do not match or are invalid: {e}")
+    })?;
     Ok(certs)
 }
 
@@ -1418,13 +1416,14 @@ impl TargetRemoteBrowserOptions {
                         let revealed = stored
                             .reveal()
                             .map_err(|e| format!("failed to decrypt basic auth password: {e}"))?;
-                        validate_egress_basic_credentials(&auth.username, revealed.expose_secret())?;
+                        validate_egress_basic_credentials(
+                            &auth.username,
+                            revealed.expose_secret(),
+                        )?;
                     }
                     MaybeSecretRef::Reference(_) => {}
                     MaybeSecretRef::Malformed(_) => {
-                        return Err(
-                            "malformed secret reference in basic auth password".to_owned(),
-                        );
+                        return Err("malformed secret reference in basic auth password".to_owned());
                     }
                 }
             }
@@ -1518,9 +1517,7 @@ impl TargetRemoteBrowserOptions {
             ));
         }
         if policy.max_file_size_bytes > policy.max_session_total_bytes {
-            return Err(
-                "max_file_size_bytes must not exceed max_session_total_bytes".to_owned(),
-            );
+            return Err("max_file_size_bytes must not exceed max_session_total_bytes".to_owned());
         }
         if policy.max_files_per_session == 0
             || policy.max_files_per_session > MAX_RBI_FILES_PER_SESSION
@@ -1542,7 +1539,9 @@ impl TargetRemoteBrowserOptions {
                 ));
             }
             if !seen.insert(mime.as_str()) {
-                return Err(format!("duplicate MIME type {mime:?} in allowed_mime_types"));
+                return Err(format!(
+                    "duplicate MIME type {mime:?} in allowed_mime_types"
+                ));
             }
         }
         if let Some(profile) = &policy.icap_profile
@@ -2253,14 +2252,21 @@ mod tests {
             assert_eq!(rbi["url"], "https://app.example.com:8443/start?tab=1");
             assert_eq!(
                 rbi["allowed_origins"],
-                json!(["https://app.example.com:8443", "https://extra.example.com/", ""])
+                json!([
+                    "https://app.example.com:8443",
+                    "https://extra.example.com/",
+                    ""
+                ])
             );
             assert_eq!(rbi["allow_private_egress"], false);
         }
 
         // URL without credentials is untouched (no spurious normalization).
         for (url, redacted) in [
-            ("https://app.example.com/a@b?c=@", "https://app.example.com/a@b?c=@"),
+            (
+                "https://app.example.com/a@b?c=@",
+                "https://app.example.com/a@b?c=@",
+            ),
             ("HTTPS://App.Example.Com", "HTTPS://App.Example.Com"),
             ("https://a:b@c@app.example.com", "https://app.example.com/"),
             ("u:p@app.example.com/x", ""),
@@ -2472,7 +2478,11 @@ mod tests {
                 },
                 ..Default::default()
             };
-            assert_eq!(opts.validate_egress_auth().is_ok(), expect_ok, "{user:?}/{pass:?}");
+            assert_eq!(
+                opts.validate_egress_auth().is_ok(),
+                expect_ok,
+                "{user:?}/{pass:?}"
+            );
         }
 
         // Bearer validation: empty, whitespace, CTL rejected.
@@ -2659,10 +2669,21 @@ mod tests {
             url: "https://app.internal".into(),
             ..Default::default()
         };
-        assert_eq!(opts.transfer_policy.file_transfer.max_file_size_bytes, 25 * 1024 * 1024);
-        assert_eq!(opts.transfer_policy.file_transfer.max_session_total_bytes, 100 * 1024 * 1024);
+        assert_eq!(
+            opts.transfer_policy.file_transfer.max_file_size_bytes,
+            25 * 1024 * 1024
+        );
+        assert_eq!(
+            opts.transfer_policy.file_transfer.max_session_total_bytes,
+            100 * 1024 * 1024
+        );
         assert_eq!(opts.transfer_policy.file_transfer.max_files_per_session, 20);
-        assert!(opts.transfer_policy.file_transfer.allowed_mime_types.is_empty());
+        assert!(
+            opts.transfer_policy
+                .file_transfer
+                .allowed_mime_types
+                .is_empty()
+        );
         assert!(opts.transfer_policy.file_transfer.icap_profile.is_none());
         assert!(opts.validate_file_transfer_policy().is_ok());
 
@@ -2675,10 +2696,19 @@ mod tests {
         assert!(opts.validate_file_transfer_policy().is_ok());
 
         // Reject wildcards, uppercase, parameters, duplicates.
-        for bad_mime in ["*/*", "image/*", "Application/PDF", "text/plain; charset=utf-8", ""] {
+        for bad_mime in [
+            "*/*",
+            "image/*",
+            "Application/PDF",
+            "text/plain; charset=utf-8",
+            "",
+        ] {
             let mut bad = opts.clone();
             bad.transfer_policy.file_transfer.allowed_mime_types = vec![bad_mime.into()];
-            assert!(bad.validate_file_transfer_policy().is_err(), "expected {bad_mime:?} rejected");
+            assert!(
+                bad.validate_file_transfer_policy().is_err(),
+                "expected {bad_mime:?} rejected"
+            );
         }
         let mut dup = opts.clone();
         dup.transfer_policy.file_transfer.allowed_mime_types =
@@ -2688,15 +2718,27 @@ mod tests {
         // Reject max_file_size_bytes > max_session_total_bytes and out-of-range bounds.
         let mut bad_quota = opts.clone();
         bad_quota.transfer_policy.file_transfer.max_file_size_bytes = 500;
-        bad_quota.transfer_policy.file_transfer.max_session_total_bytes = 499;
+        bad_quota
+            .transfer_policy
+            .file_transfer
+            .max_session_total_bytes = 499;
         assert!(bad_quota.validate_file_transfer_policy().is_err());
 
         let mut bad_files = opts.clone();
-        bad_files.transfer_policy.file_transfer.max_files_per_session = 201;
+        bad_files
+            .transfer_policy
+            .file_transfer
+            .max_files_per_session = 201;
         assert!(bad_files.validate_file_transfer_policy().is_err());
 
         // Reject invalid icap_profile names (including URLs attempting SSRF).
-        for bad_profile in ["icap://169.254.169.254/av", "../evil", "", "a b", "bad/name"] {
+        for bad_profile in [
+            "icap://169.254.169.254/av",
+            "../evil",
+            "",
+            "a b",
+            "bad/name",
+        ] {
             let mut bad = opts.clone();
             bad.transfer_policy.file_transfer.icap_profile = Some(bad_profile.into());
             assert!(

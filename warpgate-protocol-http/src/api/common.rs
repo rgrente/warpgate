@@ -425,7 +425,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remote_browser_external_mode_authorize_and_post_approval_detects_revocation_and_claims_expiry() {
+    async fn remote_browser_external_mode_authorize_and_post_approval_detects_revocation_and_claims_expiry()
+     {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Mutex as StdMutex};
 
@@ -478,8 +479,7 @@ mod tests {
         let mut config = WarpgateConfig {
             store: WarpgateConfigStore::default(),
         };
-        config.store.database_url =
-            Secret::new(format!("sqlite://{}?mode=rwc", db_path.display()));
+        config.store.database_url = Secret::new(format!("sqlite://{}?mode=rwc", db_path.display()));
         config.store.authorization = Some(AuthorizationConfig {
             mode: AuthorizationMode::External,
             authzen: Some(AuthzenYamlConfig {
@@ -707,7 +707,9 @@ mod tests {
                 200 => Json(serde_json::json!({ "decision": true })).into_response(),
                 403 => Json(serde_json::json!({ "decision": false })).into_response(),
                 status => Response::builder()
-                    .status(StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR))
+                    .status(
+                        StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                    )
                     .body("pdp error"),
             }
         }
@@ -737,8 +739,7 @@ mod tests {
         let mut config = WarpgateConfig {
             store: WarpgateConfigStore::default(),
         };
-        config.store.database_url =
-            Secret::new(format!("sqlite://{}?mode=rwc", db_path.display()));
+        config.store.database_url = Secret::new(format!("sqlite://{}?mode=rwc", db_path.display()));
         config.store.authorization = Some(AuthorizationConfig {
             mode: AuthorizationMode::External,
             authzen: Some(AuthzenYamlConfig {

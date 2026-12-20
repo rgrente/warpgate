@@ -129,10 +129,9 @@ pub async fn open_remote_tunnel_stream(
     kind: RemoteStreamKind,
     session_id: Uuid,
 ) -> Result<QuicBiStream, BrokerError> {
-    let (mut send, recv) = conn
-        .open_bi()
-        .await
-        .map_err(|err| BrokerError::Transport(format!("failed to open QUIC tunnel stream: {err}")))?;
+    let (mut send, recv) = conn.open_bi().await.map_err(|err| {
+        BrokerError::Transport(format!("failed to open QUIC tunnel stream: {err}"))
+    })?;
     let mut header = [0u8; 17];
     if let Some((first, rest)) = header.split_first_mut() {
         *first = kind.as_byte();
@@ -600,7 +599,9 @@ where
     let mut read = 0usize;
     while read < len_buf.len() {
         let Some(slice) = len_buf.get_mut(read..) else {
-            return Err(BrokerError::Protocol("internal frame buffer error".to_owned()));
+            return Err(BrokerError::Protocol(
+                "internal frame buffer error".to_owned(),
+            ));
         };
         let n = reader.read(slice).await?;
         if n == 0 {

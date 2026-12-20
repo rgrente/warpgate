@@ -255,7 +255,10 @@ impl WarpgateServerHandle {
         Ok(target_session.id)
     }
 
-    pub(crate) async fn needs_target_approval(&self, target: &Target) -> Result<bool, WarpgateError> {
+    pub(crate) async fn needs_target_approval(
+        &self,
+        target: &Target,
+    ) -> Result<bool, WarpgateError> {
         if !target.require_approval {
             return Ok(false);
         }

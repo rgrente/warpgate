@@ -307,8 +307,7 @@ impl TargetAuthorizer {
             return Ok(None);
         }
         let auth =
-            TargetAuthorization::<O>::try_new_specific(user_info, target, protocol, ticket_id)
-                .ok();
+            TargetAuthorization::<O>::try_new_specific(user_info, target, protocol, ticket_id).ok();
         Ok(auth)
     }
 
@@ -461,12 +460,10 @@ impl TargetAuthorizer {
     ) -> Result<bool, WarpgateError> {
         match &self.backend {
             AuthorizationBackend::Local => Ok(true),
-            AuthorizationBackend::External(ext) => {
-                Ok(self
-                    .evaluate_external(ext, db, user_info.id, target, protocol, proof)
-                    .await
-                    == ExternalEvalOutcome::Allowed)
-            }
+            AuthorizationBackend::External(ext) => Ok(self
+                .evaluate_external(ext, db, user_info.id, target, protocol, proof)
+                .await
+                == ExternalEvalOutcome::Allowed),
         }
     }
 
@@ -569,7 +566,14 @@ impl TargetAuthorizer {
                     return Ok(false);
                 };
                 Ok(self
-                    .evaluate_external(ext, &services.db, user_info.id, &current_target, protocol, proof)
+                    .evaluate_external(
+                        ext,
+                        &services.db,
+                        user_info.id,
+                        &current_target,
+                        protocol,
+                        proof,
+                    )
                     .await
                     == ExternalEvalOutcome::Allowed)
             }

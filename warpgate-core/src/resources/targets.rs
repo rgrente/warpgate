@@ -496,20 +496,21 @@ mod tests {
 
         let fake_key_pem = "-----BEGIN PRIVATE KEY-----\nMIIBVQIBADANBgkqhkiG9w0BAQEFAASCAT8wggE7AgEAAkEA\n-----END PRIVATE KEY-----\n";
 
-        let make_req = |name: &str, description: Option<&str>, options: TargetRemoteBrowserOptions| {
-            TargetDataRequest {
-                name: name.into(),
-                description: description.map(str::to_owned),
-                options: TargetOptions::RemoteBrowser(options),
-                rate_limit_bytes_per_second: None,
-                group_id: None,
-                ticket_max_duration_seconds: None,
-                ticket_requests_disabled: false,
-                ticket_require_approval: false,
-                require_approval: false,
-                ticket_max_uses: None,
-            }
-        };
+        let make_req =
+            |name: &str, description: Option<&str>, options: TargetRemoteBrowserOptions| {
+                TargetDataRequest {
+                    name: name.into(),
+                    description: description.map(str::to_owned),
+                    options: TargetOptions::RemoteBrowser(options),
+                    rate_limit_bytes_per_second: None,
+                    group_id: None,
+                    ticket_max_duration_seconds: None,
+                    ticket_requests_disabled: false,
+                    ticket_require_approval: false,
+                    require_approval: false,
+                    ticket_max_uses: None,
+                }
+            };
 
         // 1. Pasting private key into `certificate` is rejected with InvalidEgressAuth.
         let bad_cert_req = make_req(
@@ -569,8 +570,10 @@ mod tests {
                 ..Default::default()
             },
         );
-        let created_model: DbTarget::Model =
-            create(&db, Actor::Admin, &valid_req).await.unwrap().skip_audit();
+        let created_model: DbTarget::Model = create(&db, Actor::Admin, &valid_req)
+            .await
+            .unwrap()
+            .skip_audit();
 
         // Reload as Target config (as GET /targets/:id returns to TargetsEdit admins),
         // mutate description only, and update without touching inline secrets.

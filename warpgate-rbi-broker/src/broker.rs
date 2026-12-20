@@ -11,9 +11,7 @@ use tokio::sync::{Mutex, Notify, watch};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
-use crate::audit::{
-    OrphanReapReason, OrphanReapSource, emit_orphan_reaped, emit_peer_denied,
-};
+use crate::audit::{OrphanReapReason, OrphanReapSource, emit_orphan_reaped, emit_peer_denied};
 use crate::cgroup::CgroupManager;
 use crate::error::BrokerError;
 use crate::peer_cred::{PeerAuthPolicy, verify_peer_cred};
@@ -158,7 +156,8 @@ impl KernelEgressRouter {
     fn try_acquire_target(
         &self,
         peer_cid: u32,
-    ) -> Result<(KernelEgressTarget, tokio::sync::OwnedSemaphorePermit), KernelEgressRejectReason> {
+    ) -> Result<(KernelEgressTarget, tokio::sync::OwnedSemaphorePermit), KernelEgressRejectReason>
+    {
         let route = self
             .routes
             .lock()
@@ -384,7 +383,9 @@ impl BrokerService {
 
     /// Computes the broker-controlled host vsock UDS path for `session_id`.
     pub fn vsock_uds_path(&self, session_id: Uuid) -> PathBuf {
-        self.config.vsock_dir.join(format!("rbi-{session_id}.vsock"))
+        self.config
+            .vsock_dir
+            .join(format!("rbi-{session_id}.vsock"))
     }
 
     /// Computes the broker-controlled host media UDS path (`vsock:3130`) for `session_id`.
@@ -496,7 +497,10 @@ impl BrokerService {
             )));
         }
         lease.cdp_claimed = true;
-        Ok((lease.guest_control_target.clone(), lease.cancel_tx.subscribe()))
+        Ok((
+            lease.guest_control_target.clone(),
+            lease.cancel_tx.subscribe(),
+        ))
     }
 
     /// Resolves the guest control/vsock target and cancellation receiver for a host-initiated
@@ -518,7 +522,10 @@ impl BrokerService {
                 lease.state
             )));
         }
-        Ok((lease.guest_control_target.clone(), lease.cancel_tx.subscribe()))
+        Ok((
+            lease.guest_control_target.clone(),
+            lease.cancel_tx.subscribe(),
+        ))
     }
 
     /// Tunnels a guest egress stream (`vsock:3129`) back to Warpgate over a `0x03` QUIC stream
@@ -656,18 +663,18 @@ impl BrokerService {
         let media_uds_path = self.media_uds_path(session_id);
         let file_transfer_uds_path = self.file_transfer_uds_path(session_id);
         let now = Instant::now();
-        let expires_at = now
-            .checked_add(self.config.max_lease_ttl)
-            .unwrap_or(now);
+        let expires_at = now.checked_add(self.config.max_lease_ttl).unwrap_or(now);
         let remote_conn = remote_conn.map(|c| Arc::new(std::sync::RwLock::new(c)));
         let remote_heartbeat_deadline = remote_conn.as_ref().map(|_| {
             now.checked_add(self.config.heartbeat_ttl)
                 .unwrap_or(now)
                 .min(expires_at)
         });
-        let remote_egress_semaphore = remote_conn
-            .as_ref()
-            .map(|_| Arc::new(tokio::sync::Semaphore::new(DEFAULT_MAX_VSOCK_EGRESS_CONNS_PER_CID)));
+        let remote_egress_semaphore = remote_conn.as_ref().map(|_| {
+            Arc::new(tokio::sync::Semaphore::new(
+                DEFAULT_MAX_VSOCK_EGRESS_CONNS_PER_CID,
+            ))
+        });
         let (cancel_tx, _cancel_rx) = watch::channel(false);
 
         let (warm_slot, runtime_id) = {
@@ -747,7 +754,9 @@ impl BrokerService {
                 self.leases.lock().await.remove(&session_id);
                 self.warm_notify.notify_one();
                 return Err(if was_cancelled {
-                    BrokerError::Runtime(format!("session {session_id} was cancelled while starting"))
+                    BrokerError::Runtime(format!(
+                        "session {session_id} was cancelled while starting"
+                    ))
                 } else {
                     BrokerError::SessionNotFound(session_id)
                 });
@@ -852,7 +861,8 @@ impl BrokerService {
                     .await;
                     return Err(err);
                 }
-            } else if let Some(kata_hvsock) = resolve_kata_hvsock_target(&task_info.vsock_uds_path) {
+            } else if let Some(kata_hvsock) = resolve_kata_hvsock_target(&task_info.vsock_uds_path)
+            {
                 guest_control_target = GuestControlTarget::KataHvsock {
                     hvsock_path: kata_hvsock.clone(),
                 };
@@ -892,7 +902,8 @@ impl BrokerService {
                     }
                 }
             } else {
-                guest_control_target = GuestControlTarget::LocalUds(task_info.vsock_uds_path.clone());
+                guest_control_target =
+                    GuestControlTarget::LocalUds(task_info.vsock_uds_path.clone());
                 let remote_egress_uds = self.remote_egress_uds_path(session_id);
                 let sem = remote_egress_semaphore.clone().unwrap_or_else(|| {
                     Arc::new(tokio::sync::Semaphore::new(
@@ -1299,17 +1310,10 @@ impl BrokerService {
                     .collect()
             };
 
-            let cgroup_sessions: HashSet<Uuid> = self
-                .cgroup
-                .list_session_cgroups()?
-                .into_iter()
-                .collect();
-            let runtime_sessions: HashSet<Uuid> = self
-                .runtime
-                .list_tasks()
-                .await?
-                .into_iter()
-                .collect();
+            let cgroup_sessions: HashSet<Uuid> =
+                self.cgroup.list_session_cgroups()?.into_iter().collect();
+            let runtime_sessions: HashSet<Uuid> =
+                self.runtime.list_tasks().await?.into_iter().collect();
 
             // 1. Identify expired leases (max_lease_ttl OR remote heartbeat_ttl), skipping any
             //    currently tearing down via `destroy_session`, and mark them `Destroying` BEFORE
@@ -1330,7 +1334,12 @@ impl BrokerService {
                     } else {
                         None
                     }?;
-                    Some((*id, lease.runtime_id, reason, lease.state == SessionState::Starting))
+                    Some((
+                        *id,
+                        lease.runtime_id,
+                        reason,
+                        lease.state == SessionState::Starting,
+                    ))
                 })
                 .collect();
 
@@ -1365,7 +1374,10 @@ impl BrokerService {
                 if active_runtime_ids.contains(&id) || to_reap.contains_key(&id) {
                     continue;
                 }
-                let source = match (cgroup_sessions.contains(&id), runtime_sessions.contains(&id)) {
+                let source = match (
+                    cgroup_sessions.contains(&id),
+                    runtime_sessions.contains(&id),
+                ) {
                     (true, true) => OrphanReapSource::Both,
                     (true, false) => OrphanReapSource::Cgroup,
                     (false, true) => OrphanReapSource::Runtime,
@@ -1497,7 +1509,10 @@ impl BrokerService {
                     break;
                 }
                 let active_leases = warm_service.leases.lock().await.len();
-                let headroom = warm_service.config.max_sessions.saturating_sub(active_leases);
+                let headroom = warm_service
+                    .config
+                    .max_sessions
+                    .saturating_sub(active_leases);
                 let target = max_warm.min(headroom);
                 let current = warm_service.warm_pool.lock().await.len();
                 let inflight = warm_service.warm_inflight.lock().await.len();
@@ -1649,10 +1664,7 @@ impl BrokerService {
                     if !meta.file_type().is_socket() {
                         return Err(BrokerError::Io(std::io::Error::new(
                             std::io::ErrorKind::AlreadyExists,
-                            format!(
-                                "refusing to unlink non-socket path at {}",
-                                path.display()
-                            ),
+                            format!("refusing to unlink non-socket path at {}", path.display()),
                         )));
                     }
                 }
@@ -1699,7 +1711,7 @@ fn spawn_hvsock_egress_bridge(
         BrokerService::remove_stale_file(bridge_path);
         return Err(err.into());
     }
-    let broker_uid = unsafe { libc::geteuid() };
+    let broker_uid = nix::unistd::geteuid().as_raw();
     let egress_peer_policy = PeerAuthPolicy::allow_uids(if broker_uid == 0 {
         vec![0]
     } else {
@@ -1720,7 +1732,9 @@ fn spawn_hvsock_egress_bridge(
                 continue;
             }
             let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
-                tracing::warn!("Kata hybrid-vsock egress bridge concurrency limit reached; dropping stream");
+                tracing::warn!(
+                    "Kata hybrid-vsock egress bridge concurrency limit reached; dropping stream"
+                );
                 drop(hvsock_stream);
                 continue;
             };
@@ -1728,8 +1742,8 @@ fn spawn_hvsock_egress_bridge(
             tokio::spawn(async move {
                 let _permit = permit;
                 if let Ok(mut egress_stream) = UnixStream::connect(&target_path).await {
-                    let _ = tokio::io::copy_bidirectional(&mut hvsock_stream, &mut egress_stream)
-                        .await;
+                    let _ =
+                        tokio::io::copy_bidirectional(&mut hvsock_stream, &mut egress_stream).await;
                 }
             });
         }

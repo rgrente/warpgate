@@ -15,9 +15,7 @@ use crate::authzen::{
     AuthzenTargetVocabulary, AuthzenTimeouts, MAX_AUTHZEN_CUSTOM_HEADERS,
     RESERVED_AUTHZEN_HTTP_HEADERS,
 };
-use crate::config::{
-    AuthorizationConfig, AuthorizationMode, AuthzenAuthScheme, AuthzenYamlConfig,
-};
+use crate::config::{AuthorizationConfig, AuthorizationMode, AuthzenAuthScheme, AuthzenYamlConfig};
 use crate::{Protocol, Secret};
 
 const TOKEN: &str = "test-bearer-secret";
@@ -339,7 +337,8 @@ async fn resource_search_rejects_malformed_error_and_mismatched_pages() {
         }
     }
 
-    let error = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let error =
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     let (endpoint, _) = search_server(vec![error.to_string()]).await;
     let client = AuthzenClient::new(endpoint.clone(), TOKEN, timeouts()).unwrap();
     assert!(matches!(
@@ -395,9 +394,7 @@ async fn resource_search_rejects_unsafe_endpoints_before_network_access() {
         let address = listener.local_addr().unwrap();
         let evaluation_endpoint = match case {
             "cross-origin" => Url::parse("http://127.0.0.1:1/access/v1/evaluation").unwrap(),
-            "downgrade" => {
-                Url::parse(&format!("https://{address}/access/v1/evaluation")).unwrap()
-            }
+            "downgrade" => Url::parse(&format!("https://{address}/access/v1/evaluation")).unwrap(),
             _ => Url::parse(&format!("http://{address}/access/v1/evaluation")).unwrap(),
         };
         let search_endpoint = match case {
@@ -432,8 +429,7 @@ async fn resource_search_rejects_unsafe_endpoints_before_network_access() {
 #[test]
 fn resource_search_origin_uses_effective_ports() {
     let evaluation_endpoint = Url::parse("https://pdp.example/access/v1/evaluation").unwrap();
-    let search_endpoint =
-        Url::parse("https://pdp.example:443/access/v1/search/resource").unwrap();
+    let search_endpoint = Url::parse("https://pdp.example:443/access/v1/search/resource").unwrap();
 
     assert!(validate_search(&evaluation_endpoint, &search(search_endpoint)).is_ok());
 }
@@ -458,8 +454,7 @@ async fn resource_search_rejects_pagination_loops_and_bounds() {
         Err(AuthzenClientError::PageLimitExceeded(1))
     ));
 
-    let body =
-        r#"{"results":[{"type":"asset","id":"a"},{"type":"asset","id":"a"},{"type":"asset","id":"b"}]}"#;
+    let body = r#"{"results":[{"type":"asset","id":"a"},{"type":"asset","id":"a"},{"type":"asset","id":"b"}]}"#;
     let (endpoint, _) = search_server(vec![response(body)]).await;
     let client = AuthzenClient::new(endpoint.clone(), TOKEN, timeouts()).unwrap();
     let mut bounded = search(endpoint);
@@ -476,8 +471,7 @@ async fn resource_search_rejects_pagination_loops_and_bounds() {
         Err(AuthzenClientError::InvalidSearchConfiguration(_))
     ));
 
-    let body =
-        r#"{"results":[{"type":"asset","id":"a"},{"type":"asset","id":"b"},{"type":"asset","id":"c"}]}"#;
+    let body = r#"{"results":[{"type":"asset","id":"a"},{"type":"asset","id":"b"},{"type":"asset","id":"c"}]}"#;
     let (endpoint, requests) = search_server(vec![response(body)]).await;
     let client = AuthzenClient::new(endpoint.clone(), TOKEN, timeouts()).unwrap();
     let ids = client.search_resources(&search(endpoint)).await.unwrap();
@@ -967,8 +961,7 @@ async fn evaluate_batch_filters_targets_and_checks_length() {
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"evaluations\":[{\"decision\":true}]}",
     )
     .await;
-    let mismatch_client =
-        AuthzenClient::new(mismatch_endpoint.clone(), TOKEN, timeouts()).unwrap();
+    let mismatch_client = AuthzenClient::new(mismatch_endpoint.clone(), TOKEN, timeouts()).unwrap();
     let mut mismatch_req = batch_req;
     mismatch_req.endpoint = mismatch_endpoint;
     assert!(matches!(
@@ -1005,10 +998,10 @@ async fn basic_auth_scheme_sends_basic_authorization_header() {
     assert!(client.evaluate(&req).await.unwrap());
     let raw_req = captured.await.unwrap();
     assert!(
-        raw_req
-            .lines()
-            .any(|line| line.to_ascii_lowercase().starts_with("authorization:")
-                && line.ends_with("Basic topaz-api-key")),
+        raw_req.lines().any(
+            |line| line.to_ascii_lowercase().starts_with("authorization:")
+                && line.ends_with("Basic topaz-api-key")
+        ),
         "expected RFC 7617 Basic auth header, got:\n{raw_req}"
     );
 }

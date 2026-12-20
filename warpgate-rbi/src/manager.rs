@@ -113,9 +113,13 @@ const MEDIA_STATS_LOG_INTERVAL: Duration = Duration::from_secs(30);
 /// Returns the bounded backoff delay before the next fallback `Target.getTargets` poll
 /// (`attempt` is 0-indexed: `50ms`, `100ms`, `150ms`, `250ms`, capped at `250ms`).
 pub const fn target_poll_delay(attempt: usize) -> Duration {
-    let last = TARGET_POLL_BACKOFF_SCHEDULE.len() - 1;
-    let idx = if attempt < last { attempt } else { last };
-    TARGET_POLL_BACKOFF_SCHEDULE[idx]
+    let [d0, d1, d2, d3] = TARGET_POLL_BACKOFF_SCHEDULE;
+    match attempt {
+        0 => d0,
+        1 => d1,
+        2 => d2,
+        _ => d3,
+    }
 }
 
 fn duration_ms(duration: Duration) -> u64 {
@@ -517,7 +521,8 @@ impl BrokerSandboxLauncher {
     /// automatically adding all configured worker management IPs to `host_management_ips`.
     pub fn from_pool(pool: BrokerPool, profile: SessionProfile) -> Self {
         let local_mgmt = collect_local_host_management_ips();
-        let host_management_ips = merge_host_management_ips(&local_mgmt, &pool.all_management_ips());
+        let host_management_ips =
+            merge_host_management_ips(&local_mgmt, &pool.all_management_ips());
         Self {
             pool,
             profile,
@@ -723,9 +728,11 @@ impl RbiSandboxLauncher for BrokerSandboxLauncher {
                 let transport: Arc<dyn CdpTransport> =
                     Arc::new(NulDelimitedCdpTransport::from_stream(cdp_stream));
 
-                let file_transfer_connector: Option<Arc<dyn GuestFileTransferConnector>> = spawned
-                    .file_transfer_uds_path
-                    .map(|p| Arc::new(LocalUdsFileTransferConnector::new(p)) as Arc<dyn GuestFileTransferConnector>);
+                let file_transfer_connector: Option<Arc<dyn GuestFileTransferConnector>> =
+                    spawned.file_transfer_uds_path.map(|p| {
+                        Arc::new(LocalUdsFileTransferConnector::new(p))
+                            as Arc<dyn GuestFileTransferConnector>
+                    });
 
                 Ok(RbiSandboxInstance::new(transport, move || {
                     Box::pin(async move {
@@ -748,9 +755,7 @@ impl RbiSandboxLauncher for BrokerSandboxLauncher {
             }
             #[cfg(not(target_os = "linux"))]
             BrokerPoolWorker::LocalUds {
-                label,
-                socket_path,
-                ..
+                label, socket_path, ..
             } => {
                 warn!(
                     session_id = %session_id,
@@ -802,7 +807,8 @@ impl RbiSandboxLauncher for BrokerSandboxLauncher {
                 let spawn_ms = duration_ms(spawn_started.elapsed());
 
                 // Run periodic 30s `HeartbeatLease` task (`AbortOnDrop`) for the active remote session.
-                let heartbeat_guard = client.spawn_heartbeat_task(session_id, self.heartbeat_interval);
+                let heartbeat_guard =
+                    client.spawn_heartbeat_task(session_id, self.heartbeat_interval);
 
                 let mut guest_cfg =
                     build_guest_session_config(session_id, options, viewport, custom_ca_pem);
@@ -849,11 +855,9 @@ impl RbiSandboxLauncher for BrokerSandboxLauncher {
                 let transport: Arc<dyn CdpTransport> =
                     Arc::new(NulDelimitedCdpTransport::from_stream(cdp_stream));
 
-                let file_transfer_connector: Arc<dyn GuestFileTransferConnector> =
-                    Arc::new(RemoteQuicFileTransferConnector::new(
-                        Arc::clone(&client),
-                        session_id,
-                    ));
+                let file_transfer_connector: Arc<dyn GuestFileTransferConnector> = Arc::new(
+                    RemoteQuicFileTransferConnector::new(Arc::clone(&client), session_id),
+                );
 
                 Ok(RbiSandboxInstance::new(transport, move || {
                     Box::pin(async move {
@@ -1436,10 +1440,12 @@ async fn drive_admitted_session(
         }
     };
 
-    let launch_timings = sandbox.launch_timings.unwrap_or_else(|| SandboxLaunchTimings {
-        spawn_ms: duration_ms(launch_started.elapsed()),
-        handshake_ms: 0,
-    });
+    let launch_timings = sandbox
+        .launch_timings
+        .unwrap_or_else(|| SandboxLaunchTimings {
+            spawn_ms: duration_ms(launch_started.elapsed()),
+            handshake_ms: 0,
+        });
     info!(
         session_id = %target_session_id,
         spawn_ms = launch_timings.spawn_ms,
@@ -1456,60 +1462,61 @@ async fn drive_admitted_session(
     let (input_tx, mut input_rx) = mpsc::channel::<RbiClientMessage>(INPUT_CHANNEL_CAPACITY);
     session.bind_input(input_tx);
 
-    let file_transfer_handle: Option<Arc<RbiFileTransferHandle>> =
-        if options.transfer_policy.upload || options.transfer_policy.download {
-            let icap_scanner: Option<Arc<dyn IcapScanner>> = options
-                .transfer_policy
-                .file_transfer
-                .icap_profile
-                .as_deref()
-                .and_then(|profile_name| {
-                    let scanner_cfg = config.icap_scanners.get(profile_name)?;
-                    match Rfc3507IcapClient::new(profile_name, scanner_cfg) {
-                        Ok(client) => Some(Arc::new(client) as Arc<dyn IcapScanner>),
-                        Err(err) => {
-                            warn!(
-                                session_id = %target_session_id,
-                                profile = profile_name,
-                                error = %err,
-                                "Failed initializing ICAP scanner client; transfers will fail closed"
-                            );
-                            None
-                        }
+    let file_transfer_handle: Option<Arc<RbiFileTransferHandle>> = if options.transfer_policy.upload
+        || options.transfer_policy.download
+    {
+        let icap_scanner: Option<Arc<dyn IcapScanner>> = options
+            .transfer_policy
+            .file_transfer
+            .icap_profile
+            .as_deref()
+            .and_then(|profile_name| {
+                let scanner_cfg = config.icap_scanners.get(profile_name)?;
+                match Rfc3507IcapClient::new(profile_name, scanner_cfg) {
+                    Ok(client) => Some(Arc::new(client) as Arc<dyn IcapScanner>),
+                    Err(err) => {
+                        warn!(
+                            session_id = %target_session_id,
+                            profile = profile_name,
+                            error = %err,
+                            "Failed initializing ICAP scanner client; transfers will fail closed"
+                        );
+                        None
                     }
-                });
-            match SessionFileSas::new(
-                &config.sas_root_dir,
-                options.transfer_policy.file_transfer.clone(),
-                metadata.clone(),
-                icap_scanner,
-            ) {
-                Ok(sas) => {
-                    let handle = Arc::new(RbiFileTransferHandle::new(
-                        Arc::new(sas),
-                        options.transfer_policy.clone(),
-                        metadata.clone(),
-                        Arc::clone(&driver),
-                        sandbox.file_transfer_connector.take(),
-                        policy_event_sink_for_ft,
-                        cancel.clone(),
-                        Arc::clone(session),
-                    ));
-                    session.bind_file_transfer(Arc::clone(&handle)).await;
-                    Some(handle)
                 }
-                Err(err) => {
-                    warn!(
-                        session_id = %target_session_id,
-                        error = %err,
-                        "Failed creating session file-transfer staging directory; file transfers will fail closed"
-                    );
-                    None
-                }
+            });
+        match SessionFileSas::new(
+            &config.sas_root_dir,
+            options.transfer_policy.file_transfer.clone(),
+            metadata.clone(),
+            icap_scanner,
+        ) {
+            Ok(sas) => {
+                let handle = Arc::new(RbiFileTransferHandle::new(
+                    Arc::new(sas),
+                    options.transfer_policy.clone(),
+                    metadata.clone(),
+                    Arc::clone(&driver),
+                    sandbox.file_transfer_connector.take(),
+                    policy_event_sink_for_ft,
+                    cancel.clone(),
+                    Arc::clone(session),
+                ));
+                session.bind_file_transfer(Arc::clone(&handle)).await;
+                Some(handle)
             }
-        } else {
-            None
-        };
+            Err(err) => {
+                warn!(
+                    session_id = %target_session_id,
+                    error = %err,
+                    "Failed creating session file-transfer staging directory; file transfers will fail closed"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     let effective_upload = file_transfer_handle.is_some() && options.transfer_policy.upload;
     let effective_download = file_transfer_handle.is_some() && options.transfer_policy.download;
@@ -2160,7 +2167,10 @@ async fn drive_admitted_session(
     } else if session.cancellation().is_cancelled() {
         emit_session_revoked(&metadata, SessionRevokeReason::AdminRevoked);
         if let Some(rec) = &recorder {
-            rec.record_policy_event("session_revoked", SessionRevokeReason::AdminRevoked.as_str());
+            rec.record_policy_event(
+                "session_revoked",
+                SessionRevokeReason::AdminRevoked.as_str(),
+            );
         }
         SessionCloseReason::Revoked
     } else if run_result.is_err() {
@@ -2323,7 +2333,10 @@ mod tests {
         assert_eq!(default_cfg.sas_root_dir, base_dir.join("rbi-sas"));
         assert!(default_cfg.enable_h264_capture);
         assert_eq!(default_cfg.profile, SessionProfile::Standard);
-        assert_eq!(default_cfg.max_sessions_per_user, DEFAULT_MAX_SESSIONS_PER_USER);
+        assert_eq!(
+            default_cfg.max_sessions_per_user,
+            DEFAULT_MAX_SESSIONS_PER_USER
+        );
         assert_eq!(default_cfg.max_total_sessions, DEFAULT_MAX_TOTAL_SESSIONS);
         assert_eq!(default_cfg.max_buffered_frames, DEFAULT_MAX_BUFFERED_FRAMES);
         assert_eq!(

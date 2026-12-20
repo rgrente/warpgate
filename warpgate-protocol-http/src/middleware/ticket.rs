@@ -74,11 +74,12 @@ impl<E: Endpoint> Endpoint for TicketMiddlewareEndpoint<E> {
     type Output = E::Output;
 
     async fn call(&self, req: Request) -> poem::Result<Self::Output> {
-        let tickets_allowed = Data::<&UnauthenticatedRequestContext>::from_request_without_body(&req)
-            .await?
-            .services()
-            .authorizer
-            .allows_ticket_access();
+        let tickets_allowed =
+            Data::<&UnauthenticatedRequestContext>::from_request_without_body(&req)
+                .await?
+                .services()
+                .authorizer
+                .allows_ticket_access();
         self.call_with_tickets_allowed(req, tickets_allowed).await
     }
 }
@@ -298,7 +299,9 @@ mod tests {
         };
         use warpgate_core::authorization::TargetAuthorizer;
         use warpgate_db_entities as e;
-        use warpgate_db_entities::Parameters::{ConfigMigrationValues, set_config_migration_values};
+        use warpgate_db_entities::Parameters::{
+            ConfigMigrationValues, set_config_migration_values,
+        };
 
         set_config_migration_values(ConfigMigrationValues::default());
         let temp_dir = std::env::temp_dir().join(format!("wg-ticket-test-{}", Uuid::new_v4()));

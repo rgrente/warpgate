@@ -155,10 +155,9 @@ impl RemoteBrokerEndpointConfig {
             ));
         }
 
-        let client_key =
-            PrivateKeyDer::from_pem_slice(&self.client_key_pem).map_err(|err| {
-                BrokerError::Transport(format!("invalid client private key PEM: {err}"))
-            })?;
+        let client_key = PrivateKeyDer::from_pem_slice(&self.client_key_pem).map_err(|err| {
+            BrokerError::Transport(format!("invalid client private key PEM: {err}"))
+        })?;
 
         let mut tls_config = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
@@ -170,8 +169,8 @@ impl RemoteBrokerEndpointConfig {
             })?;
         tls_config.alpn_protocols = vec![REMOTE_BROKER_ALPN.to_vec()];
 
-        let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls_config)
-            .map_err(|err| {
+        let quic_crypto =
+            quinn::crypto::rustls::QuicClientConfig::try_from(tls_config).map_err(|err| {
                 BrokerError::Transport(format!("failed to initialize QUIC client crypto: {err}"))
             })?;
 
@@ -584,7 +583,9 @@ impl RemoteQuicBrokerClient {
         )
         .await
         .map_err(|_| {
-            BrokerError::Transport("timed out waiting for remote broker control response".to_owned())
+            BrokerError::Transport(
+                "timed out waiting for remote broker control response".to_owned(),
+            )
         })??;
 
         response.ok_or_else(|| {
@@ -676,14 +677,10 @@ async fn handle_incoming_tunnel_stream(
 
     match kind {
         RemoteStreamKind::EgressTunnel => {
-            let slot = shared
-                .egress_proxies
-                .lock()
-                .ok()
-                .and_then(|map| {
-                    map.get(&session_id)
-                        .map(|s| (Arc::clone(&s.proxy), Arc::clone(&s.semaphore)))
-                });
+            let slot = shared.egress_proxies.lock().ok().and_then(|map| {
+                map.get(&session_id)
+                    .map(|s| (Arc::clone(&s.proxy), Arc::clone(&s.semaphore)))
+            });
             // Release strong reference to `RemoteClientShared` before long-lived streaming so
             // dropping `RemoteQuicBrokerClient` can immediately tear down the connection.
             drop(shared);
@@ -768,11 +765,7 @@ async fn handle_incoming_tunnel_stream(
     }
 }
 
-fn map_error_response(
-    code: ErrorCode,
-    message: String,
-    session_id: Option<Uuid>,
-) -> BrokerError {
+fn map_error_response(code: ErrorCode, message: String, session_id: Option<Uuid>) -> BrokerError {
     match (code, session_id) {
         (ErrorCode::AlreadyExists, Some(id)) => BrokerError::SessionAlreadyExists(id),
         (ErrorCode::NotFound, Some(id)) => BrokerError::SessionNotFound(id),
@@ -970,38 +963,42 @@ impl BrokerPool {
     /// Probes all workers concurrently (bounded by [`WORKER_PROBE_TIMEOUT`]) and returns their
     /// health/capacity snapshots.
     pub async fn probe_workers(&self) -> Vec<WorkerCandidate> {
-        let futs = self.workers.iter().enumerate().map(|(index, worker)| async move {
-            match tokio::time::timeout(WORKER_PROBE_TIMEOUT, worker.probe_capacity()).await {
-                Ok(Ok(capacity)) => WorkerCandidate {
-                    index,
-                    healthy: true,
-                    capacity,
-                },
-                Ok(Err(err)) => {
-                    warn!(
-                        worker = worker.label(),
-                        error = %err,
-                        "RBI broker worker health probe failed"
-                    );
-                    WorkerCandidate {
+        let futs = self
+            .workers
+            .iter()
+            .enumerate()
+            .map(|(index, worker)| async move {
+                match tokio::time::timeout(WORKER_PROBE_TIMEOUT, worker.probe_capacity()).await {
+                    Ok(Ok(capacity)) => WorkerCandidate {
                         index,
-                        healthy: false,
-                        capacity: BrokerCapacity::default(),
+                        healthy: true,
+                        capacity,
+                    },
+                    Ok(Err(err)) => {
+                        warn!(
+                            worker = worker.label(),
+                            error = %err,
+                            "RBI broker worker health probe failed"
+                        );
+                        WorkerCandidate {
+                            index,
+                            healthy: false,
+                            capacity: BrokerCapacity::default(),
+                        }
+                    }
+                    Err(_) => {
+                        warn!(
+                            worker = worker.label(),
+                            "RBI broker worker health probe timed out"
+                        );
+                        WorkerCandidate {
+                            index,
+                            healthy: false,
+                            capacity: BrokerCapacity::default(),
+                        }
                     }
                 }
-                Err(_) => {
-                    warn!(
-                        worker = worker.label(),
-                        "RBI broker worker health probe timed out"
-                    );
-                    WorkerCandidate {
-                        index,
-                        healthy: false,
-                        capacity: BrokerCapacity::default(),
-                    }
-                }
-            }
-        });
+            });
         futures::future::join_all(futs).await
     }
 
@@ -1009,13 +1006,11 @@ impl BrokerPool {
     pub async fn select_healthy_worker(&self) -> Result<&BrokerPoolWorker, BrokerError> {
         let candidates = self.probe_workers().await;
         let idx = select_least_loaded_worker(&candidates).ok_or_else(|| {
-            BrokerError::Runtime(
-                "no healthy RBI broker worker with available capacity".to_owned(),
-            )
+            BrokerError::Runtime("no healthy RBI broker worker with available capacity".to_owned())
         })?;
-        self.workers.get(idx).ok_or_else(|| {
-            BrokerError::Runtime("selected worker index out of range".to_owned())
-        })
+        self.workers
+            .get(idx)
+            .ok_or_else(|| BrokerError::Runtime("selected worker index out of range".to_owned()))
     }
 
     /// Selects a worker for launching a new session.

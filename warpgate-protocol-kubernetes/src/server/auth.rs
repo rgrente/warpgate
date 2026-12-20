@@ -144,7 +144,11 @@ pub async fn authenticate_kubernetes_user(
         // Tickets fail closed before lookup/spending inside `Services::validate_ticket`
         // whenever external authorization mode is active (`M1.1`, `D2`).
         services
-            .validate_ticket(&Secret::new(secret.to_owned()), client_ip, crate::PROTOCOL_NAME)
+            .validate_ticket(
+                &Secret::new(secret.to_owned()),
+                client_ip,
+                crate::PROTOCOL_NAME,
+            )
             .await?
             .map(KubernetesIdentity::Ticket)
     } else {

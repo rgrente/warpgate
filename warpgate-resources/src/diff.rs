@@ -461,8 +461,10 @@ mod tests {
 
     #[test]
     fn remote_browser_egress_auth_diff_masks_inline_secrets_and_cert_pem_keeps_metadata() {
-        let cert_a = "-----BEGIN CERTIFICATE-----\nCERT-A-SECRET-SUBJECT\n-----END CERTIFICATE-----";
-        let cert_b = "-----BEGIN CERTIFICATE-----\nCERT-B-SECRET-SUBJECT\n-----END CERTIFICATE-----";
+        let cert_a =
+            "-----BEGIN CERTIFICATE-----\nCERT-A-SECRET-SUBJECT\n-----END CERTIFICATE-----";
+        let cert_b =
+            "-----BEGIN CERTIFICATE-----\nCERT-B-SECRET-SUBJECT\n-----END CERTIFICATE-----";
         let rbi_row = |user: &str, pass: &str, cert: &str, key: &str| Row::<TargetSpec> {
             id: Uuid::nil(),
             name: "rbi-app".into(),
@@ -522,7 +524,9 @@ mod tests {
 
         let cert_change = changes
             .iter()
-            .find(|c| c.path == "spec.options.remote_browser.egress_auth.client_certificate.certificate")
+            .find(|c| {
+                c.path == "spec.options.remote_browser.egress_auth.client_certificate.certificate"
+            })
             .unwrap();
         assert!(cert_change.credential);
     }

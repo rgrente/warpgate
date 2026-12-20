@@ -173,10 +173,15 @@ async fn build_http_app_inner(
                         // The recording player fetches S3-backed recordings directly
                         // via presigned URLs, so the bucket origin must be allow-listed
                         // in this document's CSP.
-                        let origin = match Data::<&UnauthenticatedRequestContext>::from_request_without_body(&req).await {
-                            Ok(ctx) => recordings_storage_browser_origin(ctx.0).await,
-                            Err(_) => None,
-                        };
+                        let origin =
+                            match Data::<&UnauthenticatedRequestContext>::from_request_without_body(
+                                &req,
+                            )
+                            .await
+                            {
+                                Ok(ctx) => recordings_storage_browser_origin(ctx.0).await,
+                                Err(_) => None,
+                            };
                         let mut resp = ep.call(req).await?.into_response();
                         let csp = warpgate_csp_with_connect_src(origin.as_deref());
                         if let Ok(value) = HeaderValue::from_str(&csp) {
@@ -240,12 +245,7 @@ async fn build_http_app_inner(
                             log_request_error(&method, &url, client_ip.as_deref(), e);
                         })?;
 
-                        log_request_result(
-                            &method,
-                            &url,
-                            client_ip.as_deref(),
-                            response.status(),
-                        );
+                        log_request_result(&method, &url, client_ip.as_deref(), response.status());
                         Ok(response)
                     }
                 }
@@ -558,7 +558,9 @@ mod tests {
         );
         let url = url::Url::parse("https://warp.tavahealth.com:8888/").unwrap();
         assert_eq!(
-            url.host_str().and_then(base_cookie_domain_for_host).as_deref(),
+            url.host_str()
+                .and_then(base_cookie_domain_for_host)
+                .as_deref(),
             Some(".warp.tavahealth.com")
         );
     }

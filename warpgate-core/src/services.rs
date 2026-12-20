@@ -265,7 +265,10 @@ impl Services {
     /// Close every open session targeting `target_id` across the cluster so
     /// live target-policy edits take effect immediately, and abandon any
     /// pending admin approvals for that target.
-    pub async fn close_sessions_for_target(&self, target_id: TargetId) -> Result<(), WarpgateError> {
+    pub async fn close_sessions_for_target(
+        &self,
+        target_id: TargetId,
+    ) -> Result<(), WarpgateError> {
         let ids: Vec<UserSessionId> = TargetSession::Entity::find()
             .filter(TargetSession::Column::TargetId.eq(target_id))
             .filter(TargetSession::Column::Ended.is_null())

@@ -274,8 +274,8 @@ pub fn build_chromium_managed_policy(
     }
 
     if let Some(ca_pem) = &config.custom_ca_pem {
-        let certs = parse_pem_certificates(ca_pem)
-            .unwrap_or_else(|_| vec![ca_pem.trim().to_owned()]);
+        let certs =
+            parse_pem_certificates(ca_pem).unwrap_or_else(|_| vec![ca_pem.trim().to_owned()]);
         if let Some(obj) = policy.as_object_mut() {
             obj.insert("CACertificates".to_owned(), json!(certs));
         }
@@ -349,9 +349,9 @@ pub async fn handle_single_shot_handshake_stream<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let config: GuestSessionConfig = read_frame(stream)
-        .await?
-        .ok_or_else(|| BrokerError::Protocol("control stream closed before handshake".to_owned()))?;
+    let config: GuestSessionConfig = read_frame(stream).await?.ok_or_else(|| {
+        BrokerError::Protocol("control stream closed before handshake".to_owned())
+    })?;
 
     let ack = apply_guest_session_files(&config, paths, proxy_addr)?;
     write_frame(stream, &ack).await?;
@@ -378,7 +378,8 @@ pub async fn accept_single_shot_handshake_uds_with_stream(
     let listener = UnixListener::bind(control_socket_path)?;
     let result = async {
         let (mut stream, _addr) = listener.accept().await?;
-        let (config, ack) = handle_single_shot_handshake_stream(&mut stream, paths, proxy_addr).await?;
+        let (config, ack) =
+            handle_single_shot_handshake_stream(&mut stream, paths, proxy_addr).await?;
         Ok((config, ack, stream))
     }
     .await;
@@ -551,10 +552,7 @@ pub struct LoopbackProxyForwarder {
 
 impl LoopbackProxyForwarder {
     /// Creates a forwarder that refuses any non-`127.0.0.1` bind address.
-    pub fn new(
-        bind_addr: SocketAddr,
-        dialer: Arc<dyn EgressDialer>,
-    ) -> Result<Self, BrokerError> {
+    pub fn new(bind_addr: SocketAddr, dialer: Arc<dyn EgressDialer>) -> Result<Self, BrokerError> {
         validate_loopback_proxy_addr(bind_addr)?;
         Ok(Self {
             bind_addr,
@@ -790,14 +788,14 @@ fn wire_child_cdp_fds(mut src_read: RawFd, mut src_write: RawFd) -> std::io::Res
     if src_write == CHROMIUM_CDP_READ_FD {
         // SAFETY: `src_write` is a live inherited pipe FD owned by the parent until after spawn.
         let borrowed = unsafe { BorrowedFd::borrow_raw(src_write) };
-        src_write = fcntl(borrowed, FcntlArg::F_DUPFD_CLOEXEC(SAFE_TEMP_FD_MIN))
-            .map_err(errno_to_io)?;
+        src_write =
+            fcntl(borrowed, FcntlArg::F_DUPFD_CLOEXEC(SAFE_TEMP_FD_MIN)).map_err(errno_to_io)?;
     }
     if src_read == CHROMIUM_CDP_WRITE_FD {
         // SAFETY: `src_read` is a live inherited pipe FD owned by the parent until after spawn.
         let borrowed = unsafe { BorrowedFd::borrow_raw(src_read) };
-        src_read = fcntl(borrowed, FcntlArg::F_DUPFD_CLOEXEC(SAFE_TEMP_FD_MIN))
-            .map_err(errno_to_io)?;
+        src_read =
+            fcntl(borrowed, FcntlArg::F_DUPFD_CLOEXEC(SAFE_TEMP_FD_MIN)).map_err(errno_to_io)?;
     }
 
     install_inherited_fd(src_read, CHROMIUM_CDP_READ_FD)?;
@@ -1136,7 +1134,10 @@ pub fn build_chromium_launch_spec(
         "--disable-component-update".to_owned(),
         "--disable-dev-shm-usage".to_owned(),
         format!("--user-data-dir={}", cfg.user_data_dir.display()),
-        format!("--window-size={},{}", cfg.viewport_width, cfg.viewport_height),
+        format!(
+            "--window-size={},{}",
+            cfg.viewport_width, cfg.viewport_height
+        ),
         cfg.target_url.clone(),
     ]);
 
@@ -1236,13 +1237,15 @@ impl AnnexBAccessUnitSplitter {
             }
 
             // Complete current NALU: `self.buf[offset..next_pos]`.
-            Self::append_nalu_into(
-                &mut self.current_au,
-                &mut self.has_vcl,
-                self.max_buffer_bytes,
-                &self.buf[offset..next_pos],
-                &mut emitted,
-            );
+            if let Some(nalu) = self.buf.get(offset..next_pos) {
+                Self::append_nalu_into(
+                    &mut self.current_au,
+                    &mut self.has_vcl,
+                    self.max_buffer_bytes,
+                    nalu,
+                    &mut emitted,
+                );
+            }
 
             // Peek at the next NALU header at `next_nal_header_pos`.
             if let Some(&next_nal_byte) = self.buf.get(next_nal_header_pos)
@@ -1275,12 +1278,13 @@ impl AnnexBAccessUnitSplitter {
         let mut emitted = Vec::new();
         if let Some((first_pos, first_sc_len)) = find_annex_b_start_code(&self.buf, 0)
             && first_pos + first_sc_len < self.buf.len()
+            && let Some(tail) = self.buf.get(first_pos..)
         {
             Self::append_nalu_into(
                 &mut self.current_au,
                 &mut self.has_vcl,
                 self.max_buffer_bytes,
-                &self.buf[first_pos..],
+                tail,
                 &mut emitted,
             );
         }
@@ -1337,16 +1341,13 @@ impl AnnexBAccessUnitSplitter {
 /// after `start`, returning `(offset, start_code_len)`.
 fn find_annex_b_start_code(data: &[u8], start: usize) -> Option<(usize, usize)> {
     let mut i = start;
-    while i + 3 <= data.len() {
-        if data[i] == 0 && data[i + 1] == 0 {
-            if i + 4 <= data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
-                return Some((i, 4));
-            }
-            if data[i + 2] == 1 {
-                return Some((i, 3));
-            }
+    while let Some(rest) = data.get(i..) {
+        match rest {
+            [0, 0, 0, 1, ..] => return Some((i, 4)),
+            [0, 0, 1, ..] => return Some((i, 3)),
+            [_, _, _, ..] => i += 1,
+            _ => break,
         }
-        i += 1;
     }
     None
 }
@@ -1568,7 +1569,10 @@ where
             let _ = sink.flush().await;
             break;
         }
-        for au in splitter.push(&buf[..n]) {
+        let Some(chunk) = buf.get(..n) else {
+            continue;
+        };
+        for au in splitter.push(chunk) {
             let ts = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
             let frame = GuestMediaAuFrame {
                 width,
@@ -1736,7 +1740,12 @@ mod tests {
                 SECCOMP_RET_ERRNO_EPERM
             );
             assert_eq!(
-                eval_seccomp_bpf(&bpf, EXPECTED_ARCH, 0x4000_0000 | (libc::SYS_read as u32), 0),
+                eval_seccomp_bpf(
+                    &bpf,
+                    EXPECTED_ARCH,
+                    0x4000_0000 | (libc::SYS_read as u32),
+                    0
+                ),
                 SECCOMP_RET_ERRNO_EPERM
             );
             assert_eq!(
@@ -1765,7 +1774,8 @@ mod tests {
         }
 
         let dropped = Arc::new(AtomicUsize::new(0));
-        let mut incoming: VecDeque<u32> = VecDeque::from([0, 1, 3, VMADDR_CID_ANY, VMADDR_CID_HOST]);
+        let mut incoming: VecDeque<u32> =
+            VecDeque::from([0, 1, 3, VMADDR_CID_ANY, VMADDR_CID_HOST]);
 
         let accepted = accept_host_vsock_connection(|| {
             let cid = incoming.pop_front().expect("unexpected extra accept call");
@@ -1841,7 +1851,11 @@ mod tests {
     fn annex_b_splitter_enforces_buffer_cap_and_ignores_non_vcl_only_eof() {
         let mut splitter = AnnexBAccessUnitSplitter::with_max_buffer_bytes(1024);
         // Only SPS + PPS with no VCL slice must not emit an incomplete AU on finish()
-        assert!(splitter.push(&[0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0xCE]).is_empty());
+        assert!(
+            splitter
+                .push(&[0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0xCE])
+                .is_empty()
+        );
         assert!(splitter.finish().is_none());
 
         // Oversized garbage with a start code gets reset instead of growing unboundedly
@@ -1873,8 +1887,8 @@ mod tests {
         assert_eq!(
             f1.annex_b,
             vec![
-                0, 0, 0, 1, 0x67, 0x42, 0xE0, 0x1F, 0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80, 0, 0, 0,
-                1, 0x65, 0x88, 0x84,
+                0, 0, 0, 1, 0x67, 0x42, 0xE0, 0x1F, 0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80, 0, 0, 0, 1,
+                0x65, 0x88, 0x84,
             ]
         );
 
@@ -1889,7 +1903,11 @@ mod tests {
 
         let mut bad_big = [0u8; 12];
         bad_big[0..4].copy_from_slice(&((MAX_MEDIA_AU_BYTES as u32) + 1).to_be_bytes());
-        assert!(read_media_au_frame(&mut std::io::Cursor::new(bad_big)).await.is_err());
+        assert!(
+            read_media_au_frame(&mut std::io::Cursor::new(bad_big))
+                .await
+                .is_err()
+        );
     }
 
     #[test]
@@ -2141,12 +2159,13 @@ pub async fn handle_file_transfer_stream<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    use std::ffi::CString;
+    use std::os::fd::FromRawFd;
+
     use crate::protocol::{
         GuestFileTransferErrorCode as ErrCode, GuestFileTransferRequest as Req,
         GuestFileTransferResponse as Resp,
     };
-    use std::ffi::CString;
-    use std::os::fd::FromRawFd;
 
     let Some(request) = read_frame::<_, Req>(&mut stream).await? else {
         return Ok(());
@@ -2178,11 +2197,16 @@ where
             let file_path = dir_path.join(&safe_name);
 
             if let Err(err) = fs::create_dir(&dir_path) {
-                send_ft_error(&mut stream, ErrCode::IoError, format!("mkdir failed: {err}"))
-                    .await?;
+                send_ft_error(
+                    &mut stream,
+                    ErrCode::IoError,
+                    format!("mkdir failed: {err}"),
+                )
+                .await?;
                 return Ok(());
             }
-            let _ = fs::set_permissions(&dir_path, fs::Permissions::from_mode(GUEST_SAS_IN_DIR_MODE));
+            let _ =
+                fs::set_permissions(&dir_path, fs::Permissions::from_mode(GUEST_SAS_IN_DIR_MODE));
 
             let dir_fd = match open_dir_nofollow(&dir_path) {
                 Ok(fd) => fd,
@@ -2202,15 +2226,23 @@ where
                 libc::openat(
                     dir_fd.as_raw_fd(),
                     c_name.as_ptr(),
-                    libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
                     0o600,
                 )
             };
             if raw_fd < 0 {
                 let err = std::io::Error::last_os_error();
                 let _ = fs::remove_dir_all(&dir_path);
-                send_ft_error(&mut stream, ErrCode::IoError, format!("openat failed: {err}"))
-                    .await?;
+                send_ft_error(
+                    &mut stream,
+                    ErrCode::IoError,
+                    format!("openat failed: {err}"),
+                )
+                .await?;
                 return Ok(());
             }
             #[allow(unsafe_code)]
@@ -2221,15 +2253,22 @@ where
             let mut buf = vec![0u8; 64 * 1024];
             let write_res: Result<(), std::io::Error> = async {
                 while remaining > 0 {
-                    let to_read = usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
-                    let n = stream.read(&mut buf[..to_read]).await?;
+                    let to_read =
+                        usize::try_from(remaining.min(buf.len() as u64)).unwrap_or(buf.len());
+                    let read_slice = buf.get_mut(..to_read).ok_or_else(|| {
+                        std::io::Error::other("upload read length exceeded buffer")
+                    })?;
+                    let n = stream.read(read_slice).await?;
                     if n == 0 {
                         return Err(std::io::Error::new(
                             ErrorKind::UnexpectedEof,
                             "upload stream truncated",
                         ));
                     }
-                    file.write_all(&buf[..n]).await?;
+                    let written = buf.get(..n).ok_or_else(|| {
+                        std::io::Error::other("upload read count exceeded buffer length")
+                    })?;
+                    file.write_all(written).await?;
                     remaining -= n as u64;
                 }
                 file.flush().await?;
@@ -2250,8 +2289,12 @@ where
             if chmod_rc != 0 {
                 let err = std::io::Error::last_os_error();
                 let _ = fs::remove_dir_all(&dir_path);
-                send_ft_error(&mut stream, ErrCode::IoError, format!("fchmod failed: {err}"))
-                    .await?;
+                send_ft_error(
+                    &mut stream,
+                    ErrCode::IoError,
+                    format!("fchmod failed: {err}"),
+                )
+                .await?;
                 return Ok(());
             }
 
@@ -2269,8 +2312,12 @@ where
                 return Ok(());
             }
             if validate_guest_download_guid(&guid).is_err() {
-                send_ft_error(&mut stream, ErrCode::InvalidRequest, "invalid download guid")
-                    .await?;
+                send_ft_error(
+                    &mut stream,
+                    ErrCode::InvalidRequest,
+                    "invalid download guid",
+                )
+                .await?;
                 return Ok(());
             }
             let effective_max = max_bytes.min(cfg.max_file_size_bytes);
@@ -2283,8 +2330,12 @@ where
                 }
             };
             let Ok(c_guid) = CString::new(guid.as_bytes()) else {
-                send_ft_error(&mut stream, ErrCode::InvalidRequest, "invalid download guid")
-                    .await?;
+                send_ft_error(
+                    &mut stream,
+                    ErrCode::InvalidRequest,
+                    "invalid download guid",
+                )
+                .await?;
                 return Ok(());
             };
             #[allow(unsafe_code)]
@@ -2305,8 +2356,11 @@ where
                 send_ft_error(&mut stream, code, err.to_string()).await?;
                 return Ok(());
             }
+            // SAFETY: `raw_fd` is a newly opened, uniquely owned file descriptor from `openat`.
             #[allow(unsafe_code)]
             let owned = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+            // SAFETY: `libc::stat` is a C POD struct where all-zeros is valid before `fstat` populates it.
+            #[allow(unsafe_code)]
             let mut st: libc::stat = unsafe { std::mem::zeroed() };
             #[allow(unsafe_code)]
             let stat_rc = unsafe { libc::fstat(owned.as_raw_fd(), &raw mut st) };
@@ -2345,14 +2399,7 @@ where
                 return Ok(());
             }
 
-            write_frame(
-                &mut stream,
-                &Resp::DownloadReady {
-                    guid,
-                    size_bytes,
-                },
-            )
-            .await?;
+            write_frame(&mut stream, &Resp::DownloadReady { guid, size_bytes }).await?;
 
             // Clear O_NONBLOCK so tokio reads regular file normally (note: regular files never
             // block on O_NONBLOCK, and `fs::File` handles reading safely).
@@ -2360,13 +2407,19 @@ where
             let mut buf = vec![0u8; 64 * 1024];
             let mut sent = 0u64;
             while sent < size_bytes {
-                let to_read = usize::try_from((size_bytes - sent).min(buf.len() as u64))
-                    .unwrap_or(buf.len());
-                let n = file.read(&mut buf[..to_read]).await?;
+                let to_read =
+                    usize::try_from((size_bytes - sent).min(buf.len() as u64)).unwrap_or(buf.len());
+                let read_slice = buf
+                    .get_mut(..to_read)
+                    .ok_or_else(|| std::io::Error::other("download read length exceeded buffer"))?;
+                let n = file.read(read_slice).await?;
                 if n == 0 {
                     break;
                 }
-                stream.write_all(&buf[..n]).await?;
+                let chunk = buf.get(..n).ok_or_else(|| {
+                    std::io::Error::other("download read count exceeded buffer length")
+                })?;
+                stream.write_all(chunk).await?;
                 sent += n as u64;
             }
             stream.flush().await?;

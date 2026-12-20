@@ -29,8 +29,8 @@ use warpgate_rbi::{
     SessionMetadata, SessionRevokeReason, TransferChannel, clamp_viewport,
     encode_server_ws_message, run_limit_timers, sanitize_css_cursor,
 };
-use warpgate_web_clients_common::{PostApprovalCheck, 
-    CloseReason, LiveSessionPhase, SessionPhase, Sheddable,
+use warpgate_web_clients_common::{
+    CloseReason, LiveSessionPhase, PostApprovalCheck, SessionPhase, Sheddable,
     register_provisional_web_client_session,
 };
 
@@ -56,8 +56,7 @@ struct FieldCollector(HashMap<String, String>);
 
 impl Visit for FieldCollector {
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        self.0
-            .insert(field.name().to_owned(), format!("{value:?}"));
+        self.0.insert(field.name().to_owned(), format!("{value:?}"));
     }
 
     fn record_str(&mut self, field: &Field, value: &str) {
@@ -166,14 +165,10 @@ async fn make_test_rbi_session(
     max_bytes: usize,
 ) -> Arc<RbiSession> {
     let cancel = CancellationToken::new();
-    let server_handle = register_provisional_web_client_session(
-        services,
-        Protocol::RemoteBrowser,
-        None,
-        &cancel,
-    )
-    .await
-    .unwrap();
+    let server_handle =
+        register_provisional_web_client_session(services, Protocol::RemoteBrowser, None, &cancel)
+            .await
+            .unwrap();
     let id = server_handle.lock().await.user_session_id();
     Arc::new(RbiSession::new(
         id,
@@ -268,12 +263,8 @@ fn client_message_rejects_runtime_evaluate_and_unknown_fields() {
     );
 
     // Tagged variant spoofing Runtime.evaluate must be rejected.
-    assert!(
-        RbiClientMessage::parse(r#"{"type":"Runtime.evaluate","expression":"1+1"}"#).is_err()
-    );
-    assert!(
-        RbiClientMessage::parse(r#"{"type":"runtime_evaluate","expression":"1+1"}"#).is_err()
-    );
+    assert!(RbiClientMessage::parse(r#"{"type":"Runtime.evaluate","expression":"1+1"}"#).is_err());
+    assert!(RbiClientMessage::parse(r#"{"type":"runtime_evaluate","expression":"1+1"}"#).is_err());
 
     // Unknown fields on valid variants must be rejected (`deny_unknown_fields`).
     assert!(
@@ -800,7 +791,10 @@ async fn cdp_driver_policies_page_session_targeting_shortcuts_errors_and_audit()
         Some("page-session-1")
     );
     for _ in 0..5 {
-        assert_eq!(recv_cdp_cmd(&mut peer).await["sessionId"], "iframe-session-2");
+        assert_eq!(
+            recv_cdp_cmd(&mut peer).await["sessionId"],
+            "iframe-session-2"
+        );
     }
 
     // 4. All Page.*, Emulation.*, and Input.* commands target `page-session-1`!
@@ -1076,7 +1070,10 @@ async fn nul_delimited_cdp_transport_round_trip_and_limits() {
     assert!(tx_side.send("bad\0frame".to_owned()).await.is_err());
     assert!(tx_side.send("x".repeat(65)).await.is_err());
 
-    tx_side.send(r#"{"id":1,"method":"Page.enable"}"#.to_owned()).await.unwrap();
+    tx_side
+        .send(r#"{"id":1,"method":"Page.enable"}"#.to_owned())
+        .await
+        .unwrap();
     let received = rx_side.recv().await.unwrap().unwrap();
     assert_eq!(received, r#"{"id":1,"method":"Page.enable"}"#);
 
@@ -1335,16 +1332,15 @@ async fn rbi_client_manager_enforces_admission_cross_user_denial_and_capacity_li
         let cmd = recv_cdp_cmd(&mut peer).await;
         seen_methods.push((
             cmd["method"].as_str().unwrap().to_owned(),
-            cmd.get("sessionId").and_then(Value::as_str).map(str::to_owned),
+            cmd.get("sessionId")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
         ));
     }
     // Browser-level policies have sessionId = None; Page/Emulation/Runtime commands have sessionId = Some("page-main-1").
     assert!(seen_methods.contains(&("Target.setAutoAttach".to_owned(), None)));
     assert!(seen_methods.contains(&("Browser.setDownloadBehavior".to_owned(), None)));
-    assert!(seen_methods.contains(&(
-        "Page.enable".to_owned(),
-        Some("page-main-1".to_owned())
-    )));
+    assert!(seen_methods.contains(&("Page.enable".to_owned(), Some("page-main-1".to_owned()))));
     assert!(seen_methods.contains(&(
         "Page.setInterceptFileChooserDialog".to_owned(),
         Some("page-main-1".to_owned())
@@ -1361,10 +1357,7 @@ async fn rbi_client_manager_enforces_admission_cross_user_denial_and_capacity_li
         "Emulation.setDeviceMetricsOverride".to_owned(),
         Some("page-main-1".to_owned())
     )));
-    assert!(seen_methods.contains(&(
-        "Page.navigate".to_owned(),
-        Some("page-main-1".to_owned())
-    )));
+    assert!(seen_methods.contains(&("Page.navigate".to_owned(), Some("page-main-1".to_owned()))));
     assert!(seen_methods.contains(&(
         "Page.startScreencast".to_owned(),
         Some("page-main-1".to_owned())
@@ -1640,19 +1633,31 @@ async fn clipboard_paste_and_non_page_worker_target_and_fallback_page_session() 
     }
 
     let mut media = AdaptiveMediaController::new(AdaptiveMediaConfig::default(), 1280, 720);
-    let _ = driver.next_event(&paste_only, &meta, &mut media).await.unwrap();
+    let _ = driver
+        .next_event(&paste_only, &meta, &mut media)
+        .await
+        .unwrap();
     for _ in 0..5 {
         let _ = recv_cdp_cmd(&mut peer).await; // page-1 hooks
     }
 
-    let _ = driver.next_event(&paste_only, &meta, &mut media).await.unwrap();
+    let _ = driver
+        .next_event(&paste_only, &meta, &mut media)
+        .await
+        .unwrap();
     for _ in 0..5 {
         let _ = recv_cdp_cmd(&mut peer).await; // page-2 hooks
     }
 
-    let _ = driver.next_event(&paste_only, &meta, &mut media).await.unwrap();
+    let _ = driver
+        .next_event(&paste_only, &meta, &mut media)
+        .await
+        .unwrap();
     // P2-5: worker-1 must NOT receive Page.enable; primary_page_session_id stays page-1.
-    assert_eq!(driver.primary_page_session_id().await.as_deref(), Some("page-1"));
+    assert_eq!(
+        driver.primary_page_session_id().await.as_deref(),
+        Some("page-1")
+    );
 
     // P1-4: CopyOnly blocks ClipboardPaste, PasteOnly dispatches Input.insertText.
     let paste_msg = RbiClientMessage::ClipboardPaste {
@@ -1702,8 +1707,14 @@ async fn clipboard_paste_and_non_page_worker_target_and_fallback_page_session() 
         )
         .await
         .unwrap();
-    let _ = driver.next_event(&paste_only, &meta, &mut media).await.unwrap();
-    assert_eq!(driver.primary_page_session_id().await.as_deref(), Some("page-2"));
+    let _ = driver
+        .next_event(&paste_only, &meta, &mut media)
+        .await
+        .unwrap();
+    assert_eq!(
+        driver.primary_page_session_id().await.as_deref(),
+        Some("page-2")
+    );
 }
 
 #[tokio::test]
@@ -1805,17 +1816,17 @@ async fn cdp_driver_blocks_devtools_shortcuts_even_with_permissive_transfer_poli
 
     // Alt = 1, Ctrl = 2, Meta = 4, Shift = 8
     let blocked_shortcuts = [
-        ("F12", 0u8),       // F12
-        ("f12", 2u8),       // Ctrl+F12
-        ("I", 2 | 8),       // Ctrl+Shift+I
-        ("J", 2 | 8),       // Ctrl+Shift+J
-        ("C", 2 | 8),       // Ctrl+Shift+C (Inspect Element)
-        ("i", 4 | 8),       // Meta+Shift+I
-        ("j", 4 | 8),       // Meta+Shift+J
-        ("c", 4 | 8),       // Meta+Shift+C
-        ("i", 4 | 1),       // Meta+Alt+I (macOS DevTools)
-        ("j", 4 | 1),       // Meta+Alt+J
-        ("c", 4 | 1),       // Meta+Alt+C
+        ("F12", 0u8), // F12
+        ("f12", 2u8), // Ctrl+F12
+        ("I", 2 | 8), // Ctrl+Shift+I
+        ("J", 2 | 8), // Ctrl+Shift+J
+        ("C", 2 | 8), // Ctrl+Shift+C (Inspect Element)
+        ("i", 4 | 8), // Meta+Shift+I
+        ("j", 4 | 8), // Meta+Shift+J
+        ("c", 4 | 8), // Meta+Shift+C
+        ("i", 4 | 1), // Meta+Alt+I (macOS DevTools)
+        ("j", 4 | 1), // Meta+Alt+J
+        ("c", 4 | 1), // Meta+Alt+C
     ];
 
     for (key, modifiers) in blocked_shortcuts {
@@ -1990,11 +2001,8 @@ async fn manager_polls_target_get_targets_repeatedly_until_delayed_page_attaches
     assert!(page_methods.contains(&"Page.startScreencast".to_owned()));
 
     // Once navigated, the poll interval must be disarmed (no further Target.getTargets after 700ms).
-    let unexpected = tokio::time::timeout(
-        Duration::from_millis(700),
-        peer.inbound_commands.recv(),
-    )
-    .await;
+    let unexpected =
+        tokio::time::timeout(Duration::from_millis(700), peer.inbound_commands.recv()).await;
     assert!(
         unexpected.is_err(),
         "expected Target.getTargets polling to disarm after page navigation, but got: {unexpected:?}"
@@ -2034,8 +2042,7 @@ fn client_message_parses_navigation_variants_and_rejects_unknown_fields() {
 
     // Strict deny_unknown_fields on every navigation variant.
     assert!(
-        RbiClientMessage::parse(r#"{"type":"navigate","url":"https://a.test","extra":1}"#)
-            .is_err()
+        RbiClientMessage::parse(r#"{"type":"navigate","url":"https://a.test","extra":1}"#).is_err()
     );
     assert!(RbiClientMessage::parse(r#"{"type":"navigate"}"#).is_err());
     assert!(RbiClientMessage::parse(r#"{"type":"go_back","steps":2}"#).is_err());
@@ -2500,14 +2507,10 @@ async fn transfer_capabilities_replay_is_fail_closed_and_cleared_on_cleanup() {
     let (_db, services) = make_test_services().await;
     let user = UserId(Uuid::new_v4());
     let cancel = CancellationToken::new();
-    let handle = register_provisional_web_client_session(
-        &services,
-        Protocol::RemoteBrowser,
-        None,
-        &cancel,
-    )
-    .await
-    .unwrap();
+    let handle =
+        register_provisional_web_client_session(&services, Protocol::RemoteBrowser, None, &cancel)
+            .await
+            .unwrap();
     let sid = handle.lock().await.user_session_id();
     let session = RbiSession::with_default_buffers(
         sid,
@@ -2731,16 +2734,16 @@ async fn cdp_driver_blocks_shortcuts_uniformly_via_code_and_windows_vk() {
 
     // DevTools shortcuts blocked via `code` or `windows_virtual_key_code` even with obfuscated `key`.
     let devtools_cases: [(&str, Option<i32>, u8); 10] = [
-        ("KeyI", None, 2 | 8),    // Ctrl+Shift+KeyI
-        ("", Some(73), 2 | 8),    // Ctrl+Shift+VK 73 (I)
-        ("KeyJ", None, 4 | 8),    // Meta+Shift+KeyJ
-        ("", Some(74), 4 | 8),    // Meta+Shift+VK 74 (J)
-        ("KeyC", None, 2 | 8),    // Ctrl+Shift+KeyC
-        ("", Some(67), 2 | 8),    // Ctrl+Shift+VK 67 (C)
-        ("KeyI", None, 4 | 1),    // Meta+Alt+KeyI (macOS Option produces non-ASCII `key`)
-        ("", Some(73), 4 | 1),    // Meta+Alt+VK 73
-        ("KeyJ", None, 4 | 1),    // Meta+Alt+KeyJ
-        ("", Some(67), 4 | 1),    // Meta+Alt+VK 67
+        ("KeyI", None, 2 | 8), // Ctrl+Shift+KeyI
+        ("", Some(73), 2 | 8), // Ctrl+Shift+VK 73 (I)
+        ("KeyJ", None, 4 | 8), // Meta+Shift+KeyJ
+        ("", Some(74), 4 | 8), // Meta+Shift+VK 74 (J)
+        ("KeyC", None, 2 | 8), // Ctrl+Shift+KeyC
+        ("", Some(67), 2 | 8), // Ctrl+Shift+VK 67 (C)
+        ("KeyI", None, 4 | 1), // Meta+Alt+KeyI (macOS Option produces non-ASCII `key`)
+        ("", Some(73), 4 | 1), // Meta+Alt+VK 73
+        ("KeyJ", None, 4 | 1), // Meta+Alt+KeyJ
+        ("", Some(67), 4 | 1), // Meta+Alt+VK 67
     ];
     for (code, vk, modifiers) in devtools_cases {
         let out = driver
@@ -2768,18 +2771,18 @@ async fn cdp_driver_blocks_shortcuts_uniformly_via_code_and_windows_vk() {
 
     // Print & Clipboard shortcuts blocked via `code` or `windows_virtual_key_code`.
     let transfer_cases: [(&str, Option<i32>, u8, TransferChannel); 12] = [
-        ("KeyP", None, 2, TransferChannel::Print),        // Ctrl+KeyP
-        ("", Some(80), 4, TransferChannel::Print),        // Meta+VK 80 (P)
-        ("KeyC", None, 2, TransferChannel::Clipboard),    // Ctrl+KeyC
-        ("", Some(67), 4, TransferChannel::Clipboard),    // Meta+VK 67 (C)
-        ("KeyX", None, 2, TransferChannel::Clipboard),    // Ctrl+KeyX
-        ("", Some(88), 4, TransferChannel::Clipboard),    // Meta+VK 88 (X)
-        ("KeyV", None, 2, TransferChannel::Clipboard),    // Ctrl+KeyV
-        ("", Some(86), 4, TransferChannel::Clipboard),    // Meta+VK 86 (V)
-        ("Insert", None, 2, TransferChannel::Clipboard),  // Ctrl+Insert (code)
-        ("", Some(45), 2, TransferChannel::Clipboard),    // Ctrl+VK 45 (Insert)
-        ("Insert", None, 8, TransferChannel::Clipboard),  // Shift+Insert (code)
-        ("", Some(45), 8, TransferChannel::Clipboard),    // Shift+VK 45 (Insert)
+        ("KeyP", None, 2, TransferChannel::Print),     // Ctrl+KeyP
+        ("", Some(80), 4, TransferChannel::Print),     // Meta+VK 80 (P)
+        ("KeyC", None, 2, TransferChannel::Clipboard), // Ctrl+KeyC
+        ("", Some(67), 4, TransferChannel::Clipboard), // Meta+VK 67 (C)
+        ("KeyX", None, 2, TransferChannel::Clipboard), // Ctrl+KeyX
+        ("", Some(88), 4, TransferChannel::Clipboard), // Meta+VK 88 (X)
+        ("KeyV", None, 2, TransferChannel::Clipboard), // Ctrl+KeyV
+        ("", Some(86), 4, TransferChannel::Clipboard), // Meta+VK 86 (V)
+        ("Insert", None, 2, TransferChannel::Clipboard), // Ctrl+Insert (code)
+        ("", Some(45), 2, TransferChannel::Clipboard), // Ctrl+VK 45 (Insert)
+        ("Insert", None, 8, TransferChannel::Clipboard), // Shift+Insert (code)
+        ("", Some(45), 8, TransferChannel::Clipboard), // Shift+VK 45 (Insert)
     ];
     for (code, vk, modifiers, expected) in transfer_cases {
         let out = driver
@@ -2922,13 +2925,8 @@ fn server_message_to_binary_frame_encodes_wrbi_v1_header_and_rejects_non_frames(
     assert_eq!(&encoded_webp[18..], &[0x00, 0x01, 0x02, 0x03]);
 
     // 2. JPEG frame sets format byte to 0.
-    let jpeg_msg = RbiServerMessage::frame_with_format(
-        "/9j/".to_owned(),
-        800,
-        600,
-        42,
-        FrameFormat::Jpeg,
-    );
+    let jpeg_msg =
+        RbiServerMessage::frame_with_format("/9j/".to_owned(), 800, 600, 42, FrameFormat::Jpeg);
     let encoded_jpeg = jpeg_msg
         .to_binary_frame()
         .expect("valid base64 JPEG frame must encode to binary");
@@ -3290,16 +3288,14 @@ async fn cdp_transport_and_driver_preserve_frame_integrity_under_select_cancella
     let peer_rx_clone = Arc::clone(&peer_rx);
     let collector_task = tokio::spawn(async move {
         let mut cmds = Vec::new();
-        while let Ok(Some(raw)) =
-            tokio::time::timeout(Duration::from_secs(2), peer_rx_clone.recv()).await.unwrap()
+        while let Ok(Some(raw)) = tokio::time::timeout(Duration::from_secs(2), peer_rx_clone.recv())
+            .await
+            .unwrap()
         {
             let v: Value = serde_json::from_str(&raw)
                 .expect("every outbound CDP command must be valid intact JSON");
             cmds.push(v);
-            if cmds
-                .iter()
-                .any(|c| c["method"] == "Browser.cancelDownload")
-            {
+            if cmds.iter().any(|c| c["method"] == "Browser.cancelDownload") {
                 break;
             }
         }
@@ -3312,9 +3308,15 @@ async fn cdp_transport_and_driver_preserve_frame_integrity_under_select_cancella
             .await
             .unwrap();
         peer_write.write_all(&[0u8]).await.unwrap();
-        peer_write.write_all(screencast_frame.as_bytes()).await.unwrap();
+        peer_write
+            .write_all(screencast_frame.as_bytes())
+            .await
+            .unwrap();
         peer_write.write_all(&[0u8]).await.unwrap();
-        peer_write.write_all(download_frame.as_bytes()).await.unwrap();
+        peer_write
+            .write_all(download_frame.as_bytes())
+            .await
+            .unwrap();
         peer_write.write_all(&[0u8]).await.unwrap();
         peer_write.flush().await.unwrap();
         peer_write
@@ -3379,11 +3381,10 @@ async fn cdp_transport_and_driver_preserve_frame_integrity_under_select_cancella
 #[tokio::test]
 async fn manager_streams_wrbi_v2_h264_with_gop_shedding_and_automatic_v1_fallback() {
     use std::path::PathBuf;
+
     use tokio::io::AsyncWriteExt;
     use tokio::net::UnixListener;
-    use warpgate_rbi::{
-        WRBI_V2_FORMAT_H264_ANNEX_B, decode_wrbi_v2_header,
-    };
+    use warpgate_rbi::{WRBI_V2_FORMAT_H264_ANNEX_B, decode_wrbi_v2_header};
     use warpgate_rbi_broker::{GuestMediaAuFrame, write_media_au_frame};
 
     struct MediaMockSandboxLauncher {
@@ -3600,7 +3601,11 @@ async fn manager_streams_wrbi_v2_h264_with_gop_shedding_and_automatic_v1_fallbac
 
     guest_media_task.await.unwrap();
 
-    assert_eq!(post_req.len(), 1, "delta_after_req must be skipped by GopShedder");
+    assert_eq!(
+        post_req.len(),
+        1,
+        "delta_after_req must be skipped by GopShedder"
+    );
     let bin2 = post_req[0].to_binary_frame().unwrap();
     let (h2, p2) = decode_wrbi_v2_header(&bin2).unwrap();
     assert!(h2.is_keyframe);
@@ -3618,6 +3623,7 @@ async fn manager_streams_wrbi_v2_h264_with_gop_shedding_and_automatic_v1_fallbac
 #[tokio::test]
 async fn manager_h264_outbox_saturation_and_cursor_eviction_preserve_gop_integrity() {
     use std::path::PathBuf;
+
     use tokio::io::AsyncWriteExt;
     use tokio::net::UnixListener;
     use warpgate_rbi::decode_wrbi_v2_header;
@@ -3904,9 +3910,9 @@ async fn manager_h264_outbox_saturation_and_cursor_eviction_preserve_gop_integri
     // Drain outbox (contains P5 + CursorChanged) so outbox is empty for Batch 4.
     let drained_after_cursor = session.drain_buffer().await;
     assert!(
-        drained_after_cursor
-            .iter()
-            .any(|m| matches!(m, RbiServerMessage::CursorChanged { cursor } if cursor == "pointer"))
+        drained_after_cursor.iter().any(
+            |m| matches!(m, RbiServerMessage::CursorChanged { cursor } if cursor == "pointer")
+        )
     );
 
     // Batch 4: Because CursorChanged evicted a frame while h264_active, gop_shedder must shed P6
@@ -4032,6 +4038,7 @@ impl RemoteBrokerTestPki {
 async fn remote_quic_multiplexes_control_cdp_pipe_and_egress_tunnel_back_over_single_connection() {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::path::PathBuf;
+
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
     use warpgate_rbi::{
@@ -4329,6 +4336,7 @@ async fn remote_quic_multiplexes_control_cdp_pipe_and_egress_tunnel_back_over_si
 #[tokio::test]
 async fn broker_pool_selects_least_loaded_healthy_worker_over_quic_mtls() {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
     use warpgate_rbi::{BrokerPool, BrokerTransport, RemoteBrokerEndpointConfig};
     use warpgate_rbi_broker::{
         BrokerConfig, BrokerError, BrokerService, CgroupManager, DEFAULT_HEARTBEAT_TTL,
@@ -4473,6 +4481,7 @@ async fn broker_pool_selects_least_loaded_healthy_worker_over_quic_mtls() {
 #[tokio::test]
 async fn remote_quic_media_tunnel_is_single_shot_and_closes_receiver_for_wrbi_v1_fallback() {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
     use tokio::io::AsyncReadExt;
     use warpgate_rbi::{RemoteBrokerEndpointConfig, RemoteQuicBrokerClient};
     use warpgate_rbi_broker::{
@@ -4617,6 +4626,7 @@ async fn remote_quic_media_tunnel_is_single_shot_and_closes_receiver_for_wrbi_v1
 #[tokio::test]
 async fn remote_quic_reconnect_restores_egress_tunnel_and_kernel_egress_router_after_heartbeat() {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream, UnixStream};
     use warpgate_rbi::{
@@ -4895,6 +4905,7 @@ async fn remote_quic_reconnect_restores_egress_tunnel_and_kernel_egress_router_a
 async fn manager_broker_transports_fails_closed_and_remote_client_drop_closes_connection() {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::sync::atomic::{AtomicBool, Ordering};
+
     use tokio::net::UnixListener;
     use warpgate_rbi::{
         BrokerTransport, RbiClientManager, RbiManagerConfig, RemoteBrokerEndpointConfig,
@@ -4921,15 +4932,17 @@ async fn manager_broker_transports_fails_closed_and_remote_client_drop_closes_co
     let bad_cfg = RbiManagerConfig {
         broker_socket_path: local_uds_path,
         egress_socket_dir: tmp.path().join("egress"),
-        broker_transports: vec![BrokerTransport::RemoteQuicMtls(RemoteBrokerEndpointConfig {
-            name: "broken-worker".to_owned(),
-            addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9443),
-            server_name: "broken-worker.local".to_owned(),
-            ca_cert_pem: b"not-valid-pem".to_vec(),
-            client_cert_pem: b"not-valid-pem".to_vec(),
-            client_key_pem: b"not-valid-pem".to_vec(),
-            management_ips: Vec::new(),
-        })],
+        broker_transports: vec![BrokerTransport::RemoteQuicMtls(
+            RemoteBrokerEndpointConfig {
+                name: "broken-worker".to_owned(),
+                addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9443),
+                server_name: "broken-worker.local".to_owned(),
+                ca_cert_pem: b"not-valid-pem".to_vec(),
+                client_cert_pem: b"not-valid-pem".to_vec(),
+                client_key_pem: b"not-valid-pem".to_vec(),
+                management_ips: Vec::new(),
+            },
+        )],
         ..RbiManagerConfig::default()
     };
 

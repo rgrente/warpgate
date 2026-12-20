@@ -19,7 +19,9 @@ use time::OffsetDateTime;
 pub use warpgate_common::auth::ApprovalScope;
 use warpgate_common::auth::{WebApprovalMatchKey, WebApprovalScopeKey};
 use warpgate_common::authzen::AuthzenSubject;
-use warpgate_common::{AuthzenForwardClaim, Protocol, TargetId, UserId, UserSessionId, WarpgateError};
+use warpgate_common::{
+    AuthzenForwardClaim, Protocol, TargetId, UserId, UserSessionId, WarpgateError,
+};
 use warpgate_db_entities::{Parameters, SessionApprovalRequest};
 
 use crate::auth_state_store::TIMEOUT;

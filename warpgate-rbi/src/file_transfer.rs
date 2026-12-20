@@ -148,11 +148,16 @@ pub fn sanitize_transfer_filename(raw: &str) -> String {
     let mut cleaned = String::with_capacity(trimmed.len().min(MAX_TRANSFER_FILENAME_LEN));
     for ch in trimmed.chars() {
         if ch.is_control()
-            || matches!(ch, '/' | '\\' | '"' | '\'' | ';' | '\0' | ':' | '*' | '?' | '<' | '>' | '|')
+            || matches!(
+                ch,
+                '/' | '\\' | '"' | '\'' | ';' | '\0' | ':' | '*' | '?' | '<' | '>' | '|'
+            )
         {
             continue;
         }
-        if ch.is_ascii() && (ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | ' ' | '(' | ')')) {
+        if ch.is_ascii()
+            && (ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | ' ' | '(' | ')'))
+        {
             if cleaned.len() >= MAX_TRANSFER_FILENAME_LEN {
                 break;
             }
@@ -453,10 +458,13 @@ impl SessionFileSas {
             if n == 0 {
                 break;
             }
+            let Some(chunk) = buf.get(..n) else {
+                break;
+            };
 
             let next_total = streamed.saturating_add(n as u64);
             if next_total > self.policy.max_file_size_bytes {
-                hasher.update(&buf[..n]);
+                hasher.update(chunk);
                 drop(staging_file);
                 return Err(self.reject_and_audit(
                     transfer_id,
@@ -474,7 +482,7 @@ impl SessionFileSas {
 
             let cumulative_now = self.state.lock().await.cumulative_bytes;
             if cumulative_now.saturating_add(next_total) > self.policy.max_session_total_bytes {
-                hasher.update(&buf[..n]);
+                hasher.update(chunk);
                 drop(staging_file);
                 return Err(self.reject_and_audit(
                     transfer_id,
@@ -490,7 +498,7 @@ impl SessionFileSas {
                 ));
             }
 
-            if let Err(err) = staging_file.write_all(&buf[..n]).await {
+            if let Err(err) = staging_file.write_all(chunk).await {
                 drop(staging_file);
                 return Err(self.reject_and_audit(
                     transfer_id,
@@ -505,7 +513,7 @@ impl SessionFileSas {
                     &format!("staging write failed: {err}"),
                 ));
             }
-            hasher.update(&buf[..n]);
+            hasher.update(chunk);
             streamed = next_total;
         }
 
@@ -756,7 +764,9 @@ impl SessionFileSas {
             return Err(());
         }
         let meta = verified.into_staged_download();
-        state.staged_downloads.insert(meta.transfer_id, meta.clone());
+        state
+            .staged_downloads
+            .insert(meta.transfer_id, meta.clone());
         Ok(meta)
     }
 
@@ -793,7 +803,12 @@ impl SessionFileSas {
 
     /// Dismisses and immediately deletes a staged download if it exists.
     pub async fn dismiss_download(&self, transfer_id: Uuid) -> bool {
-        let removed = self.state.lock().await.staged_downloads.remove(&transfer_id);
+        let removed = self
+            .state
+            .lock()
+            .await
+            .staged_downloads
+            .remove(&transfer_id);
         if let Some(meta) = removed {
             let _ = fs::remove_file(&meta.path);
             true
@@ -922,7 +937,11 @@ fn check_extension_spoofing(
                 | "application/wasm"
                 | "text/x-shellscript"
         );
-        if !is_exec_mime && !allowlist.iter().any(|a| a == detected_mime && a == "application/octet-stream") {
+        if !is_exec_mime
+            && !allowlist
+                .iter()
+                .any(|a| a == detected_mime && a == "application/octet-stream")
+        {
             return Some(FileTransferBlockReason::MimeMismatch);
         }
     }
@@ -943,13 +962,11 @@ fn looks_like_dos_or_pe(prefix: &[u8]) -> bool {
     if prefix.starts_with(b"MZ\x90\x00") || prefix.contains(&0) {
         return true;
     }
-    if prefix.len() >= 64 {
-        let e_lfanew = u32::from_le_bytes([
-            prefix[0x3c],
-            prefix[0x3d],
-            prefix[0x3e],
-            prefix[0x3f],
-        ]) as usize;
+    if let Some(raw_lfanew) = prefix
+        .get(0x3c..0x40)
+        .and_then(|s| <[u8; 4]>::try_from(s).ok())
+    {
+        let e_lfanew = u32::from_le_bytes(raw_lfanew) as usize;
         if let Some(sig) = prefix.get(e_lfanew..e_lfanew.saturating_add(4))
             && sig == b"PE\0\0"
         {
@@ -963,9 +980,18 @@ fn looks_like_dos_or_pe(prefix: &[u8]) -> bool {
 ///
 /// Executable formats are checked FIRST so disguised binaries can never be classified as text or
 /// benign document types.
-pub fn detect_mime_from_file(path: &Path, filename: &str, size_bytes: u64) -> io::Result<&'static str> {
+pub fn detect_mime_from_file(
+    path: &Path,
+    filename: &str,
+    size_bytes: u64,
+) -> io::Result<&'static str> {
     let mut file = fs::File::open(path)?;
-    let mut prefix = vec![0u8; usize::try_from(size_bytes).unwrap_or(SNIFF_PREFIX_BYTES).min(SNIFF_PREFIX_BYTES)];
+    let mut prefix = vec![
+        0u8;
+        usize::try_from(size_bytes)
+            .unwrap_or(SNIFF_PREFIX_BYTES)
+            .min(SNIFF_PREFIX_BYTES)
+    ];
     let read_len = file.read(&mut prefix)?;
     prefix.truncate(read_len);
 
@@ -1043,7 +1069,10 @@ pub fn detect_mime_from_file(path: &Path, filename: &str, size_bytes: u64) -> io
             if err.error_len().is_some() {
                 return Ok("application/octet-stream");
             }
-            match std::str::from_utf8(&prefix[..err.valid_up_to()]) {
+            let Some(valid_bytes) = prefix.get(..err.valid_up_to()) else {
+                return Ok("application/octet-stream");
+            };
+            match std::str::from_utf8(valid_bytes) {
                 Ok(s) => s,
                 Err(_) => return Ok("application/octet-stream"),
             }
@@ -1070,7 +1099,10 @@ pub fn detect_mime_from_file(path: &Path, filename: &str, size_bytes: u64) -> io
                 }
                 break;
             }
-            if chunk[..n]
+            let Some(read_chunk) = chunk.get(..n) else {
+                return Ok("application/octet-stream");
+            };
+            if read_chunk
                 .iter()
                 .any(|&b| b == 0 || (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')))
             {
@@ -1078,11 +1110,11 @@ pub fn detect_mime_from_file(path: &Path, filename: &str, size_bytes: u64) -> io
             }
             let combined;
             let slice = if carry.is_empty() {
-                &chunk[..n]
+                read_chunk
             } else {
                 let mut v = Vec::with_capacity(carry.len() + n);
                 v.extend_from_slice(&carry);
-                v.extend_from_slice(&chunk[..n]);
+                v.extend_from_slice(read_chunk);
                 carry.clear();
                 combined = v;
                 &combined
@@ -1091,7 +1123,9 @@ pub fn detect_mime_from_file(path: &Path, filename: &str, size_bytes: u64) -> io
                 if err.error_len().is_some() {
                     return Ok("application/octet-stream");
                 }
-                carry.extend_from_slice(&slice[err.valid_up_to()..]);
+                if let Some(rem) = slice.get(err.valid_up_to()..) {
+                    carry.extend_from_slice(rem);
+                }
             }
         }
     }
@@ -1117,7 +1151,9 @@ pub fn detect_mime_from_file(path: &Path, filename: &str, size_bytes: u64) -> io
         return Ok("application/xml");
     }
 
-    if (trimmed.starts_with('{') || trimmed.starts_with('[')) && size_bytes <= MAX_JSON_VALIDATE_BYTES {
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && size_bytes <= MAX_JSON_VALIDATE_BYTES
+    {
         file.seek(SeekFrom::Start(0))?;
         let mut all = Vec::with_capacity(usize::try_from(size_bytes).unwrap_or(0));
         file.read_to_end(&mut all)?;
@@ -1150,8 +1186,20 @@ fn sniff_ooxml_from_zip(file: &mut fs::File, size_bytes: u64) -> io::Result<Opti
     if pos + 22 > tail.len() {
         return Ok(None);
     }
-    let cd_size = u32::from_le_bytes([tail[pos + 12], tail[pos + 13], tail[pos + 14], tail[pos + 15]]) as u64;
-    let cd_offset = u32::from_le_bytes([tail[pos + 16], tail[pos + 17], tail[pos + 18], tail[pos + 19]]) as u64;
+    let Some(cd_size_bytes) = tail
+        .get(pos + 12..pos + 16)
+        .and_then(|s| <[u8; 4]>::try_from(s).ok())
+    else {
+        return Ok(None);
+    };
+    let Some(cd_offset_bytes) = tail
+        .get(pos + 16..pos + 20)
+        .and_then(|s| <[u8; 4]>::try_from(s).ok())
+    else {
+        return Ok(None);
+    };
+    let cd_size = u64::from(u32::from_le_bytes(cd_size_bytes));
+    let cd_offset = u64::from(u32::from_le_bytes(cd_offset_bytes));
     if cd_offset.saturating_add(cd_size) > size_bytes || cd_size as usize > MAX_ZIP_CD_READ_BYTES {
         return Ok(None);
     }
@@ -1167,18 +1215,36 @@ fn sniff_ooxml_from_zip(file: &mut fs::File, size_bytes: u64) -> io::Result<Opti
 
     let mut idx = 0usize;
     while idx + 46 <= cd.len() {
-        if &cd[idx..idx + 4] != b"PK\x01\x02" {
+        if cd.get(idx..idx + 4) != Some(b"PK\x01\x02".as_slice()) {
             break;
         }
-        let name_len = u16::from_le_bytes([cd[idx + 28], cd[idx + 29]]) as usize;
-        let extra_len = u16::from_le_bytes([cd[idx + 30], cd[idx + 31]]) as usize;
-        let comment_len = u16::from_le_bytes([cd[idx + 32], cd[idx + 33]]) as usize;
+        let Some(name_len_bytes) = cd
+            .get(idx + 28..idx + 30)
+            .and_then(|s| <[u8; 2]>::try_from(s).ok())
+        else {
+            break;
+        };
+        let Some(extra_len_bytes) = cd
+            .get(idx + 30..idx + 32)
+            .and_then(|s| <[u8; 2]>::try_from(s).ok())
+        else {
+            break;
+        };
+        let Some(comment_len_bytes) = cd
+            .get(idx + 32..idx + 34)
+            .and_then(|s| <[u8; 2]>::try_from(s).ok())
+        else {
+            break;
+        };
+        let name_len = usize::from(u16::from_le_bytes(name_len_bytes));
+        let extra_len = usize::from(u16::from_le_bytes(extra_len_bytes));
+        let comment_len = usize::from(u16::from_le_bytes(comment_len_bytes));
         let name_start = idx + 46;
         let name_end = name_start.saturating_add(name_len);
-        if name_end > cd.len() {
+        let Some(name_bytes) = cd.get(name_start..name_end) else {
             break;
-        }
-        if let Ok(entry_name) = std::str::from_utf8(&cd[name_start..name_end]) {
+        };
+        if let Ok(entry_name) = std::str::from_utf8(name_bytes) {
             if entry_name == "[Content_Types].xml" {
                 has_content_types = true;
             } else if entry_name.starts_with("word/") {
@@ -1198,11 +1264,17 @@ fn sniff_ooxml_from_zip(file: &mut fs::File, size_bytes: u64) -> io::Result<Opti
         return Ok(None);
     }
     if has_word {
-        Ok(Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document"))
+        Ok(Some(
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ))
     } else if has_xl {
-        Ok(Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"))
+        Ok(Some(
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ))
     } else if has_ppt {
-        Ok(Some("application/vnd.openxmlformats-officedocument.presentationml.presentation"))
+        Ok(Some(
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        ))
     } else {
         Ok(None)
     }
@@ -1350,7 +1422,10 @@ mod tests {
         assert!(!vpath.exists(), "VerifiedTransfer Drop must unlink file");
 
         drop(sas);
-        assert!(!session_dir.exists(), "SessionFileSas Drop must remove session dir");
+        assert!(
+            !session_dir.exists(),
+            "SessionFileSas Drop must remove session dir"
+        );
     }
 
     #[tokio::test]
@@ -1422,7 +1497,10 @@ mod tests {
             .await
             .err()
             .unwrap();
-        assert_eq!(err_quota.reason, FileTransferBlockReason::SessionQuotaExceeded);
+        assert_eq!(
+            err_quota.reason,
+            FileTransferBlockReason::SessionQuotaExceeded
+        );
 
         // Second valid file (10 bytes -> cumulative 22, count 2)
         let _ok2 = sas
@@ -1467,19 +1545,52 @@ mod tests {
         let sas = SessionFileSas::new(root.path(), policy, meta(), None).unwrap();
 
         for (name, payload, expected_mime) in [
-            ("notes.txt", b"\x7fELF\x02\x01\x01\x00".as_slice(), "application/x-executable"),
-            ("invoice.pdf", b"MZ\x90\x00\x03\x00\x00\x00".as_slice(), "application/x-dosexec"),
-            ("readme.txt", b"\xCF\xFA\xED\xFE\x07\x00\x00\x01".as_slice(), "application/x-mach-binary"),
-            ("script.txt", b"#!/bin/sh\necho hi".as_slice(), "text/x-shellscript"),
-            ("xss.txt", b"<!DOCTYPE html><script>alert(1)</script>".as_slice(), "text/html"),
-            ("icon.txt", b"<svg xmlns='http://www.w3.org/2000/svg'></svg>".as_slice(), "image/svg+xml"),
+            (
+                "notes.txt",
+                b"\x7fELF\x02\x01\x01\x00".as_slice(),
+                "application/x-executable",
+            ),
+            (
+                "invoice.pdf",
+                b"MZ\x90\x00\x03\x00\x00\x00".as_slice(),
+                "application/x-dosexec",
+            ),
+            (
+                "readme.txt",
+                b"\xCF\xFA\xED\xFE\x07\x00\x00\x01".as_slice(),
+                "application/x-mach-binary",
+            ),
+            (
+                "script.txt",
+                b"#!/bin/sh\necho hi".as_slice(),
+                "text/x-shellscript",
+            ),
+            (
+                "xss.txt",
+                b"<!DOCTYPE html><script>alert(1)</script>".as_slice(),
+                "text/html",
+            ),
+            (
+                "icon.txt",
+                b"<svg xmlns='http://www.w3.org/2000/svg'></svg>".as_slice(),
+                "image/svg+xml",
+            ),
         ] {
             let err = sas
-                .inspect_stream(FileTransferDirection::Upload, name, Cursor::new(payload), &cancel)
+                .inspect_stream(
+                    FileTransferDirection::Upload,
+                    name,
+                    Cursor::new(payload),
+                    &cancel,
+                )
                 .await
                 .err()
                 .unwrap();
-            assert_eq!(err.reason, FileTransferBlockReason::MimeNotAllowed, "{name}");
+            assert_eq!(
+                err.reason,
+                FileTransferBlockReason::MimeNotAllowed,
+                "{name}"
+            );
             assert_eq!(err.detected_mime, expected_mime, "{name}");
             assert!(!err.sha256.is_empty());
         }
@@ -1496,7 +1607,11 @@ mod tests {
                 .await
                 .err()
                 .unwrap();
-            assert_eq!(err.reason, FileTransferBlockReason::MimeMismatch, "{bad_name}");
+            assert_eq!(
+                err.reason,
+                FileTransferBlockReason::MimeMismatch,
+                "{bad_name}"
+            );
         }
 
         // Binary appended past 8 KiB prefix must not pass as text/plain.
@@ -1571,7 +1686,12 @@ mod tests {
         // Missing registered scanner fails closed
         let sas_missing = SessionFileSas::new(root.path(), policy.clone(), meta(), None).unwrap();
         let err = sas_missing
-            .inspect_stream(FileTransferDirection::Upload, "a.txt", Cursor::new(b"hi"), &cancel)
+            .inspect_stream(
+                FileTransferDirection::Upload,
+                "a.txt",
+                Cursor::new(b"hi"),
+                &cancel,
+            )
             .await
             .err()
             .unwrap();
@@ -1587,7 +1707,12 @@ mod tests {
         let sas_inf =
             SessionFileSas::new(root.path(), policy.clone(), meta(), Some(infected_stub)).unwrap();
         let err_inf = sas_inf
-            .inspect_stream(FileTransferDirection::Upload, "eicar.txt", Cursor::new(b"hi"), &cancel)
+            .inspect_stream(
+                FileTransferDirection::Upload,
+                "eicar.txt",
+                Cursor::new(b"hi"),
+                &cancel,
+            )
             .await
             .err()
             .unwrap();
@@ -1600,10 +1725,14 @@ mod tests {
             profile: "av-1",
             verdict: IcapVerdict::Clean,
         });
-        let sas_clean =
-            SessionFileSas::new(root.path(), policy, meta(), Some(clean_stub)).unwrap();
+        let sas_clean = SessionFileSas::new(root.path(), policy, meta(), Some(clean_stub)).unwrap();
         let ok = sas_clean
-            .inspect_stream(FileTransferDirection::Upload, "clean.txt", Cursor::new(b"hi"), &cancel)
+            .inspect_stream(
+                FileTransferDirection::Upload,
+                "clean.txt",
+                Cursor::new(b"hi"),
+                &cancel,
+            )
             .await
             .unwrap();
         assert_eq!(ok.icap_status, IcapAuditStatus::Clean);

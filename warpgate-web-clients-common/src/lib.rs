@@ -460,8 +460,7 @@ pub async fn register_provisional_web_client_session(
 /// provisional `UserSession`, and connecting to the target backend. Returning
 /// `false` denies the session without inserting a `TargetSession` or dialing
 /// the target.
-pub type PostApprovalCheck =
-    Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = bool> + Send>> + Send>;
+pub type PostApprovalCheck = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = bool> + Send>> + Send>;
 
 /// `connect` connects to target and relays until the backend is done
 #[allow(clippy::too_many_arguments)]
@@ -955,10 +954,19 @@ mod tests {
     fn outbox_evicts_oldest_on_byte_and_count_caps_and_resets_atomically_on_drain() {
         let mut outbox = Outbox::<SizedMessage>::new(8, 3, Some(100));
         outbox.transition(SessionPhase::Connected);
-        assert_eq!(outbox.enqueue(SizedMessage::Frame { id: 1, bytes: 40 }), (true, 0));
-        assert_eq!(outbox.enqueue(SizedMessage::Frame { id: 2, bytes: 40 }), (true, 0));
+        assert_eq!(
+            outbox.enqueue(SizedMessage::Frame { id: 1, bytes: 40 }),
+            (true, 0)
+        );
+        assert_eq!(
+            outbox.enqueue(SizedMessage::Frame { id: 2, bytes: 40 }),
+            (true, 0)
+        );
         // Exceeding 100B evicts oldest frame (id=1), retaining id=2 (40B) + id=3 (50B) = 90B.
-        assert_eq!(outbox.enqueue(SizedMessage::Frame { id: 3, bytes: 50 }), (true, 1));
+        assert_eq!(
+            outbox.enqueue(SizedMessage::Frame { id: 3, bytes: 50 }),
+            (true, 1)
+        );
         assert_eq!(
             outbox.stats(),
             OutboxStats {
@@ -1027,8 +1035,8 @@ mod tests {
         use tokio::sync::oneshot;
         use uuid::Uuid;
         use warpgate_common::NodeId;
-        use warpgate_core::rate_limiting::RateLimiterRegistry;
         use warpgate_core::CachedParameter;
+        use warpgate_core::rate_limiting::RateLimiterRegistry;
         use warpgate_db_entities::Parameters::{
             self, ConfigMigrationValues, set_config_migration_values,
         };

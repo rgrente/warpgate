@@ -651,7 +651,9 @@ async fn open_session(
         // Doesn't block, so closing is only checked around admission below.
         KubernetesIdentity::Ticket(ticket) => {
             if !services.authorizer.allows_ticket_access() {
-                warn!("Kubernetes ticket open_session refused: external authorization mode is active");
+                warn!(
+                    "Kubernetes ticket open_session refused: external authorization mode is active"
+                );
                 Err(unauthorized())
             } else {
                 ticket
@@ -665,9 +667,10 @@ async fn open_session(
     };
     match resolved {
         Ok(resolved) => {
-            let proof = resolved.ticket_id().is_none().then_some(
-                AuthorizationProofSource::NativeTargetApproval { session_id },
-            );
+            let proof = resolved
+                .ticket_id()
+                .is_none()
+                .then_some(AuthorizationProofSource::NativeTargetApproval { session_id });
             // Closing the session also cancels an admin-approval wait.
             let admission = tokio::select! {
                 biased;
