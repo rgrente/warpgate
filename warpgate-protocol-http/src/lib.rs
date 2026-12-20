@@ -407,7 +407,11 @@ impl ProtocolServer for HTTPProtocolServer {
             }
         };
 
-        let web_rbi_manager = Arc::new(RbiClientManager::from_services(&self.services).await);
+        let web_rbi_manager = Arc::new(
+            RbiClientManager::try_from_services(&self.services)
+                .await
+                .context("Invalid `rbi` configuration")?,
+        );
         let app = build_http_app_inner(
             self.services.clone(),
             web_rbi_manager,

@@ -50,6 +50,10 @@ pub fn load_config(params: &GlobalParams, secure: bool) -> Result<WarpgateConfig
             .context("Invalid `authorization` configuration")?;
     }
 
+    if let Some(rbi) = store.rbi.as_ref() {
+        rbi.validate().context("Invalid `rbi` configuration")?;
+    }
+
     let config = WarpgateConfig { store };
 
     info!("Using config: {:?}", params.config_path());
@@ -96,6 +100,7 @@ fn validate_raw_authorization_yaml(store: &yaml_serde::Value) -> Result<()> {
 }
 
 const AUTHORIZATION_RELOAD_RESTART_WARNING: &str = "`authorization` configuration changed on disk, but the active target authorizer is immutable; restart Warpgate for `authorization` changes to take effect";
+const RBI_RELOAD_RESTART_WARNING: &str = "`rbi` configuration changed on disk, but the active RBI session manager is initialized at startup; restart Warpgate for `rbi` changes to take effect";
 
 fn check_authorization_reload_drift(
     old_config: &WarpgateConfig,
@@ -104,6 +109,16 @@ fn check_authorization_reload_drift(
     if old_config.store.authorization != new_config.store.authorization {
         warn!("{AUTHORIZATION_RELOAD_RESTART_WARNING}");
         emit_runtime_warning(AUTHORIZATION_RELOAD_RESTART_WARNING.to_owned());
+        true
+    } else {
+        false
+    }
+}
+
+fn check_rbi_reload_drift(old_config: &WarpgateConfig, new_config: &WarpgateConfig) -> bool {
+    if old_config.store.rbi != new_config.store.rbi {
+        warn!("{RBI_RELOAD_RESTART_WARNING}");
+        emit_runtime_warning(RBI_RELOAD_RESTART_WARNING.to_owned());
         true
     } else {
         false
@@ -238,6 +253,7 @@ pub async fn watch_config(
                     {
                         let mut guard = config.lock().await;
                         check_authorization_reload_drift(&guard, &new_config);
+                        check_rbi_reload_drift(&guard, &new_config);
                         *guard = new_config.clone();
                     }
                     let _ = tx2.send(new_config);
@@ -369,5 +385,84 @@ sso_providers:
                 .any(|w| w.contains("restart Warpgate")),
             "expected runtime restart warning to be recorded"
         );
+    }
+
+    #[test]
+    fn reload_drift_detects_rbi_changes_and_emits_runtime_warning() {
+        warpgate_common::clear_config_warnings();
+        let default_cfg = WarpgateConfig {
+            store: WarpgateConfigStore::default(),
+        };
+        assert!(!check_rbi_reload_drift(&default_cfg, &default_cfg));
+
+        let updated_cfg = WarpgateConfig {
+            store: WarpgateConfigStore {
+                rbi: Some(warpgate_common::RbiServerConfig {
+                    enable_h264_capture: false,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        };
+        assert!(check_rbi_reload_drift(&default_cfg, &updated_cfg));
+        assert!(
+            warpgate_common::warnings()
+                .iter()
+                .any(|w| w.contains("`rbi`") && w.contains("restart Warpgate")),
+            "expected RBI runtime restart warning to be recorded"
+        );
+    }
+
+    #[test]
+    fn load_config_fails_fast_on_invalid_rbi_icap_scanner_and_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("warpgate.yaml");
+        let params = GlobalParams::new(cfg_path.clone(), false).unwrap();
+
+        // N-02: invalid ICAP scanner URL must abort startup fail-fast
+        std::fs::write(
+            &cfg_path,
+            "rbi:\n  icap_scanners:\n    bad:\n      url: \"http://not-icap.internal/av\"\n",
+        )
+        .unwrap();
+        let err = load_config(&params, false).unwrap_err();
+        let chain = format!("{err:#}");
+        assert!(
+            chain.contains("Invalid `rbi` configuration")
+                && chain.contains("icap:// or icaps://"),
+            "unexpected error chain: {chain}"
+        );
+
+        // Out-of-range session limit (per-user > total) must abort startup fail-fast
+        std::fs::write(
+            &cfg_path,
+            "rbi:\n  max_sessions_per_user: 10\n  max_total_sessions: 4\n",
+        )
+        .unwrap();
+        let err = load_config(&params, false).unwrap_err();
+        let chain = format!("{err:#}");
+        assert!(
+            chain.contains("Invalid `rbi` configuration")
+                && chain.contains("max_total_sessions"),
+            "unexpected error chain: {chain}"
+        );
+
+        // Valid `rbi` configuration loads cleanly
+        std::fs::write(
+            &cfg_path,
+            "rbi:\n  broker_socket_path: /run/wg-rbi/broker.sock\n  egress_socket_dir: /run/wg-rbi/egress\n  sas_root_dir: /data/rbi-sas\n  enable_h264_capture: true\n  profile: high_memory\n  icap_scanners:\n    corp-av:\n      url: \"icaps://icap.corp.internal:11344/avscan\"\n",
+        )
+        .unwrap();
+        let loaded = load_config(&params, false).unwrap();
+        let rbi = loaded.store.rbi.as_ref().unwrap();
+        assert_eq!(
+            rbi.broker_socket_path,
+            std::path::PathBuf::from("/run/wg-rbi/broker.sock")
+        );
+        assert_eq!(
+            rbi.profile,
+            warpgate_common::RbiSessionProfileConfig::HighMemory
+        );
+        assert!(rbi.icap_scanners.contains_key("corp-av"));
     }
 }

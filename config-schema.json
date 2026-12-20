@@ -567,17 +567,194 @@
         }
       }
     },
+    "RbiBrokerTransportConfig": {
+      "description": "Declarative broker worker transport entry in `rbi.broker_transports`.",
+      "oneOf": [
+        {
+          "description": "Co-located `warpgate-rbi-broker` over `SO_PEERCRED`-verified Unix domain sockets (Linux only).",
+          "type": "object",
+          "properties": {
+            "egress_socket_dir": {
+              "description": "Optional override; defaults to `rbi.egress_socket_dir` when omitted.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "socket_path": {
+              "description": "Optional override; defaults to `rbi.broker_socket_path` when omitted.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "local_uds"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Remote KVM worker running `warpgate-rbi-broker --listen-quic` over TLS 1.3 QUIC+mTLS.",
+          "type": "object",
+          "properties": {
+            "address": {
+              "description": "UDP socket address (`IP:port`) of the remote broker's QUIC+mTLS listener.",
+              "type": "string"
+            },
+            "ca_certificate": {
+              "description": "Path to PEM-encoded CA certificate(s) verifying the remote broker's server certificate.",
+              "type": "string"
+            },
+            "client_certificate": {
+              "description": "Path to PEM-encoded client certificate chain presented by Warpgate for mTLS.",
+              "type": "string"
+            },
+            "client_key": {
+              "description": "Path to PEM-encoded client private key matching `client_certificate`.",
+              "type": "string"
+            },
+            "management_ips": {
+              "description": "Additional worker management/control-plane IPs to block in `ip_filter`\n(`address.ip()` is always blocked automatically).",
+              "type": "array",
+              "items": {
+                "type": "string",
+                "format": "ip"
+              }
+            },
+            "name": {
+              "description": "Unique worker identifier (`1..=64` ASCII `[A-Za-z0-9._-]`) for logs and scheduling.",
+              "type": "string"
+            },
+            "server_name": {
+              "description": "TLS SNI / DNS name verified against the remote broker's server certificate.",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "remote_quic_mtls"
+            }
+          },
+          "required": [
+            "type",
+            "name",
+            "address",
+            "server_name",
+            "ca_certificate",
+            "client_certificate",
+            "client_key"
+          ]
+        }
+      ]
+    },
     "RbiServerConfig": {
       "type": "object",
       "properties": {
+        "broker_socket_path": {
+          "description": "Unix domain socket path for a co-located `warpgate-rbi-broker`\n(default `/run/warpgate-rbi/broker.sock`). Relative paths resolve against `paths_relative_to`.",
+          "type": "string",
+          "default": "/run/warpgate-rbi/broker.sock"
+        },
+        "broker_transports": {
+          "description": "Optional explicit multi-worker broker pool (`local_uds` and/or `remote_quic_mtls`).\nWhen empty, defaults to a single `local_uds` worker using `broker_socket_path` and `egress_socket_dir`.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/RbiBrokerTransportConfig"
+          }
+        },
+        "egress_socket_dir": {
+          "description": "Host directory where Warpgate binds per-session egress UDS sockets\n(default `/run/warpgate-rbi/egress`). Relative paths resolve against `paths_relative_to`.",
+          "type": "string",
+          "default": "/run/warpgate-rbi/egress"
+        },
+        "enable_h264_capture": {
+          "description": "Requests optional guest `Xvfb + ffmpeg` WRBI v2 H.264 capture (default `true`;\nfalls back automatically to WRBI v1 JPEG/WebP when unsupported).",
+          "type": "boolean",
+          "default": true
+        },
+        "host_management_ips": {
+          "description": "Additional host management/control-plane IPs merged with auto-detected local NIC IPs\nand remote broker worker IPs in `EgressPolicy` (`ip_filter`).",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "ip"
+          }
+        },
         "icap_scanners": {
-          "description": "Operator-managed named ICAP scanner profiles referenced by `file_transfer.icap_profile`.",
+          "description": "Operator-managed named ICAP scanner profiles referenced by target `file_transfer.icap_profile`.",
           "type": "object",
           "additionalProperties": {
             "$ref": "#/$defs/IcapScannerConfig"
           }
+        },
+        "max_buffered_frame_bytes": {
+          "description": "Maximum buffered media frame bytes per session outbox (default `16777216` / 16 MiB, range `65536..=268435456`).",
+          "type": "integer",
+          "format": "uint",
+          "default": 16777216,
+          "maximum": 268435456,
+          "minimum": 65536
+        },
+        "max_buffered_frames": {
+          "description": "Maximum buffered media frames per session outbox before GOP/frame shedding (default `16`, range `1..=256`).",
+          "type": "integer",
+          "format": "uint",
+          "default": 16,
+          "maximum": 256,
+          "minimum": 1
+        },
+        "max_sessions_per_user": {
+          "description": "Maximum concurrent RBI sessions per user on this node (default `4`, range `1..=1024`).",
+          "type": "integer",
+          "format": "uint",
+          "default": 4,
+          "maximum": 1024,
+          "minimum": 1
+        },
+        "max_total_sessions": {
+          "description": "Maximum concurrent RBI sessions across all users on this node (default `32`, range `1..=4096`).",
+          "type": "integer",
+          "format": "uint",
+          "default": 32,
+          "maximum": 4096,
+          "minimum": 1
+        },
+        "profile": {
+          "description": "Declarative sandbox resource profile requested from the broker (default `standard`).",
+          "$ref": "#/$defs/RbiSessionProfileConfig",
+          "default": "standard"
+        },
+        "sas_root_dir": {
+          "description": "Optional directory for Warpgate-resident file-transfer staging directories (`0700`/`0600`).\nWhen omitted (`None`), defaults to `<paths_relative_to>/rbi-sas` (e.g. `/data/rbi-sas`).",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       }
+    },
+    "RbiSessionProfileConfig": {
+      "description": "Declarative resource profile requested from `warpgate-rbi-broker` (1:1 with `SessionProfile`).",
+      "oneOf": [
+        {
+          "description": "Standard isolated Chromium sandbox (2 vCPU, 1536 MiB RAM, 512 PIDs).",
+          "type": "string",
+          "const": "standard"
+        },
+        {
+          "description": "Higher-memory profile for heavy web applications (2 vCPU, 3072 MiB RAM, 768 PIDs).",
+          "type": "string",
+          "const": "high_memory"
+        },
+        {
+          "description": "Minimal resource profile for lightweight targets (1 vCPU, 1024 MiB RAM, 256 PIDs).",
+          "type": "string",
+          "const": "compact"
+        }
+      ]
     },
     "RdpConfig": {
       "type": "object",

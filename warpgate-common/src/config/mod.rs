@@ -3,9 +3,10 @@ mod specific_target;
 mod target;
 mod warnings;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::net::{IpAddr, SocketAddr};
 use std::ops::Deref;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use defaults::{
@@ -1182,11 +1183,377 @@ impl IcapScannerConfig {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, Default, JsonSchema)]
+pub const DEFAULT_RBI_BROKER_SOCKET_PATH: &str = "/run/warpgate-rbi/broker.sock";
+pub const DEFAULT_RBI_EGRESS_SOCKET_DIR: &str = "/run/warpgate-rbi/egress";
+pub const DEFAULT_RBI_MAX_SESSIONS_PER_USER: usize = 4;
+pub const DEFAULT_RBI_MAX_TOTAL_SESSIONS: usize = 32;
+pub const DEFAULT_RBI_MAX_BUFFERED_FRAMES: usize = 16;
+pub const DEFAULT_RBI_MAX_BUFFERED_FRAME_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_RBI_SESSIONS_PER_USER_CAP: usize = 1024;
+pub const MAX_RBI_TOTAL_SESSIONS_CAP: usize = 4096;
+pub const MAX_RBI_BUFFERED_FRAMES_CAP: usize = 256;
+pub const MIN_RBI_BUFFERED_FRAME_BYTES: usize = 64 * 1024;
+pub const MAX_RBI_BUFFERED_FRAME_BYTES_CAP: usize = 256 * 1024 * 1024;
+pub const MAX_RBI_BROKER_TRANSPORTS: usize = 64;
+
+fn _default_rbi_broker_socket_path() -> PathBuf {
+    PathBuf::from(DEFAULT_RBI_BROKER_SOCKET_PATH)
+}
+
+fn _default_rbi_egress_socket_dir() -> PathBuf {
+    PathBuf::from(DEFAULT_RBI_EGRESS_SOCKET_DIR)
+}
+
+const fn _default_rbi_enable_h264_capture() -> bool {
+    true
+}
+
+const fn _default_rbi_max_sessions_per_user() -> usize {
+    DEFAULT_RBI_MAX_SESSIONS_PER_USER
+}
+
+const fn _default_rbi_max_total_sessions() -> usize {
+    DEFAULT_RBI_MAX_TOTAL_SESSIONS
+}
+
+const fn _default_rbi_max_buffered_frames() -> usize {
+    DEFAULT_RBI_MAX_BUFFERED_FRAMES
+}
+
+const fn _default_rbi_max_buffered_frame_bytes() -> usize {
+    DEFAULT_RBI_MAX_BUFFERED_FRAME_BYTES
+}
+
+/// Declarative resource profile requested from `warpgate-rbi-broker` (1:1 with `SessionProfile`).
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Hash, Default, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RbiSessionProfileConfig {
+    /// Standard isolated Chromium sandbox (2 vCPU, 1536 MiB RAM, 512 PIDs).
+    #[default]
+    Standard,
+    /// Higher-memory profile for heavy web applications (2 vCPU, 3072 MiB RAM, 768 PIDs).
+    HighMemory,
+    /// Minimal resource profile for lightweight targets (1 vCPU, 1024 MiB RAM, 256 PIDs).
+    Compact,
+}
+
+/// Declarative broker worker transport entry in `rbi.broker_transports`.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RbiBrokerTransportConfig {
+    /// Co-located `warpgate-rbi-broker` over `SO_PEERCRED`-verified Unix domain sockets (Linux only).
+    LocalUds {
+        /// Optional override; defaults to `rbi.broker_socket_path` when omitted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        socket_path: Option<PathBuf>,
+        /// Optional override; defaults to `rbi.egress_socket_dir` when omitted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        egress_socket_dir: Option<PathBuf>,
+    },
+    /// Remote KVM worker running `warpgate-rbi-broker --listen-quic` over TLS 1.3 QUIC+mTLS.
+    RemoteQuicMtls {
+        /// Unique worker identifier (`1..=64` ASCII `[A-Za-z0-9._-]`) for logs and scheduling.
+        name: String,
+        /// UDP socket address (`IP:port`) of the remote broker's QUIC+mTLS listener.
+        address: SocketAddr,
+        /// TLS SNI / DNS name verified against the remote broker's server certificate.
+        server_name: String,
+        /// Path to PEM-encoded CA certificate(s) verifying the remote broker's server certificate.
+        ca_certificate: PathBuf,
+        /// Path to PEM-encoded client certificate chain presented by Warpgate for mTLS.
+        client_certificate: PathBuf,
+        /// Path to PEM-encoded client private key matching `client_certificate`.
+        client_key: PathBuf,
+        /// Additional worker management/control-plane IPs to block in `ip_filter`
+        /// (`address.ip()` is always blocked automatically).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        management_ips: Vec<IpAddr>,
+    },
+}
+
+/// Validation errors for [`RbiServerConfig`].
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum RbiConfigError {
+    #[error("invalid `rbi.{field}` path: {reason}")]
+    InvalidPath { field: String, reason: String },
+
+    #[error("invalid `rbi.{field}` value {value}: {reason}")]
+    OutOfRange {
+        field: &'static str,
+        value: usize,
+        reason: String,
+    },
+
+    #[error("invalid `rbi.{field}`: unspecified IP address `{ip}` is not allowed")]
+    UnspecifiedManagementIp { field: String, ip: IpAddr },
+
+    #[error("invalid `rbi.broker_transports`: {0}")]
+    InvalidBrokerTransport(String),
+
+    #[error("invalid `rbi.icap_scanners.{name}`: {reason}")]
+    InvalidIcapScanner { name: String, reason: String },
+}
+
+fn validate_rbi_path(field: impl Into<String>, path: &Path) -> Result<(), RbiConfigError> {
+    let field = field.into();
+    let raw = path.as_os_str();
+    if raw.is_empty() || path.to_str().is_some_and(|s| s.trim().is_empty()) {
+        return Err(RbiConfigError::InvalidPath {
+            field,
+            reason: "path must not be empty".to_owned(),
+        });
+    }
+    if raw.as_encoded_bytes().contains(&0) {
+        return Err(RbiConfigError::InvalidPath {
+            field,
+            reason: "path must not contain NUL bytes".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn is_valid_rbi_worker_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq, JsonSchema)]
 pub struct RbiServerConfig {
-    /// Operator-managed named ICAP scanner profiles referenced by `file_transfer.icap_profile`.
+    /// Unix domain socket path for a co-located `warpgate-rbi-broker`
+    /// (default `/run/warpgate-rbi/broker.sock`). Relative paths resolve against `paths_relative_to`.
+    #[serde(default = "_default_rbi_broker_socket_path")]
+    pub broker_socket_path: PathBuf,
+
+    /// Host directory where Warpgate binds per-session egress UDS sockets
+    /// (default `/run/warpgate-rbi/egress`). Relative paths resolve against `paths_relative_to`.
+    #[serde(default = "_default_rbi_egress_socket_dir")]
+    pub egress_socket_dir: PathBuf,
+
+    /// Optional directory for Warpgate-resident file-transfer staging directories (`0700`/`0600`).
+    /// When omitted (`None`), defaults to `<paths_relative_to>/rbi-sas` (e.g. `/data/rbi-sas`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sas_root_dir: Option<PathBuf>,
+
+    /// Additional host management/control-plane IPs merged with auto-detected local NIC IPs
+    /// and remote broker worker IPs in `EgressPolicy` (`ip_filter`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_management_ips: Vec<IpAddr>,
+
+    /// Requests optional guest `Xvfb + ffmpeg` WRBI v2 H.264 capture (default `true`;
+    /// falls back automatically to WRBI v1 JPEG/WebP when unsupported).
+    #[serde(default = "_default_rbi_enable_h264_capture")]
+    pub enable_h264_capture: bool,
+
+    /// Declarative sandbox resource profile requested from the broker (default `standard`).
+    #[serde(default)]
+    pub profile: RbiSessionProfileConfig,
+
+    /// Maximum concurrent RBI sessions per user on this node (default `4`, range `1..=1024`).
+    #[serde(default = "_default_rbi_max_sessions_per_user")]
+    #[schemars(range(min = 1, max = 1024))]
+    pub max_sessions_per_user: usize,
+
+    /// Maximum concurrent RBI sessions across all users on this node (default `32`, range `1..=4096`).
+    #[serde(default = "_default_rbi_max_total_sessions")]
+    #[schemars(range(min = 1, max = 4096))]
+    pub max_total_sessions: usize,
+
+    /// Maximum buffered media frames per session outbox before GOP/frame shedding (default `16`, range `1..=256`).
+    #[serde(default = "_default_rbi_max_buffered_frames")]
+    #[schemars(range(min = 1, max = 256))]
+    pub max_buffered_frames: usize,
+
+    /// Maximum buffered media frame bytes per session outbox (default `16777216` / 16 MiB, range `65536..=268435456`).
+    #[serde(default = "_default_rbi_max_buffered_frame_bytes")]
+    #[schemars(range(min = 65536, max = 268435456))]
+    pub max_buffered_frame_bytes: usize,
+
+    /// Optional explicit multi-worker broker pool (`local_uds` and/or `remote_quic_mtls`).
+    /// When empty, defaults to a single `local_uds` worker using `broker_socket_path` and `egress_socket_dir`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub broker_transports: Vec<RbiBrokerTransportConfig>,
+
+    /// Operator-managed named ICAP scanner profiles referenced by target `file_transfer.icap_profile`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub icap_scanners: BTreeMap<String, IcapScannerConfig>,
+}
+
+impl Default for RbiServerConfig {
+    fn default() -> Self {
+        Self {
+            broker_socket_path: _default_rbi_broker_socket_path(),
+            egress_socket_dir: _default_rbi_egress_socket_dir(),
+            sas_root_dir: None,
+            host_management_ips: Vec::new(),
+            enable_h264_capture: _default_rbi_enable_h264_capture(),
+            profile: RbiSessionProfileConfig::default(),
+            max_sessions_per_user: _default_rbi_max_sessions_per_user(),
+            max_total_sessions: _default_rbi_max_total_sessions(),
+            max_buffered_frames: _default_rbi_max_buffered_frames(),
+            max_buffered_frame_bytes: _default_rbi_max_buffered_frame_bytes(),
+            broker_transports: Vec::new(),
+            icap_scanners: BTreeMap::new(),
+        }
+    }
+}
+
+impl RbiServerConfig {
+    pub fn validate(&self) -> Result<(), RbiConfigError> {
+        validate_rbi_path("broker_socket_path", &self.broker_socket_path)?;
+        validate_rbi_path("egress_socket_dir", &self.egress_socket_dir)?;
+        if let Some(sas_root_dir) = self.sas_root_dir.as_deref() {
+            validate_rbi_path("sas_root_dir", sas_root_dir)?;
+        }
+
+        if !(1..=MAX_RBI_SESSIONS_PER_USER_CAP).contains(&self.max_sessions_per_user) {
+            return Err(RbiConfigError::OutOfRange {
+                field: "max_sessions_per_user",
+                value: self.max_sessions_per_user,
+                reason: format!("must be between 1 and {MAX_RBI_SESSIONS_PER_USER_CAP}"),
+            });
+        }
+        if !(1..=MAX_RBI_TOTAL_SESSIONS_CAP).contains(&self.max_total_sessions) {
+            return Err(RbiConfigError::OutOfRange {
+                field: "max_total_sessions",
+                value: self.max_total_sessions,
+                reason: format!("must be between 1 and {MAX_RBI_TOTAL_SESSIONS_CAP}"),
+            });
+        }
+        if self.max_sessions_per_user > self.max_total_sessions {
+            return Err(RbiConfigError::OutOfRange {
+                field: "max_sessions_per_user",
+                value: self.max_sessions_per_user,
+                reason: format!(
+                    "must not exceed `rbi.max_total_sessions` ({})",
+                    self.max_total_sessions
+                ),
+            });
+        }
+        if !(1..=MAX_RBI_BUFFERED_FRAMES_CAP).contains(&self.max_buffered_frames) {
+            return Err(RbiConfigError::OutOfRange {
+                field: "max_buffered_frames",
+                value: self.max_buffered_frames,
+                reason: format!("must be between 1 and {MAX_RBI_BUFFERED_FRAMES_CAP}"),
+            });
+        }
+        if !(MIN_RBI_BUFFERED_FRAME_BYTES..=MAX_RBI_BUFFERED_FRAME_BYTES_CAP)
+            .contains(&self.max_buffered_frame_bytes)
+        {
+            return Err(RbiConfigError::OutOfRange {
+                field: "max_buffered_frame_bytes",
+                value: self.max_buffered_frame_bytes,
+                reason: format!(
+                    "must be between {MIN_RBI_BUFFERED_FRAME_BYTES} and {MAX_RBI_BUFFERED_FRAME_BYTES_CAP}"
+                ),
+            });
+        }
+
+        for ip in &self.host_management_ips {
+            if ip.is_unspecified() {
+                return Err(RbiConfigError::UnspecifiedManagementIp {
+                    field: "host_management_ips".to_owned(),
+                    ip: *ip,
+                });
+            }
+        }
+
+        if self.broker_transports.len() > MAX_RBI_BROKER_TRANSPORTS {
+            return Err(RbiConfigError::InvalidBrokerTransport(format!(
+                "at most {MAX_RBI_BROKER_TRANSPORTS} transports are allowed (got {})",
+                self.broker_transports.len()
+            )));
+        }
+
+        let mut seen_names: HashSet<&str> = HashSet::new();
+        for (idx, transport) in self.broker_transports.iter().enumerate() {
+            match transport {
+                RbiBrokerTransportConfig::LocalUds {
+                    socket_path,
+                    egress_socket_dir,
+                } => {
+                    if let Some(path) = socket_path.as_deref() {
+                        validate_rbi_path(format!("broker_transports[{idx}].socket_path"), path)?;
+                    }
+                    if let Some(dir) = egress_socket_dir.as_deref() {
+                        validate_rbi_path(
+                            format!("broker_transports[{idx}].egress_socket_dir"),
+                            dir,
+                        )?;
+                    }
+                }
+                RbiBrokerTransportConfig::RemoteQuicMtls {
+                    name,
+                    address,
+                    server_name,
+                    ca_certificate,
+                    client_certificate,
+                    client_key,
+                    management_ips,
+                } => {
+                    if !is_valid_rbi_worker_name(name) {
+                        return Err(RbiConfigError::InvalidBrokerTransport(format!(
+                            "entry [{idx}] has invalid worker name {name:?}: expected 1..=64 ASCII characters matching [A-Za-z0-9._-]"
+                        )));
+                    }
+                    if !seen_names.insert(name.as_str()) {
+                        return Err(RbiConfigError::InvalidBrokerTransport(format!(
+                            "duplicate remote_quic_mtls worker name {name:?}"
+                        )));
+                    }
+                    if address.ip().is_unspecified() || address.port() == 0 {
+                        return Err(RbiConfigError::InvalidBrokerTransport(format!(
+                            "worker {name:?} has invalid address `{address}`: IP must be specified and port must be > 0"
+                        )));
+                    }
+                    if server_name.is_empty()
+                        || server_name
+                            .bytes()
+                            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+                        || server_name.contains("://")
+                        || server_name.contains('/')
+                        || rustls_pki_types::ServerName::try_from(server_name.as_str()).is_err()
+                    {
+                        return Err(RbiConfigError::InvalidBrokerTransport(format!(
+                            "worker {name:?} has invalid TLS server_name {server_name:?}"
+                        )));
+                    }
+                    validate_rbi_path(
+                        format!("broker_transports[{idx}].ca_certificate"),
+                        ca_certificate,
+                    )?;
+                    validate_rbi_path(
+                        format!("broker_transports[{idx}].client_certificate"),
+                        client_certificate,
+                    )?;
+                    validate_rbi_path(
+                        format!("broker_transports[{idx}].client_key"),
+                        client_key,
+                    )?;
+                    for ip in management_ips {
+                        if ip.is_unspecified() {
+                            return Err(RbiConfigError::UnspecifiedManagementIp {
+                                field: format!("broker_transports[{idx}].management_ips"),
+                                ip: *ip,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        for (name, scanner) in &self.icap_scanners {
+            scanner
+                .validate(name)
+                .map_err(|reason| RbiConfigError::InvalidIcapScanner {
+                    name: name.clone(),
+                    reason,
+                })?;
+        }
+
+        Ok(())
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, JsonSchema)]
@@ -1311,16 +1678,6 @@ impl WarpgateConfig {
                 "`authorization.authzen` is configured while `authorization.mode` is `local`; external AuthZEN authorization is inactive and `authorization.authzen` has no effect"
                     .to_owned(),
             );
-        }
-
-        if let Some(rbi) = self.store.rbi.as_ref() {
-            for (name, scanner) in &rbi.icap_scanners {
-                if let Err(err) = scanner.validate(name) {
-                    emit_config_warning(format!(
-                        "Invalid `rbi.icap_scanners.{name}` configuration: {err}"
-                    ));
-                }
-            }
         }
     }
 }
@@ -1477,5 +1834,160 @@ mod tests {
             empty_vecs.ssh,
             Some(vec![CredentialKind::PublicKey, CredentialKind::Totp])
         );
+    }
+
+    #[test]
+    fn rbi_server_config_defaults_and_validation() {
+        use super::{
+            DEFAULT_RBI_BROKER_SOCKET_PATH, DEFAULT_RBI_EGRESS_SOCKET_DIR,
+            DEFAULT_RBI_MAX_BUFFERED_FRAME_BYTES, DEFAULT_RBI_MAX_BUFFERED_FRAMES,
+            DEFAULT_RBI_MAX_SESSIONS_PER_USER, DEFAULT_RBI_MAX_TOTAL_SESSIONS,
+            RbiBrokerTransportConfig, RbiConfigError, RbiServerConfig, RbiSessionProfileConfig,
+        };
+
+        let def = RbiServerConfig::default();
+        assert!(def.validate().is_ok());
+
+        let parsed: RbiServerConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(parsed, def);
+        assert_eq!(
+            parsed.broker_socket_path,
+            std::path::PathBuf::from(DEFAULT_RBI_BROKER_SOCKET_PATH)
+        );
+        assert_eq!(
+            parsed.egress_socket_dir,
+            std::path::PathBuf::from(DEFAULT_RBI_EGRESS_SOCKET_DIR)
+        );
+        assert_eq!(parsed.sas_root_dir, None);
+        assert!(parsed.enable_h264_capture);
+        assert_eq!(parsed.profile, RbiSessionProfileConfig::Standard);
+        assert_eq!(parsed.max_sessions_per_user, DEFAULT_RBI_MAX_SESSIONS_PER_USER);
+        assert_eq!(parsed.max_total_sessions, DEFAULT_RBI_MAX_TOTAL_SESSIONS);
+        assert_eq!(parsed.max_buffered_frames, DEFAULT_RBI_MAX_BUFFERED_FRAMES);
+        assert_eq!(
+            parsed.max_buffered_frame_bytes,
+            DEFAULT_RBI_MAX_BUFFERED_FRAME_BYTES
+        );
+        assert!(parsed.broker_transports.is_empty());
+        assert!(parsed.icap_scanners.is_empty());
+
+        // Invalid paths (empty / whitespace / NUL)
+        let mut bad_path = def.clone();
+        bad_path.broker_socket_path = std::path::PathBuf::from("   ");
+        assert!(matches!(
+            bad_path.validate(),
+            Err(RbiConfigError::InvalidPath { .. })
+        ));
+
+        let mut nul_path = def.clone();
+        nul_path.sas_root_dir = Some(std::path::PathBuf::from("/data/bad\0sas"));
+        assert!(matches!(
+            nul_path.validate(),
+            Err(RbiConfigError::InvalidPath { .. })
+        ));
+
+        // Out-of-range limits
+        let mut bad_limits = def.clone();
+        bad_limits.max_sessions_per_user = 0;
+        assert!(matches!(
+            bad_limits.validate(),
+            Err(RbiConfigError::OutOfRange {
+                field: "max_sessions_per_user",
+                ..
+            })
+        ));
+
+        let mut per_user_gt_total = def.clone();
+        per_user_gt_total.max_sessions_per_user = 10;
+        per_user_gt_total.max_total_sessions = 4;
+        assert!(matches!(
+            per_user_gt_total.validate(),
+            Err(RbiConfigError::OutOfRange {
+                field: "max_sessions_per_user",
+                ..
+            })
+        ));
+
+        let mut bad_frames = def.clone();
+        bad_frames.max_buffered_frames = 0;
+        assert!(matches!(
+            bad_frames.validate(),
+            Err(RbiConfigError::OutOfRange {
+                field: "max_buffered_frames",
+                ..
+            })
+        ));
+
+        let mut bad_frame_bytes = def.clone();
+        bad_frame_bytes.max_buffered_frame_bytes = 1024;
+        assert!(matches!(
+            bad_frame_bytes.validate(),
+            Err(RbiConfigError::OutOfRange {
+                field: "max_buffered_frame_bytes",
+                ..
+            })
+        ));
+
+        // Unspecified management IPs rejected
+        let mut bad_ip = def.clone();
+        bad_ip.host_management_ips = vec!["0.0.0.0".parse().unwrap()];
+        assert!(matches!(
+            bad_ip.validate(),
+            Err(RbiConfigError::UnspecifiedManagementIp { .. })
+        ));
+
+        // RemoteQuicMtls validation: duplicate name, bad SNI, unspecified address
+        let valid_remote = RbiBrokerTransportConfig::RemoteQuicMtls {
+            name: "worker-1".to_owned(),
+            address: "10.10.0.5:4433".parse().unwrap(),
+            server_name: "worker-1.internal".to_owned(),
+            ca_certificate: std::path::PathBuf::from("/etc/wg/ca.pem"),
+            client_certificate: std::path::PathBuf::from("/etc/wg/client.pem"),
+            client_key: std::path::PathBuf::from("/etc/wg/client.key"),
+            management_ips: vec!["10.10.0.6".parse().unwrap()],
+        };
+        let mut ok_remote = def.clone();
+        ok_remote.broker_transports = vec![valid_remote.clone()];
+        assert!(ok_remote.validate().is_ok());
+
+        let mut dup_remote = def.clone();
+        dup_remote.broker_transports = vec![valid_remote.clone(), valid_remote];
+        assert!(matches!(
+            dup_remote.validate(),
+            Err(RbiConfigError::InvalidBrokerTransport(_))
+        ));
+
+        let mut bad_sni = def.clone();
+        bad_sni.broker_transports = vec![RbiBrokerTransportConfig::RemoteQuicMtls {
+            name: "worker-2".to_owned(),
+            address: "10.10.0.5:4433".parse().unwrap(),
+            server_name: "https://worker-2.internal".to_owned(),
+            ca_certificate: std::path::PathBuf::from("/etc/wg/ca.pem"),
+            client_certificate: std::path::PathBuf::from("/etc/wg/client.pem"),
+            client_key: std::path::PathBuf::from("/etc/wg/client.key"),
+            management_ips: Vec::new(),
+        }];
+        assert!(matches!(
+            bad_sni.validate(),
+            Err(RbiConfigError::InvalidBrokerTransport(_))
+        ));
+
+        // N-02: invalid ICAP scanner rejected by RbiServerConfig::validate()
+        let mut bad_icap = def;
+        bad_icap.icap_scanners.insert(
+            "bad-av".to_owned(),
+            super::IcapScannerConfig {
+                url: "http://icap.internal/av".into(),
+                tls: Default::default(),
+                connect_timeout_seconds: 3,
+                scan_timeout_seconds: 30,
+                preview_bytes: 4096,
+                fail_mode: Default::default(),
+            },
+        );
+        assert!(matches!(
+            bad_icap.validate(),
+            Err(RbiConfigError::InvalidIcapScanner { .. })
+        ));
     }
 }

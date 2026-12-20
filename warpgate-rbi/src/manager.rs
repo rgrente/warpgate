@@ -18,8 +18,10 @@ use tokio_util::sync::CancellationToken;
 use tracing::{Instrument, debug, info, info_span, warn};
 use uuid::Uuid;
 use warpgate_common::{
-    IcapScannerConfig, Protocol, RemoteBrowserClipboardMode, TargetRemoteBrowserOptions,
-    UserSessionId, WarpgateError,
+    DEFAULT_RBI_BROKER_SOCKET_PATH, DEFAULT_RBI_EGRESS_SOCKET_DIR,
+    DEFAULT_RBI_MAX_SESSIONS_PER_USER, DEFAULT_RBI_MAX_TOTAL_SESSIONS, IcapScannerConfig, Protocol,
+    RbiBrokerTransportConfig, RbiServerConfig, RbiSessionProfileConfig, RemoteBrowserClipboardMode,
+    TargetRemoteBrowserOptions, UserSessionId, WarpgateError,
 };
 use warpgate_core::authorization::AuthorizationProofSource;
 use warpgate_core::recordings::{
@@ -46,7 +48,7 @@ use crate::cdp::{
     CdpDriver, CdpDriverEvent, CdpTransport, InputDispatchOutcome, NulDelimitedCdpTransport,
 };
 use crate::error::RbiError;
-use crate::file_transfer::{DEFAULT_SAS_ROOT_DIR, ENV_SAS_ROOT_DIR, SessionFileSas, sweep_orphan_sas_dirs};
+use crate::file_transfer::{DEFAULT_SAS_ROOT_DIR, SessionFileSas, sweep_orphan_sas_dirs};
 use crate::icap::{IcapScanner, Rfc3507IcapClient};
 use crate::ip_filter::merge_host_management_ips;
 use crate::media::{
@@ -62,6 +64,7 @@ use crate::protocol::{
 use crate::proxy::{EgressProxy, UdsEgressListener};
 use crate::remote_broker::{
     BrokerPool, BrokerPoolWorker, BrokerTransport, DEFAULT_HEARTBEAT_INTERVAL,
+    RemoteBrokerEndpointConfig,
 };
 use crate::session::{
     GuestFileTransferConnector, INPUT_CHANNEL_CAPACITY, LocalUdsFileTransferConnector,
@@ -70,21 +73,13 @@ use crate::session::{
 };
 
 /// Default maximum concurrent RBI sessions per user.
-pub const DEFAULT_MAX_SESSIONS_PER_USER: usize = 4;
+pub const DEFAULT_MAX_SESSIONS_PER_USER: usize = DEFAULT_RBI_MAX_SESSIONS_PER_USER;
 /// Default maximum concurrent RBI sessions across all users on one Warpgate node.
-pub const DEFAULT_MAX_TOTAL_SESSIONS: usize = 32;
+pub const DEFAULT_MAX_TOTAL_SESSIONS: usize = DEFAULT_RBI_MAX_TOTAL_SESSIONS;
 /// Default Unix domain socket path for `warpgate-rbi-broker`.
-pub const DEFAULT_BROKER_SOCKET_PATH: &str = "/run/warpgate-rbi/broker.sock";
+pub const DEFAULT_BROKER_SOCKET_PATH: &str = DEFAULT_RBI_BROKER_SOCKET_PATH;
 /// Default directory for per-session host egress Unix domain sockets.
-pub const DEFAULT_EGRESS_SOCKET_DIR: &str = "/run/warpgate-rbi/egress";
-/// Environment variable overriding `DEFAULT_BROKER_SOCKET_PATH`.
-pub const ENV_BROKER_SOCKET_PATH: &str = "WARPGATE_RBI_BROKER_SOCKET";
-/// Environment variable overriding `DEFAULT_EGRESS_SOCKET_DIR`.
-pub const ENV_EGRESS_SOCKET_DIR: &str = "WARPGATE_RBI_EGRESS_DIR";
-/// Environment variable supplying additional host management IPs (comma-separated).
-pub const ENV_MANAGEMENT_IPS: &str = "WARPGATE_RBI_MANAGEMENT_IPS";
-/// Environment variable toggling optional guest H.264 capture (`1`/`true` vs `0`/`false`).
-pub const ENV_ENABLE_H264_CAPTURE: &str = "WARPGATE_RBI_H264";
+pub const DEFAULT_EGRESS_SOCKET_DIR: &str = DEFAULT_RBI_EGRESS_SOCKET_DIR;
 /// Bounded timeout for sandbox spawn + single-shot guest handshake.
 pub const SANDBOX_LAUNCH_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bounded fast backoff schedule for fallback `Target.getTargets` polls while awaiting initial
@@ -178,44 +173,85 @@ impl RbiManagerConfig {
         merge_host_management_ips(&self.host_management_ips, &extra)
     }
 
-    /// Builds configuration reading optional `WARPGATE_RBI_BROKER_SOCKET`,
-    /// `WARPGATE_RBI_EGRESS_DIR`, and `WARPGATE_RBI_MANAGEMENT_IPS` environment variables.
-    pub fn from_env() -> Self {
+    /// Builds configuration strictly from typed `warpgate.yaml` (`RbiServerConfig`) and
+    /// `GlobalParams::paths_relative_to()` (`base_dir`).
+    pub fn try_from_server_config(
+        rbi: Option<&RbiServerConfig>,
+        base_dir: &Path,
+    ) -> Result<Self, RbiError> {
         let mut cfg = Self::default();
-        if let Ok(path) = std::env::var(ENV_BROKER_SOCKET_PATH)
-            && !path.trim().is_empty()
-        {
-            cfg.broker_socket_path = PathBuf::from(path);
+        cfg.sas_root_dir = base_dir.join("rbi-sas");
+
+        let Some(rbi) = rbi else {
+            return Ok(cfg);
+        };
+
+        rbi.validate()?;
+
+        cfg.broker_socket_path = base_dir.join(&rbi.broker_socket_path);
+        cfg.egress_socket_dir = base_dir.join(&rbi.egress_socket_dir);
+        if let Some(sas_root_dir) = rbi.sas_root_dir.as_deref() {
+            cfg.sas_root_dir = base_dir.join(sas_root_dir);
         }
-        if let Ok(dir) = std::env::var(ENV_EGRESS_SOCKET_DIR)
-            && !dir.trim().is_empty()
-        {
-            cfg.egress_socket_dir = PathBuf::from(dir);
-        }
-        if let Ok(ips) = std::env::var(ENV_MANAGEMENT_IPS) {
-            for entry in ips.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                if let Ok(ip) = entry.parse::<IpAddr>() {
-                    let canonical = ip.to_canonical();
-                    if !cfg.host_management_ips.contains(&canonical) {
-                        cfg.host_management_ips.push(canonical);
-                    }
+        cfg.host_management_ips = merge_host_management_ips(
+            &collect_local_host_management_ips(),
+            &rbi.host_management_ips,
+        );
+        cfg.enable_h264_capture = rbi.enable_h264_capture;
+        cfg.profile = match rbi.profile {
+            RbiSessionProfileConfig::Standard => SessionProfile::Standard,
+            RbiSessionProfileConfig::HighMemory => SessionProfile::HighMemory,
+            RbiSessionProfileConfig::Compact => SessionProfile::Compact,
+        };
+        cfg.max_sessions_per_user = rbi.max_sessions_per_user;
+        cfg.max_total_sessions = rbi.max_total_sessions;
+        cfg.max_buffered_frames = rbi.max_buffered_frames;
+        cfg.max_buffered_frame_bytes = rbi.max_buffered_frame_bytes;
+        cfg.icap_scanners = rbi.icap_scanners.clone();
+
+        let mut transports = Vec::with_capacity(rbi.broker_transports.len());
+        for transport in &rbi.broker_transports {
+            match transport {
+                RbiBrokerTransportConfig::LocalUds {
+                    socket_path,
+                    egress_socket_dir,
+                } => {
+                    transports.push(BrokerTransport::LocalUds {
+                        socket_path: socket_path
+                            .as_deref()
+                            .map(|p| base_dir.join(p))
+                            .unwrap_or_else(|| cfg.broker_socket_path.clone()),
+                        egress_socket_dir: egress_socket_dir
+                            .as_deref()
+                            .map(|p| base_dir.join(p))
+                            .unwrap_or_else(|| cfg.egress_socket_dir.clone()),
+                    });
+                }
+                RbiBrokerTransportConfig::RemoteQuicMtls {
+                    name,
+                    address,
+                    server_name,
+                    ca_certificate,
+                    client_certificate,
+                    client_key,
+                    management_ips,
+                } => {
+                    let mut endpoint = RemoteBrokerEndpointConfig::from_pem_files(
+                        name.clone(),
+                        *address,
+                        server_name.clone(),
+                        &base_dir.join(ca_certificate),
+                        &base_dir.join(client_certificate),
+                        &base_dir.join(client_key),
+                    )?;
+                    endpoint.management_ips = management_ips.clone();
+                    transports.push(BrokerTransport::RemoteQuicMtls(endpoint));
                 }
             }
         }
-        if let Ok(path) = std::env::var(ENV_SAS_ROOT_DIR)
-            && !path.trim().is_empty()
-        {
-            cfg.sas_root_dir = PathBuf::from(path);
-        }
-        if let Ok(raw) = std::env::var(ENV_ENABLE_H264_CAPTURE) {
-            let trimmed = raw.trim().to_ascii_lowercase();
-            if matches!(trimmed.as_str(), "0" | "false" | "no" | "off") {
-                cfg.enable_h264_capture = false;
-            } else if matches!(trimmed.as_str(), "1" | "true" | "yes" | "on") {
-                cfg.enable_h264_capture = true;
-            }
-        }
-        cfg
+        cfg.broker_transports = transports;
+
+        Ok(cfg)
     }
 }
 
@@ -970,27 +1006,17 @@ impl RbiClientManager {
         Self::with_config(RbiManagerConfig::default())
     }
 
-    pub fn from_env() -> Self {
-        Self::with_config(RbiManagerConfig::from_env())
-    }
-
-    /// Builds an [`RbiClientManager`] from [`Services`] configuration, copying the global ICAP
-    /// scanner registry and sweeping any leftover orphan staging directories at startup.
-    pub async fn from_services(services: &Services) -> Self {
-        let mut cfg = RbiManagerConfig::from_env();
-        if std::env::var(ENV_SAS_ROOT_DIR)
-            .ok()
-            .filter(|p| !p.trim().is_empty())
-            .is_none()
-        {
-            cfg.sas_root_dir = services.global_params.paths_relative_to().join("rbi-sas");
-        }
-        {
+    /// Builds an [`RbiClientManager`] strictly from [`Services`] YAML configuration, validating
+    /// `rbi:` fail-fast (including `broker_transports` PEM files) and sweeping any leftover orphan
+    /// staging directories at startup.
+    pub async fn try_from_services(services: &Services) -> Result<Self, RbiError> {
+        let cfg = {
             let wg_cfg = services.config.lock().await;
-            if let Some(rbi) = wg_cfg.store.rbi.as_ref() {
-                cfg.icap_scanners = rbi.icap_scanners.clone();
-            }
-        }
+            RbiManagerConfig::try_from_server_config(
+                wg_cfg.store.rbi.as_ref(),
+                services.global_params.paths_relative_to(),
+            )?
+        };
         if let Err(err) = sweep_orphan_sas_dirs(&cfg.sas_root_dir) {
             warn!(
                 path = %cfg.sas_root_dir.display(),
@@ -998,7 +1024,7 @@ impl RbiClientManager {
                 "Failed sweeping orphan RBI file-transfer staging dirs at startup"
             );
         }
-        Self::with_config(cfg)
+        Ok(Self::try_with_config(cfg)?)
     }
 
     /// Constructs an [`RbiClientManager`] from `config`, returning any initialization error when
@@ -2232,5 +2258,140 @@ mod tests {
         assert_eq!(target_poll_delay(3), Duration::from_millis(250));
         assert_eq!(target_poll_delay(4), Duration::from_millis(250));
         assert_eq!(target_poll_delay(100), Duration::from_millis(250));
+    }
+
+    #[test]
+    fn try_from_server_config_applies_defaults_overrides_and_additive_management_ips() {
+        let base_dir = Path::new("/srv/warpgate-data");
+
+        // Omitting `rbi:` derives deterministic defaults with `<base_dir>/rbi-sas`.
+        let default_cfg = RbiManagerConfig::try_from_server_config(None, base_dir).unwrap();
+        assert_eq!(
+            default_cfg.broker_socket_path,
+            PathBuf::from(DEFAULT_BROKER_SOCKET_PATH)
+        );
+        assert_eq!(
+            default_cfg.egress_socket_dir,
+            PathBuf::from(DEFAULT_EGRESS_SOCKET_DIR)
+        );
+        assert_eq!(default_cfg.sas_root_dir, base_dir.join("rbi-sas"));
+        assert!(default_cfg.enable_h264_capture);
+        assert_eq!(default_cfg.profile, SessionProfile::Standard);
+        assert_eq!(default_cfg.max_sessions_per_user, DEFAULT_MAX_SESSIONS_PER_USER);
+        assert_eq!(default_cfg.max_total_sessions, DEFAULT_MAX_TOTAL_SESSIONS);
+        assert_eq!(default_cfg.max_buffered_frames, DEFAULT_MAX_BUFFERED_FRAMES);
+        assert_eq!(
+            default_cfg.max_buffered_frame_bytes,
+            DEFAULT_MAX_BUFFERED_FRAME_BYTES
+        );
+        assert!(default_cfg.broker_transports.is_empty());
+
+        // Custom YAML overrides resolve relative paths against `base_dir` and merge
+        // `host_management_ips` additively with auto-detected local NIC IPs.
+        let extra_ip: IpAddr = "198.51.100.10".parse().unwrap();
+        let mut icap_scanners = BTreeMap::new();
+        icap_scanners.insert(
+            "corp-av".to_owned(),
+            IcapScannerConfig {
+                url: "icaps://icap.corp.internal:11344/avscan".into(),
+                tls: Default::default(),
+                connect_timeout_seconds: 3,
+                scan_timeout_seconds: 30,
+                preview_bytes: 4096,
+                fail_mode: Default::default(),
+            },
+        );
+        let server_cfg = RbiServerConfig {
+            broker_socket_path: PathBuf::from("sockets/broker.sock"),
+            egress_socket_dir: PathBuf::from("sockets/egress"),
+            sas_root_dir: Some(PathBuf::from("custom-sas")),
+            host_management_ips: vec![extra_ip],
+            enable_h264_capture: false,
+            profile: RbiSessionProfileConfig::HighMemory,
+            max_sessions_per_user: 6,
+            max_total_sessions: 48,
+            max_buffered_frames: 24,
+            max_buffered_frame_bytes: 8 * 1024 * 1024,
+            broker_transports: vec![RbiBrokerTransportConfig::LocalUds {
+                socket_path: Some(PathBuf::from("sockets/worker-1.sock")),
+                egress_socket_dir: None,
+            }],
+            icap_scanners,
+        };
+
+        let resolved =
+            RbiManagerConfig::try_from_server_config(Some(&server_cfg), base_dir).unwrap();
+        assert_eq!(
+            resolved.broker_socket_path,
+            base_dir.join("sockets/broker.sock")
+        );
+        assert_eq!(resolved.egress_socket_dir, base_dir.join("sockets/egress"));
+        assert_eq!(resolved.sas_root_dir, base_dir.join("custom-sas"));
+        assert!(!resolved.enable_h264_capture);
+        assert_eq!(resolved.profile, SessionProfile::HighMemory);
+        assert_eq!(resolved.max_sessions_per_user, 6);
+        assert_eq!(resolved.max_total_sessions, 48);
+        assert_eq!(resolved.max_buffered_frames, 24);
+        assert_eq!(resolved.max_buffered_frame_bytes, 8 * 1024 * 1024);
+        assert!(resolved.icap_scanners.contains_key("corp-av"));
+        assert!(resolved.host_management_ips.contains(&extra_ip));
+        for local_ip in collect_local_host_management_ips() {
+            assert!(
+                resolved.host_management_ips.contains(&local_ip),
+                "expected local management IP {local_ip} to be preserved additively"
+            );
+        }
+        assert_eq!(resolved.broker_transports.len(), 1);
+        match &resolved.broker_transports[0] {
+            BrokerTransport::LocalUds {
+                socket_path,
+                egress_socket_dir,
+            } => {
+                assert_eq!(socket_path, &base_dir.join("sockets/worker-1.sock"));
+                assert_eq!(egress_socket_dir, &base_dir.join("sockets/egress"));
+            }
+            other => panic!("expected LocalUds transport, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn try_from_server_config_rejects_invalid_config_and_missing_remote_pems() {
+        let base_dir = Path::new("/srv/warpgate-data");
+
+        // Invalid ICAP scanner rejected fail-fast
+        let mut bad_icap = RbiServerConfig::default();
+        bad_icap.icap_scanners.insert(
+            "bad".to_owned(),
+            IcapScannerConfig {
+                url: "http://not-icap/av".into(),
+                tls: Default::default(),
+                connect_timeout_seconds: 3,
+                scan_timeout_seconds: 30,
+                preview_bytes: 4096,
+                fail_mode: Default::default(),
+            },
+        );
+        assert!(matches!(
+            RbiManagerConfig::try_from_server_config(Some(&bad_icap), base_dir),
+            Err(RbiError::Config(_))
+        ));
+
+        // Unreadable remote_quic_mtls PEM files rejected fail-fast
+        let bad_remote = RbiServerConfig {
+            broker_transports: vec![RbiBrokerTransportConfig::RemoteQuicMtls {
+                name: "worker-1".to_owned(),
+                address: "10.0.0.10:4433".parse().unwrap(),
+                server_name: "worker-1.internal".to_owned(),
+                ca_certificate: PathBuf::from("nonexistent-ca.pem"),
+                client_certificate: PathBuf::from("nonexistent-client.pem"),
+                client_key: PathBuf::from("nonexistent-client.key"),
+                management_ips: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        assert!(matches!(
+            RbiManagerConfig::try_from_server_config(Some(&bad_remote), base_dir),
+            Err(RbiError::Broker(_))
+        ));
     }
 }

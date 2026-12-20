@@ -1,7 +1,7 @@
 use std::net::IpAddr;
 
 use thiserror::Error;
-use warpgate_common::UserFacingReason;
+use warpgate_common::{RbiConfigError, UserFacingReason};
 use warpgate_rbi_broker::BrokerError;
 
 use crate::ip_filter::IpBlockReason;
@@ -78,6 +78,9 @@ pub enum RbiError {
     #[error("RBI egress authentication failed: {0}")]
     EgressAuth(String),
 
+    #[error("invalid RBI configuration: {0}")]
+    Config(#[from] RbiConfigError),
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -93,6 +96,7 @@ impl UserFacingReason for RbiError {
             Self::Handshake(_) => "Failed to configure isolated browser session.".to_owned(),
             Self::InvalidTarget(_) => "Invalid remote browser target configuration.".to_owned(),
             Self::EgressAuth(_) => "Failed to initialize target egress authentication.".to_owned(),
+            Self::Config(_) => "Invalid remote browser server configuration.".to_owned(),
             Self::Io(_) => "Internal I/O error in remote browser session.".to_owned(),
         }
     }

@@ -45,9 +45,9 @@ pub use cdp::{
 pub use dns::{DEFAULT_DNS_TIMEOUT, DnsResolver, TokioDnsResolver, resolve_and_pin};
 pub use error::{EgressProxyError, RbiError};
 pub use file_transfer::{
-    ConsumedDownload, DEFAULT_SAS_ROOT_DIR, ENV_SAS_ROOT_DIR, FileTransferRejection,
-    SessionFileSas, StagedDownload, VerifiedTransfer, detect_mime_from_file,
-    rfc6266_content_disposition, sanitize_transfer_filename, sweep_orphan_sas_dirs,
+    ConsumedDownload, DEFAULT_SAS_ROOT_DIR, FileTransferRejection, SessionFileSas, StagedDownload,
+    VerifiedTransfer, detect_mime_from_file, rfc6266_content_disposition,
+    sanitize_transfer_filename, sweep_orphan_sas_dirs,
 };
 pub use icap::{IcapScanner, IcapVerdict, Rfc3507IcapClient};
 pub use ip_filter::{
@@ -56,11 +56,10 @@ pub use ip_filter::{
 };
 pub use manager::{
     BrokerSandboxLauncher, DEFAULT_BROKER_SOCKET_PATH, DEFAULT_EGRESS_SOCKET_DIR,
-    DEFAULT_MAX_SESSIONS_PER_USER, DEFAULT_MAX_TOTAL_SESSIONS, ENV_BROKER_SOCKET_PATH,
-    ENV_EGRESS_SOCKET_DIR, RbiClientManager, RbiManagerConfig, RbiSandboxInstance,
-    RbiSandboxLauncher, SandboxLaunchTimings, TARGET_POLL_BACKOFF_SCHEDULE, TARGET_POLL_INTERVAL,
-    TARGET_POLL_MAX_ATTEMPTS, build_guest_session_config, perform_guest_handshake_on_stream,
-    target_poll_delay,
+    DEFAULT_MAX_SESSIONS_PER_USER, DEFAULT_MAX_TOTAL_SESSIONS, RbiClientManager, RbiManagerConfig,
+    RbiSandboxInstance, RbiSandboxLauncher, SandboxLaunchTimings, TARGET_POLL_BACKOFF_SCHEDULE,
+    TARGET_POLL_INTERVAL, TARGET_POLL_MAX_ATTEMPTS, build_guest_session_config,
+    perform_guest_handshake_on_stream, target_poll_delay,
 };
 pub use media::{
     AdaptiveMediaConfig, AdaptiveMediaController, BoundedFrameQueue, DEFAULT_INITIAL_QUALITY,

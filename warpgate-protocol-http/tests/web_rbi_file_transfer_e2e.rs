@@ -122,6 +122,7 @@ async fn setup_http_harness(
     store.external_host = Some("warpgate.test".into());
     store.rbi = Some(RbiServerConfig {
         icap_scanners: icap_scanners.clone(),
+        ..Default::default()
     });
     let config = WarpgateConfig { store };
     let params = GlobalParams::new(dir.path().join("warpgate.yaml"), false).unwrap();

@@ -56,7 +56,10 @@ async fn make_services(
     let mut store = WarpgateConfigStore::default();
     store.database_url = Secret::new(format!("sqlite://{}?mode=rwc", db_path.display()));
     if !icap_scanners.is_empty() {
-        store.rbi = Some(warpgate_common::RbiServerConfig { icap_scanners });
+        store.rbi = Some(warpgate_common::RbiServerConfig {
+            icap_scanners,
+            ..Default::default()
+        });
     }
     let config = WarpgateConfig { store };
     let params = GlobalParams::new(config_path, false).unwrap();

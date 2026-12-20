@@ -36,8 +36,6 @@ use crate::policy::SessionMetadata;
 
 /// Default directory for Warpgate-resident RBI file-transfer staging dirs.
 pub const DEFAULT_SAS_ROOT_DIR: &str = "/run/warpgate-rbi/sas";
-/// Environment variable overriding [`DEFAULT_SAS_ROOT_DIR`].
-pub const ENV_SAS_ROOT_DIR: &str = "WARPGATE_RBI_SAS_DIR";
 
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 const CHUNK_READ_TIMEOUT: Duration = Duration::from_secs(30);
