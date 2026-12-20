@@ -1,0 +1,38 @@
+# Proposal: End-to-End RBI Low-Latency & Fluidity Pipeline (`rbi-perf-fluidity-pipeline` / `MEA-163`)
+
+## Problem Statement
+
+Despite the delivery of Vague 3 (`1080p H.264 WebCodecs` over `WRBI v2`), real-world hands-on usage on the live Kata 4.4.0 preview stack remains perceptibly sluggish and non-fluid (`MEA-156` / `MEA-163`). A read-only end-to-end code and live-recording audit (`MEA-163#document-report`) identified five compounding root causes across the guest capture pipeline, host transport, and browser viewer:
+
+1. **+166.7 ms fixed dead latency inside the Kata guest (4 full frames buffered prior to `vsock:3130`)**:
+   - `build_ffmpeg_x11grab_args` (`warpgate-rbi-broker/src/guest.rs`) appends `-x264-params sliced-threads=0` without `-threads 1`, overriding `-tune zerolatency` (`sliced_threads=1`) into frame-level threading (`threads=4 sliced_threads=0` verified in the H.264 SEI NALU of live Kata recordings = **3 frames = +125.0 ms** internal `libx264` buffering).
+   - `AnnexBAccessUnitSplitter` reads an unpacketized raw `-f h264` byte stream without `-flush_packets 1` and waits for the start code of frame `N+1` before emitting frame `N` (**+1 frame = +41.7 ms**).
+2. **Silent `ffmpeg` crash on odd viewport dimensions (`40%` of recorded human sessions falling back to ~6.0 fps WRBI v1 JPEG)**:
+   - `yuv420p` requires even width and height, yet neither `WebRbi.svelte`, `clamp_viewport`, nor `warpgate-rbi-guest` aligns dimensions to `& !1`. Any odd width or height (`75%` of arbitrary window sizes) causes `ffmpeg` to exit immediately at `t = 0` with `stderr` discarded (`Stdio::null()`), silently dropping the session to `6.0 fps` CDP JPEG (`p50 = 186.5 ms`).
+3. **~200 ms trailing ghost X11 cursor & permanent 3:2 pulldown judder**:
+   - `x11grab` defaults to `-draw_mouse 1`, baking a delayed X11 cursor into the video stream behind the local CSS hardware cursor (`style:cursor={remoteCursor}`), while `24 fps` (`41.67 ms`) does not divide `60 Hz` / `120 Hz` displays.
+4. **Host transport & `GopShedder` stalls (`warpgate-common`, `warpgate-rbi`)**:
+   - `ListenEndpoint` omits `TCP_NODELAY` on accepted HTTP/WebSocket sockets (`+20–40 ms` Nagle + Linux Delayed-ACK stalls on sub-MSS P-frames).
+   - When `RemoteBrowserRecorder` is active, it consumes `Frame 0` (`[SPS][PPS][IDR]`) before the viewer's `MediaCapabilities` arrives, delaying H.264 activation by a full `2.0 s` GOP while starting a redundant `Page.startScreencast`.
+   - `CursorChanged` shares the droppable outbox budget and triggers `gop_shedder.on_frame_dropped(false)`, freezing H.264 video for up to `2.0 s` on rapid cursor hover transitions, while `input_rx` dispatches uncoalesced `MouseMove`/`Wheel` bursts sequentially ahead of media frames.
+5. **Browser viewer friction & lack of live latency telemetry (`WebRbi.svelte`, `cdp.rs`)**:
+   - `onWheel` forwards raw `WheelEvent.deltaX/deltaY` without normalizing `e.deltaMode`, making mouse-wheel scrolling **~33× too slow** (`3 px` per notch) on Firefox/Linux (`DOM_DELTA_LINE`).
+   - `VideoDecoder.configure` hardcodes `avc1.42E01F` (Level 3.1 = 720p max) even on 1080p Level 4.0 (`avc1.42c028`) streams, `VideoDecoder.output` draws synchronously outside `requestAnimationFrame` (causing redundant full-canvas YUV→RGB blits during packet bursts), and `CURSOR_OBSERVER_SCRIPT` runs `elementFromPoint` + `getComputedStyle` synchronously during `scroll`/`mousemove` capture phases.
+
+## Target Stream & Sequential Gated Delivery Model
+
+- **Target Git lineage**: `rgrente/warpgate` (`origin`), convergence branch **`integration/v032`** (post-`MEA-140` baseline `a71a4065+`, fully compliant with `Cranky.toml`, `rustfmt`, `biome ci`, 100% YAML `RbiServerConfig`, and multi-OS portability).
+- **Ordered step-by-step rollout with mandatory minimalist Docker deployment & human validation gate after EVERY step** (per Romain's explicit direction on `MEA-163`):
+  1. **Step 1 (`Lot P0-1`)**: Guest zero-delay `30 fps` H.264 pipeline (`-threads 2` preserving `sliced_threads=1`, `-draw_mouse 0`, self-delimited `-f flv` zero-lookahead AU reader, even `& !1` alignment, bounded `ffmpeg stderr` warning) **+ bootstrap & deployment of the minimalist 3-container Docker test stack** (`/srv/data/projects/warpgate-dev-preview/rbi-minimal/` on `https://10.10.10.33:18892`) → **Human test gate**.
+  2. **Step 2 (`Lot P0-2`)**: Host `TCP_NODELAY`, bounded initial GOP replay cache (instant `t = 0` H.264 even with recording), `CursorChanged` isolation from `GopShedder`, and `input_rx` `MouseMove`/`Wheel` coalescing **+ redeploy on `rbi-minimal`** → **Human test gate**.
+  3. **Step 3 (`Lot P0-3`)**: Frontend `WebRbi.svelte` `WheelEvent.deltaMode` normalization, dynamic SPS `avc1.PPCCLL` codec string, 1-slot VSync `pendingVideoFrame` pacing, `rAF`-throttled `CURSOR_OBSERVER_SCRIPT`, and opt-in `?rbi_debug=1` end-to-end latency HUD (`Pong` RTT + `Input→Photon p50/p95 ms`) **+ redeploy on `rbi-minimal`** → **Human test gate** (target: **`Input→Photon p50 <= 60 ms` @ `30 fps`**, `0` odd-window fallback, `0` ghost cursor).
+  4. **Step 4 (`Vague P1` — `rbi-dynamic-viewport-resize` / `MEA-124`)**: Execute existing OpenSpec `openspec/changes/rbi-dynamic-viewport-resize/` (`Lots 1.2b-A..C`) + `--warm-pool-size 1` & Chromium initial `about:blank` single navigation **+ redeploy on `rbi-minimal`** → **Human test gate**.
+  5. **Step 5 (`Vague P2` — Structural 60 fps in-process capture)**: Follow-up structural change replacing external `ffmpeg x11grab` polling with an in-guest privilege-dropped Rust `XDamage` + `XShmGetImage` + `libx264` FFI encoder (`60 fps` active / `0 fps` idle, `< 2 ms` capture phase, on-demand `ForceKeyframe` `< 15 ms`) **+ redeploy on `rbi-minimal`** → **Human test gate**.
+
+## Out of Scope & Boundaries
+
+- **Zero wire-breaking change to `WRBI v2` binary frame headers (`24 bytes`) or `vsock:3130` `GuestMediaAuFrame` (`12 bytes` + Annex-B)**: Vague P0 (`Lots P0-1..P0-3`) preserves 100% binary wire compatibility across guest, remote QUIC broker (`0x04`), recorder (`RecordingKind::RemoteBrowser`), and viewer.
+- **No hardware GPU / VA-API / WebRTC changes**: the Xeon E5-2640 v3 host has no `/dev/dri` GPU; CPU slice-threaded `libx264` over `TCP_NODELAY` WebSockets achieves `~42–58 ms` in P0 without NAT/firewall or audit-recording regressions.
+- **Strict repository & OpenSpec isolation**:
+  - **ZERO OpenSpec artifacts** (`openspec/`, `.openspec*`, `.gitignore` edits) may ever be created or committed in any code repository (`rgrente/warpgate`, `rgrente/warpgate-portal`, or `/srv/data/projects/warpgate-dev-preview`).
+  - **ZERO writes, pushes, or PRs on `upstream` (`warp-tech/warpgate`)**; frozen Draft PR `#3090` (`bbe91c9b`) remains untouched.

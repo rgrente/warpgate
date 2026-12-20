@@ -1,0 +1,61 @@
+# Implementation Tasks: End-to-End RBI Low-Latency & Fluidity Pipeline (`rbi-perf-fluidity-pipeline` / `MEA-163`)
+
+> **Governance & Sequential Human-Gated Rollout Rules**:
+> - Per Romain's direction on `MEA-163`, steps MUST execute **strictly in order** (`Step 1` → `Step 2` → `Step 3` → `Step 4 / MEA-124` → `Step 5`), with **each step deploying/updating the minimalist Docker preview environment** (`/srv/data/projects/warpgate-dev-preview/rbi-minimal/` on `https://10.10.10.33:18892`) and **pausing for Romain's real hands-on test validation** before the next step starts.
+> - All code tasks target `rgrente/warpgate` (`origin`) on `integration/v032` (`a71a4065+`), maintaining 100% `Cranky.toml`, `rustfmt`, `biome ci`, and multi-OS portability compliance.
+> - **Mark a task `[x]` ONLY when executed with retained verification evidence** (commit SHA + test/preview smoke output).
+> - **Strict PR isolation**: **ZERO OpenSpec artifacts** (`openspec/`, `.openspec*`, `.gitignore` edits) in any code repo or preview folder; **ZERO writes to `upstream` (`warp-tech/warpgate`)**.
+
+---
+
+## Step 1 (`Lot P0-1`) — Guest Zero-Delay 30 fps H.264 Pipeline + Minimalist Docker Preview Bootstrap
+
+*Target budget: 1 `paperclip-dev` run (< 45 min / < 55 turns). Eliminates `+166.7 ms` guest frame retention, `40%` odd-dimension 6 fps JPEG crashes, `~200 ms` ghost X11 cursor, and `24/60 Hz` judder.*
+
+- [ ] **P0-1.1** Align viewport dimensions to even integers (`& !1`, `>= 320×240`) in `clamp_viewport` (`warpgate-rbi/src/media.rs`), `H264CaptureConfig::new` (`warpgate-rbi-broker/src/guest.rs`), and `warpgate-rbi-guest` (`warpgate-rbi-broker/src/bin/warpgate-rbi-guest.rs`); reject odd dimensions fail-fast in `build_ffmpeg_x11grab_args`.
+- [ ] **P0-1.2** Update `DEFAULT_H264_FRAMERATE` to `30` and `build_ffmpeg_x11grab_args` in `warpgate-rbi-broker/src/guest.rs`: add `-fflags +nobuffer -flags +low_delay`, `-draw_mouse 0` before `-i <display>`, replace `-x264-params sliced-threads=0` with `-threads 2` (keeping `-tune zerolatency` `sliced_threads=1`), set `-crf 25 -maxrate 2500k -bufsize 3000k -g 60`, and switch output muxing to `-flush_packets 1 -f flv pipe:1`.
+- [ ] **P0-1.3** Implement bounded zero-lookahead `FlvH264AuReader` + `serve_flv_h264_stream` in `warpgate-rbi-broker/src/guest.rs` (`DataSize <= MAX_MEDIA_AU_BYTES`, `AVCDecoderConfigurationRecord` SPS/PPS extraction & automatic `[SPS][PPS]` prepend on every IDR AU lacking in-band parameter sets, single coalesced `12 B + annex_b` write per frame on `vsock:3130`) + bounded `4 KiB` `ffmpeg stderr` `warn!` capture in `warpgate-rbi-guest.rs` (keeping `AnnexBAccessUnitSplitter` intact).
+- [ ] **P0-1.4** Add unit tests for odd-to-even clamping, `build_ffmpeg_x11grab_args` (`30 fps`, `-draw_mouse 0`, `-threads 2`, absence of `sliced-threads=0`), and `FlvH264AuReader` (immediate 1-tag emission with `0` lookahead, periodic IDR `[SPS][PPS]` injection, oversized tag rejection); pass `wg-build.sh test-rbi`, `cranky`, and `fmt-check`.
+- [ ] **P0-1.5** Rebuild host `--release` binaries (`warpgate`, `warpgate-rbi-broker`) and immutable guest OCI image (`warpgate-rbi-broker/deploy/Containerfile` imported into `ctr -n warpgate-rbi-min`), bootstrap & deploy `/srv/data/projects/warpgate-dev-preview/rbi-minimal/` (`warpgate` local SQLite auth on `https://10.10.10.33:18892` + `rbi-broker` Kata 4.4.0 + `cible-rbi-perf` interactive fluidity/scroll/cursor test bench), and run E2E smoke check confirming WRBI v2 H.264 30 fps frames (`sliced_threads=1` in SEI) on both even and odd requested viewports.
+- [ ] **GATE-1 (Romain)** Hands-on test on `https://10.10.10.33:18892` (`rbi-minimal`) and explicit GO before launching Step 2.
+
+---
+
+## Step 2 (`Lot P0-2`) — Host `TCP_NODELAY`, Initial GOP Cache, `CursorChanged` Isolation & Input Coalescing + Minimalist Docker Redeploy
+
+*Target budget: 1 `paperclip-dev` run (< 40 min / < 50 turns). Starts only after `GATE-1`.*
+
+- [ ] **P0-2.1** Enable `TCP_NODELAY` on listening and accepted TCP streams in `ListenEndpoint` (`warpgate-common/src/types/listen_endpoint.rs`: `bind_socket`, `NodelayAcceptor` in `poem_acceptor`, and `tcp_accept_stream`) with unit tests verifying `nodelay() == Ok(true)`.
+- [ ] **P0-2.2** Implement bounded `InitialGopCache` (`<= 64` frames, `<= 2 MiB`) and `400 ms` initial fallback `Page.startScreencast` grace delay in `warpgate-rbi/src/manager.rs` so `MediaCapabilities { h264_webcodecs: true }` activates WRBI v2 H.264 at `t = 0` even when `RemoteBrowserRecorder` attached early.
+- [ ] **P0-2.3** Isolate `CdpDriverEvent::CursorChanged` from `GopShedder` (dedup identical cursor values and never invoke `gop_shedder.on_frame_dropped(false)` on cursor events), coalesce queued `MouseMove`/`Wheel` bursts (`<= 64` per wake) from `input_rx`, and add AU inter-arrival quantiles (`p50/p95/max ms`) + premature `media_rx` EOF `warn!` to `manager.rs`.
+- [ ] **P0-2.4** Pass `wg-build.sh` unit/integration tests (`warpgate-common`, `warpgate-rbi`, `warpgate-protocol-http`), `cranky`, and `fmt-check`; rebuild host `--release` binaries, redeploy `/srv/data/projects/warpgate-dev-preview/rbi-minimal/` on `https://10.10.10.33:18892`, and verify instant `t = 0` H.264 activation (including with recording enabled) and `0` GOP freezes under rapid cursor transitions.
+- [ ] **GATE-2 (Romain)** Hands-on test on `https://10.10.10.33:18892` (`rbi-minimal`) and explicit GO before launching Step 3.
+
+---
+
+## Step 3 (`Lot P0-3`) — `WebRbi.svelte` Smoothness, SPS Codec, `deltaMode` Wheel & `?rbi_debug=1` HUD + Minimalist Docker Redeploy
+
+*Target budget: 1 `paperclip-dev` run (< 40 min / < 50 turns). Starts only after `GATE-2`.*
+
+- [ ] **P0-3.1** Update `warpgate-web/src/gateway/WebRbi.svelte`: normalize `onWheel` by `e.deltaMode` (`1 -> ×36`, `2 -> ×viewport`), align `viewportSize()` to even pixels (`& ~1`), parse dynamic `avc1.PPCCLL` codec string from Annex-B SPS NALU (`type === 7`, fallback `'avc1.42E01F'`), and implement 1-slot VSync `pendingVideoFrame` paint coalescing in `tick()` (closing superseded frames immediately).
+- [ ] **P0-3.2** Throttle `CURSOR_OBSERVER_SCRIPT` in `warpgate-rbi/src/cdp.rs` via `requestAnimationFrame` instead of synchronous `scroll`/`mousemove` capture inspection.
+- [ ] **P0-3.3** Add `RbiServerMessage::Pong { ts: u64, h264_active: bool, outbox_queued: u16 }` response to `RbiClientMessage::Ping { ts: Some(ts) }` (`warpgate-rbi/src/{protocol.rs,manager.rs}`) and implement the opt-in `?rbi_debug=1` overlay HUD in `WebRbi.svelte` (`FPS`, `WS RTT ms`, `Decode ms / queue`, `Input→Photon p50/p95 ms`, `Drops`).
+- [ ] **P0-3.4** Rebuild frontend assets (`npm run build` / `biome ci`), pass `wg-build.sh test-rbi`, `test-http`, `cranky`, and `fmt-check`, rebuild host `--release` `warpgate` binary, redeploy `/srv/data/projects/warpgate-dev-preview/rbi-minimal/` on `https://10.10.10.33:18892`, and verify `?rbi_debug=1` HUD metrics (`h264_active = true`, `30 ± 0.5 fps`, `Input→Photon p50 <= 60 ms`).
+- [ ] **GATE-3 (Romain)** Hands-on test on `https://10.10.10.33:18892` (with and without `?rbi_debug=1`) and explicit GO before launching Step 4 (`Vague P1`).
+
+---
+
+## Step 4 (`Vague P1`) — Dynamic Viewport Resize, HiDPI & Warm-Pool Startup (`rbi-dynamic-viewport-resize` / `MEA-124`)
+
+*Starts only after `GATE-3`. Tracked in detail in `openspec/changes/rbi-dynamic-viewport-resize/tasks.md` (`Gate 1.2b-SEC` + `Lots 1.2b-A..C`), extended with `--warm-pool-size 1` and single-navigation `about:blank` Chromium launch + redeploy on `rbi-minimal` after each lot.*
+
+- [ ] **P1.1** Complete `openspec/changes/rbi-dynamic-viewport-resize` (`Gate 1.2b-SEC`, `1.2b-A`, `1.2b-B`, `1.2b-C`) + single-navigation `about:blank` startup and `--warm-pool-size 1` on `rbi-minimal`, redeploying `https://10.10.10.33:18892` for Romain's real validation.
+- [ ] **GATE-4 (Romain)** Hands-on HiDPI & live window-resize validation on `https://10.10.10.33:18892` and explicit GO before deciding/launching Step 5 (`Vague P2`).
+
+---
+
+## Step 5 (`Vague P2` — Conditional Structural Stream) — In-Guest `XDamage` + `XShmGetImage` + `libx264` 60 fps
+
+*Starts only if Romain requests further structural fluidification beyond P0+P1 (`~42–58 ms @ 30 fps` → `~22–34 ms @ 60 fps` with `< 15 ms` on-demand IDR); requires its own dedicated OpenSpec change prior to Dev.*
+
+- [ ] **P2.1** Author & validate dedicated OpenSpec change `rbi-xdamage-inproc-h264` (`xcb-shm` + `XDamage` event-driven capture + FFI `libx264` + `ForceKeyframe` RPC), execute Dev lots, and deploy on `rbi-minimal` (`https://10.10.10.33:18892`) for final human validation.
