@@ -3375,6 +3375,7 @@ async fn cdp_transport_and_driver_preserve_frame_integrity_under_select_cancella
     );
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn manager_streams_wrbi_v2_h264_with_gop_shedding_and_automatic_v1_fallback() {
     use std::path::PathBuf;
@@ -3613,6 +3614,7 @@ async fn manager_streams_wrbi_v2_h264_with_gop_shedding_and_automatic_v1_fallbac
     session.abort();
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn manager_h264_outbox_saturation_and_cursor_eviction_preserve_gop_integrity() {
     use std::path::PathBuf;
@@ -3942,6 +3944,7 @@ async fn manager_h264_outbox_saturation_and_cursor_eviction_preserve_gop_integri
 // Remote RBI Broker (QUIC+mTLS): multiplexed 0x01/0x02/0x03 & BrokerPool
 // ---------------------------------------------------------------------------
 
+#[cfg(target_os = "linux")]
 struct RemoteBrokerTestPki {
     ca_cert_pem: Vec<u8>,
     server_cert_pem: Vec<u8>,
@@ -3952,6 +3955,7 @@ struct RemoteBrokerTestPki {
     client_key_pem: Vec<u8>,
 }
 
+#[cfg(target_os = "linux")]
 impl RemoteBrokerTestPki {
     fn generate(server_name: &str) -> Self {
         use rcgen::{
@@ -4023,6 +4027,7 @@ impl RemoteBrokerTestPki {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn remote_quic_multiplexes_control_cdp_pipe_and_egress_tunnel_back_over_single_connection() {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -4320,6 +4325,7 @@ async fn remote_quic_multiplexes_control_cdp_pipe_and_egress_tunnel_back_over_si
     server_handle.shutdown().await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn broker_pool_selects_least_loaded_healthy_worker_over_quic_mtls() {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -4463,6 +4469,7 @@ async fn broker_pool_selects_least_loaded_healthy_worker_over_quic_mtls() {
     handle_d.shutdown().await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn remote_quic_media_tunnel_is_single_shot_and_closes_receiver_for_wrbi_v1_fallback() {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -4606,6 +4613,7 @@ async fn remote_quic_media_tunnel_is_single_shot_and_closes_receiver_for_wrbi_v1
     server_handle.shutdown().await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn remote_quic_reconnect_restores_egress_tunnel_and_kernel_egress_router_after_heartbeat() {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -4882,6 +4890,7 @@ async fn remote_quic_reconnect_restores_egress_tunnel_and_kernel_egress_router_a
     server_handle.shutdown().await;
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn manager_broker_transports_fails_closed_and_remote_client_drop_closes_connection() {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};

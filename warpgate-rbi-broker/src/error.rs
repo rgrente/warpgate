@@ -40,4 +40,7 @@ pub enum BrokerError {
 
     #[error("remote TLS/QUIC transport error: {0}")]
     Transport(String),
+
+    #[error("unsupported platform: {0}")]
+    UnsupportedPlatform(String),
 }

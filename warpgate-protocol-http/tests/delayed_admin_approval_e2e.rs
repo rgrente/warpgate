@@ -9,6 +9,28 @@
 //! real `BrokerService` + `MockGuestRuntime`, a programmable HTTP AuthZEN mock
 //! PDP, and an in-process tracing audit capture layer.
 
+#[tokio::test(flavor = "current_thread")]
+async fn da_02_removed_hybrid_mode_fails_closed_at_startup() {
+    // `mode: hybrid` was removed in the binary `local` / `external` refactoring;
+    // deserializing a YAML config with `mode: hybrid` must fail closed at startup.
+    let parsed: Result<warpgate_common::AuthorizationConfig, _> =
+        serde_json::from_value(serde_json::json!({
+            "mode": "hybrid",
+            "authzen": {
+                "evaluation_endpoint": "http://127.0.0.1:8080/access/v1/evaluation",
+                "resource_search_endpoint": "http://127.0.0.1:8080/access/v1/search/resource",
+                "bearer_token": "secret",
+                "allow_insecure_http": true
+            }
+        }));
+    assert!(
+        parsed.is_err(),
+        "[DA-02] removed `mode: hybrid` must be rejected fail-closed at startup"
+    );
+}
+
+#[cfg(target_os = "linux")]
+mod linux_tests {
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -1039,25 +1061,6 @@ async fn da_01_local_role_revoked_during_approval_wait_is_denied_cleanly() {
 // ===========================================================================
 // DA-02: hybrid mode — revoke local role while PDP remains allow
 // ===========================================================================
-
-#[tokio::test(flavor = "current_thread")]
-async fn da_02_removed_hybrid_mode_fails_closed_at_startup() {
-    // `mode: hybrid` was removed in the binary `local` / `external` refactoring;
-    // deserializing a YAML config with `mode: hybrid` must fail closed at startup.
-    let parsed: Result<AuthorizationConfig, _> = serde_json::from_value(json!({
-        "mode": "hybrid",
-        "authzen": {
-            "evaluation_endpoint": "http://127.0.0.1:8080/access/v1/evaluation",
-            "resource_search_endpoint": "http://127.0.0.1:8080/access/v1/search/resource",
-            "bearer_token": "secret",
-            "allow_insecure_http": true
-        }
-    }));
-    assert!(
-        parsed.is_err(),
-        "[DA-02] removed `mode: hybrid` must be rejected fail-closed at startup"
-    );
-}
 
 // ===========================================================================
 // DA-03: local mode — delete target during approval wait
@@ -2689,6 +2692,7 @@ async fn rbi_egress_auth_authzen_gating_admin_api_validation_and_live_revocation
 
         h.shutdown().await;
     }
+}
 }
 
 

@@ -12,11 +12,13 @@ use tokio::sync::{Mutex, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 use uuid::Uuid;
+#[cfg(target_os = "linux")]
+use warpgate_rbi_broker::BrokerClient;
 use warpgate_rbi_broker::{
-    BrokerCapacity, BrokerClient, BrokerError, BrokerRequest, BrokerResponse, ErrorCode,
-    GuestMediaAuFrame, QuicBiStream, REMOTE_BROKER_ALPN, REMOTE_CONTROL_READ_TIMEOUT,
-    RemoteStreamKind, STREAM_KIND_CDP_PIPE, STREAM_KIND_CONTROL, STREAM_KIND_FILE_TRANSFER_TUNNEL,
-    SessionInfo, SessionProfile, read_frame, read_media_au_frame, write_frame,
+    BrokerCapacity, BrokerError, BrokerRequest, BrokerResponse, ErrorCode, GuestMediaAuFrame,
+    QuicBiStream, REMOTE_BROKER_ALPN, REMOTE_CONTROL_READ_TIMEOUT, RemoteStreamKind,
+    STREAM_KIND_CDP_PIPE, STREAM_KIND_CONTROL, STREAM_KIND_FILE_TRANSFER_TUNNEL, SessionInfo,
+    SessionProfile, read_frame, read_media_au_frame, write_frame,
 };
 
 use crate::ip_filter::merge_host_management_ips;
@@ -814,7 +816,10 @@ pub fn select_least_loaded_worker(candidates: &[WorkerCandidate]) -> Option<usiz
 pub enum BrokerPoolWorker {
     LocalUds {
         label: String,
+        #[cfg(target_os = "linux")]
         client: BrokerClient,
+        #[cfg(not(target_os = "linux"))]
+        socket_path: PathBuf,
         egress_socket_dir: PathBuf,
     },
     RemoteQuic {
@@ -822,6 +827,9 @@ pub enum BrokerPoolWorker {
         client: Arc<RemoteQuicBrokerClient>,
     },
 }
+
+/// Diagnostic message returned when a local microVM broker operation is attempted on a non-Linux host.
+pub const UNSUPPORTED_LOCAL_BROKER_PLATFORM_MSG: &str = "Remote Browser Isolation local microVM broker requires a Linux host (Kata Containers / KVM / AF_VSOCK)";
 
 impl BrokerPoolWorker {
     pub fn label(&self) -> &str {
@@ -840,7 +848,14 @@ impl BrokerPoolWorker {
     /// Probes this worker's health and [`BrokerCapacity`] via `ListSessions`.
     pub async fn probe_capacity(&self) -> Result<BrokerCapacity, BrokerError> {
         let (_, cap) = match self {
+            #[cfg(target_os = "linux")]
             Self::LocalUds { client, .. } => client.list_sessions_with_capacity().await?,
+            #[cfg(not(target_os = "linux"))]
+            Self::LocalUds { .. } => {
+                return Err(BrokerError::UnsupportedPlatform(
+                    UNSUPPORTED_LOCAL_BROKER_PLATFORM_MSG.to_owned(),
+                ));
+            }
             Self::RemoteQuic { client, .. } => client.list_sessions_with_capacity().await?,
         };
         Ok(cap.unwrap_or(BrokerCapacity {
@@ -874,9 +889,16 @@ impl BrokerPool {
                     socket_path,
                     egress_socket_dir,
                 } => {
+                    #[cfg(target_os = "linux")]
                     workers.push(BrokerPoolWorker::LocalUds {
                         label,
                         client: BrokerClient::new(socket_path),
+                        egress_socket_dir,
+                    });
+                    #[cfg(not(target_os = "linux"))]
+                    workers.push(BrokerPoolWorker::LocalUds {
+                        label,
+                        socket_path,
                         egress_socket_dir,
                     });
                 }
@@ -897,12 +919,20 @@ impl BrokerPool {
         let socket_path = socket_path.into();
         let egress_socket_dir = egress_socket_dir.into();
         let label = format!("uds://{}", socket_path.display());
+        #[cfg(target_os = "linux")]
+        let worker = BrokerPoolWorker::LocalUds {
+            label,
+            client: BrokerClient::new(socket_path),
+            egress_socket_dir,
+        };
+        #[cfg(not(target_os = "linux"))]
+        let worker = BrokerPoolWorker::LocalUds {
+            label,
+            socket_path,
+            egress_socket_dir,
+        };
         Self {
-            workers: vec![BrokerPoolWorker::LocalUds {
-                label,
-                client: BrokerClient::new(socket_path),
-                egress_socket_dir,
-            }],
+            workers: vec![worker],
         }
     }
 

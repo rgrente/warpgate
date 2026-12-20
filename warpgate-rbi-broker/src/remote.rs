@@ -2,16 +2,14 @@ use std::fs;
 use std::io;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use rustls::RootCertStore;
 use rustls::server::WebPkiClientVerifier;
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
@@ -20,14 +18,12 @@ use uuid::Uuid;
 use crate::audit::emit_remote_peer_denied;
 use crate::broker::{BrokerService, GuestControlTarget};
 use crate::error::BrokerError;
+pub use crate::protocol::{QuicBiStream, REMOTE_CONTROL_READ_TIMEOUT, open_remote_tunnel_stream};
 use crate::protocol::{
     BrokerRequest, BrokerResponse, ErrorCode, REMOTE_BROKER_ALPN, RemoteStreamKind, read_frame,
     write_frame,
 };
 use crate::vsock::{DEFAULT_CONTROL_VSOCK_PORT, DEFAULT_FILE_TRANSFER_VSOCK_PORT};
-
-/// Read timeout for length-prefixed JSON frames on `0x01` Control/Heartbeat streams.
-pub const REMOTE_CONTROL_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Timeout for reading the initial 1-byte stream kind (and 16-byte `session_id` header).
 const STREAM_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -40,84 +36,6 @@ const MAX_CLIENT_STREAMS_PER_CONNECTION: usize = 256;
 
 /// Maximum total wall-clock duration spent retrying guest control/media connections.
 const GUEST_CONNECT_RETRY_TIMEOUT: Duration = Duration::from_secs(20);
-
-/// Combined `AsyncRead + AsyncWrite` wrapper around a QUIC bidirectional stream pair
-/// (`quinn::SendStream` + `quinn::RecvStream`).
-pub struct QuicBiStream {
-    send: quinn::SendStream,
-    recv: quinn::RecvStream,
-    send_finished: bool,
-}
-
-impl QuicBiStream {
-    pub const fn new(send: quinn::SendStream, recv: quinn::RecvStream) -> Self {
-        Self {
-            send,
-            recv,
-            send_finished: false,
-        }
-    }
-
-    pub fn into_split(self) -> (quinn::SendStream, quinn::RecvStream) {
-        (self.send, self.recv)
-    }
-}
-
-impl AsyncRead for QuicBiStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.recv).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for QuicBiStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        AsyncWrite::poll_write(Pin::new(&mut self.send), cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        AsyncWrite::poll_flush(Pin::new(&mut self.send), cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if self.send_finished {
-            return Poll::Ready(Ok(()));
-        }
-        let res = AsyncWrite::poll_shutdown(Pin::new(&mut self.send), cx);
-        if matches!(res, Poll::Ready(Ok(()))) {
-            self.send_finished = true;
-        }
-        res
-    }
-}
-
-/// Opens a broker-initiated bidirectional QUIC stream carrying `[kind_byte || session_id(16)]`.
-pub async fn open_remote_tunnel_stream(
-    conn: &quinn::Connection,
-    kind: RemoteStreamKind,
-    session_id: Uuid,
-) -> Result<QuicBiStream, BrokerError> {
-    let (mut send, recv) = conn
-        .open_bi()
-        .await
-        .map_err(|err| BrokerError::Transport(format!("failed to open QUIC tunnel stream: {err}")))?;
-    let mut header = [0u8; 17];
-    if let Some((first, rest)) = header.split_first_mut() {
-        *first = kind.as_byte();
-        rest.copy_from_slice(session_id.as_bytes());
-    }
-    send.write_all(&header).await.map_err(|err| {
-        BrokerError::Transport(format!("failed to write QUIC tunnel header: {err}"))
-    })?;
-    Ok(QuicBiStream::new(send, recv))
-}
 
 /// Mutual-TLS certificate & CA bundle for [`RemoteQuicBrokerListener`].
 #[derive(Debug, Clone)]

@@ -49,18 +49,18 @@ tracing-subscriber = { version = "0.3", default-features = false, features = [
 ] }
 uuid.workspace = true
 
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-nix = { version = "0.31", default-features = false, features = [
-    "fs",
-    "signal",
-    "user",
-] }
-
 [dev-dependencies]
 rcgen.workspace = true
 tempfile = "3"
 tracing-subscriber = { version = "0.3", default-features = false, features = [
     "registry",
     "std",
+] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+nix = { version = "0.31", default-features = false, features = [
+    "fs",
+    "signal",
+    "user",
 ] }

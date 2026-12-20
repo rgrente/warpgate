@@ -15,14 +15,10 @@ pub const VMADDR_CID_ANY: u32 = libc::VMADDR_CID_ANY;
 /// Well-known CID of the host hypervisor from inside a guest microVM.
 pub const VMADDR_CID_HOST: u32 = libc::VMADDR_CID_HOST;
 
-/// Default guest `AF_VSOCK` port for the single-shot control handshake + CDP pipe.
-pub const DEFAULT_CONTROL_VSOCK_PORT: u32 = 3127;
-/// Default host `AF_VSOCK` port for guest-to-host egress proxy connections.
-pub const DEFAULT_EGRESS_VSOCK_PORT: u32 = 3129;
-/// Default guest `AF_VSOCK` port for WRBI v2 framed H.264 Access Unit streaming.
-pub const DEFAULT_MEDIA_VSOCK_PORT: u32 = 3130;
-/// Default guest `AF_VSOCK` port for host-initiated controlled file-transfer RPCs.
-pub const DEFAULT_FILE_TRANSFER_VSOCK_PORT: u32 = 3131;
+pub use crate::protocol::{
+    DEFAULT_CONTROL_VSOCK_PORT, DEFAULT_EGRESS_VSOCK_PORT, DEFAULT_FILE_TRANSFER_VSOCK_PORT,
+    DEFAULT_MEDIA_VSOCK_PORT,
+};
 
 /// Async `AF_VSOCK` stream backed by Tokio's `AsyncFd`.
 #[derive(Debug)]

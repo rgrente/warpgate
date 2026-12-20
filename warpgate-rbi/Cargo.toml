@@ -40,9 +40,6 @@ warpgate-tls = { path = "../warpgate-tls" }
 warpgate-web-clients-common = { path = "../warpgate-web-clients-common" }
 zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
 
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
-
 [dev-dependencies]
 poem = { workspace = true, features = ["test"] }
 sea-orm = { workspace = true, features = ["sqlx-sqlite"] }
@@ -52,3 +49,6 @@ tokio-tungstenite.workspace = true
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "registry"] }
 warpgate-core = { path = "../warpgate-core", features = ["sqlite", "test-utils"] }
 warpgate-db-migrations = { path = "../warpgate-db-migrations", features = ["sqlite"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

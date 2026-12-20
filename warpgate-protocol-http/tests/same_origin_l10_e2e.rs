@@ -1,3 +1,4 @@
+#![cfg(target_os = "linux")]
 #![recursion_limit = "256"]
 
 use std::collections::HashMap;

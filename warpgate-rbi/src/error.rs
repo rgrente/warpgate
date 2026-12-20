@@ -81,6 +81,9 @@ pub enum RbiError {
     #[error("invalid RBI configuration: {0}")]
     Config(#[from] RbiConfigError),
 
+    #[error("RBI runtime unsupported on this platform: {0}")]
+    UnsupportedPlatform(String),
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -97,6 +100,10 @@ impl UserFacingReason for RbiError {
             Self::InvalidTarget(_) => "Invalid remote browser target configuration.".to_owned(),
             Self::EgressAuth(_) => "Failed to initialize target egress authentication.".to_owned(),
             Self::Config(_) => "Invalid remote browser server configuration.".to_owned(),
+            Self::UnsupportedPlatform(_) => {
+                "Remote Browser Isolation local broker is not supported on this host operating system."
+                    .to_owned()
+            }
             Self::Io(_) => "Internal I/O error in remote browser session.".to_owned(),
         }
     }

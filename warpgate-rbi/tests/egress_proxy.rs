@@ -1,5 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,18 +13,22 @@ use rcgen::{
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream, UnixStream};
+#[cfg(unix)]
+use tokio::net::UnixStream;
+use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tracing::field::{Field, Visit};
 use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::Layer;
 use uuid::Uuid;
 use warpgate_common::{TargetId, TargetRemoteBrowserOptions, TargetSessionId, Tls, UserId};
+#[cfg(unix)]
+use warpgate_rbi::UdsEgressListener;
 use warpgate_rbi::{
     DnsResolver, EgressBlockReason, EgressPolicy, EgressProxy, EgressProxyError, IpBlockReason,
     NormalizedOrigin, OriginAllowlist, OriginScheme, SessionMetadata, TlsPeekError,
-    UdsEgressListener, UpstreamConnector, check_ip, parse_client_hello_sni, peek_client_hello,
-    resolve_and_pin, sanitize_destination_host, validate_all_ips,
+    UpstreamConnector, check_ip, parse_client_hello_sni, peek_client_hello, resolve_and_pin,
+    sanitize_destination_host, validate_all_ips,
 };
 use warpgate_tls::TlsCryptoLevel;
 
@@ -1062,6 +1067,7 @@ async fn selective_tls_termination_only_on_target_origin_keeps_idp_passthrough()
 // 6. Per-session UDS listener integration test
 // ---------------------------------------------------------------------------
 
+#[cfg(unix)]
 #[tokio::test]
 async fn uds_listener_serves_http_and_connect_and_cleans_up_socket() {
     let (http_addr, _seen) = spawn_mock_http_server("uds-http-ok").await;
@@ -1688,6 +1694,7 @@ async fn cloud_metadata_and_host_management_ips_blocked_through_proxy_even_with_
 // 10. Active tunnel teardown on UdsEgressHandle::shutdown() & concurrency bound
 // ---------------------------------------------------------------------------
 
+#[cfg(unix)]
 #[tokio::test]
 async fn uds_shutdown_tears_down_active_connect_tunnel_and_enforces_concurrency_bound() {
     let tls_bundle = TestCertBundle::generate("Teardown Test CA", "tunnel.example.com");

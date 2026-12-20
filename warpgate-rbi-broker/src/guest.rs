@@ -14,16 +14,19 @@ use nix::errno::Errno;
 use nix::fcntl::{FcntlArg, FdFlag, fcntl};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::{Pid, dup2_raw};
-use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy, copy_bidirectional};
 use tokio::net::unix::pipe;
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use uuid::Uuid;
 
 use crate::error::BrokerError;
+pub use crate::protocol::{
+    AsyncByteStream, DEFAULT_GUEST_SAS_DIR, GUEST_SAS_IN_SUBDIR, GUEST_SAS_OUT_SUBDIR,
+    GuestClipboardMode, GuestHandshakeAck, GuestMediaAuFrame, GuestSessionConfig,
+    GuestTransferPolicy, MAX_MEDIA_AU_BYTES, read_media_au_frame, write_media_au_frame,
+};
 use crate::protocol::{read_frame, write_frame};
 use crate::vsock::{VMADDR_CID_ANY, VMADDR_CID_HOST, VsockListener, VsockStream};
 
@@ -66,32 +69,12 @@ pub const CHROMIUM_CDP_WRITE_FD: RawFd = 4;
 /// Default drain window for flushing trailing FD 4 bytes after host EOF on the control stream.
 pub const DEFAULT_CDP_BRIDGE_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// Maximum size of a single framed H.264 Annex-B Access Unit transmitted over `vsock:3130` (4 MiB).
-pub const MAX_MEDIA_AU_BYTES: usize = 4 * 1024 * 1024;
-
 /// Default X11 display identifier used by `Xvfb` when H.264 capture is enabled.
 pub const DEFAULT_XVFB_DISPLAY: &str = ":99";
 
 /// Default capture framerate for `ffmpeg -f x11grab`.
 pub const DEFAULT_H264_FRAMERATE: u8 = 24;
 
-/// Clipboard policy mode mirrored from `TargetRemoteBrowserOptions::transfer_policy`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GuestClipboardMode {
-    #[default]
-    Disabled,
-    CopyOnly,
-    PasteOnly,
-    Bidirectional,
-}
-
-/// Default guest tmpfs directory for controlled bidirectional file-transfer staging.
-pub const DEFAULT_GUEST_SAS_DIR: &str = "/run/warpgate-rbi-guest/sas";
-/// Guest subdirectory for host-to-guest uploads (`0755`, files `0444`).
-pub const GUEST_SAS_IN_SUBDIR: &str = "in";
-/// Guest subdirectory for guest-to-host downloads (`0770`, owned `0:1000`).
-pub const GUEST_SAS_OUT_SUBDIR: &str = "out";
 /// Permission mode for `sas/in` directory.
 pub const GUEST_SAS_IN_DIR_MODE: u32 = 0o755;
 /// Permission mode for `sas/out` directory (`root:chromium`).
@@ -102,47 +85,6 @@ pub const GUEST_SAS_UPLOAD_FILE_MODE: u32 = 0o444;
 pub const GUEST_DEFAULT_MAX_FILE_SIZE_BYTES: u64 = 256 * 1024 * 1024;
 /// Maximum concurrent host-initiated file-transfer RPC connections handled by `warpgate-rbi-guest`.
 pub const GUEST_FILE_TRANSFER_MAX_CONNS: usize = 4;
-
-/// Transfer policy delivered to the guest supervisor during the single-shot handshake.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct GuestTransferPolicy {
-    pub clipboard: GuestClipboardMode,
-    pub upload: bool,
-    pub download: bool,
-    pub print: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_file_size_bytes: Option<u64>,
-}
-
-/// Per-session configuration received once over the guest control-plane channel.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GuestSessionConfig {
-    pub session_id: Uuid,
-    pub target_url: String,
-    #[serde(default)]
-    pub transfer_policy: GuestTransferPolicy,
-    #[serde(default)]
-    pub custom_ca_pem: Option<String>,
-    #[serde(default)]
-    pub viewport_width: Option<u16>,
-    #[serde(default)]
-    pub viewport_height: Option<u16>,
-    /// Requests optional Xvfb + ffmpeg libx264 capture over `vsock:3130` when binaries are
-    /// installed in the guest image; falls back cleanly to headless CDP screencast otherwise.
-    #[serde(default)]
-    pub h264_capture: bool,
-}
-
-/// Acknowledgement returned to the host after writing policy and trust store files.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GuestHandshakeAck {
-    pub session_id: Uuid,
-    pub policy_path: PathBuf,
-    pub ca_cert_path: Option<PathBuf>,
-}
 
 /// Filesystem paths where the guest supervisor writes managed Chromium policy and trust store
 /// files (UID-0-only tmpfs in production, tempdir in tests).
@@ -507,10 +449,6 @@ pub fn validate_loopback_proxy_addr(addr: SocketAddr) -> Result<(), BrokerError>
     }
     Ok(())
 }
-
-/// Boxed bidirectional async byte stream used by `EgressDialer`.
-pub trait AsyncByteStream: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncByteStream for T {}
 
 /// Abstraction for opening a host egress stream (vsock or UDS in production, TCP/duplex in tests).
 #[async_trait]
@@ -1225,91 +1163,6 @@ pub fn validate_x11_display(display: &str) -> Result<(), BrokerError> {
         )));
     }
     Ok(())
-}
-
-/// Framed H.264 Annex-B Access Unit sent from `warpgate-rbi-guest` to the host over `vsock:3130`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GuestMediaAuFrame {
-    pub width: u16,
-    pub height: u16,
-    pub timestamp_ms: u32,
-    pub annex_b: Vec<u8>,
-}
-
-/// Writes one length-prefixed H.264 Access Unit frame onto the guest-to-host media stream:
-/// `[len: u32 BE][width: u16 BE][height: u16 BE][timestamp_ms: u32 BE][annex_b: len bytes]`.
-pub async fn write_media_au_frame<W>(
-    writer: &mut W,
-    frame: &GuestMediaAuFrame,
-) -> Result<(), BrokerError>
-where
-    W: AsyncWrite + Unpin,
-{
-    if frame.annex_b.is_empty() || frame.annex_b.len() > MAX_MEDIA_AU_BYTES {
-        return Err(BrokerError::Protocol(format!(
-            "media AU payload length {} out of bounds (1..={MAX_MEDIA_AU_BYTES})",
-            frame.annex_b.len()
-        )));
-    }
-    let len = u32::try_from(frame.annex_b.len())
-        .map_err(|_| BrokerError::Protocol("media AU length overflow".to_owned()))?;
-    let mut hdr = [0u8; 12];
-    hdr[0..4].copy_from_slice(&len.to_be_bytes());
-    hdr[4..6].copy_from_slice(&frame.width.to_be_bytes());
-    hdr[6..8].copy_from_slice(&frame.height.to_be_bytes());
-    hdr[8..12].copy_from_slice(&frame.timestamp_ms.to_be_bytes());
-    writer.write_all(&hdr).await?;
-    writer.write_all(&frame.annex_b).await?;
-    Ok(())
-}
-
-/// Reads one length-prefixed H.264 Access Unit frame from the guest-to-host media stream.
-///
-/// Returns `Ok(None)` on clean EOF before any header bytes were read.
-pub async fn read_media_au_frame<R>(
-    reader: &mut R,
-) -> Result<Option<GuestMediaAuFrame>, BrokerError>
-where
-    R: AsyncRead + Unpin,
-{
-    let mut hdr = [0u8; 12];
-    let mut read = 0usize;
-    while read < hdr.len() {
-        let Some(slice) = hdr.get_mut(read..) else {
-            return Err(BrokerError::Protocol(
-                "internal media frame header buffer error".to_owned(),
-            ));
-        };
-        let n = reader.read(slice).await?;
-        if n == 0 {
-            if read == 0 {
-                return Ok(None);
-            }
-            return Err(BrokerError::Protocol(
-                "unexpected EOF while reading media AU header".to_owned(),
-            ));
-        }
-        read += n;
-    }
-
-    let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
-    if len == 0 || len > MAX_MEDIA_AU_BYTES {
-        return Err(BrokerError::Protocol(format!(
-            "inbound media AU length {len} out of bounds (1..={MAX_MEDIA_AU_BYTES})"
-        )));
-    }
-    let width = u16::from_be_bytes([hdr[4], hdr[5]]);
-    let height = u16::from_be_bytes([hdr[6], hdr[7]]);
-    let timestamp_ms = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
-
-    let mut annex_b = vec![0u8; len];
-    reader.read_exact(&mut annex_b).await?;
-    Ok(Some(GuestMediaAuFrame {
-        width,
-        height,
-        timestamp_ms,
-        annex_b,
-    }))
 }
 
 /// Incremental H.264 Annex-B byte-stream splitter that groups NAL units into complete Access Units

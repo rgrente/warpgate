@@ -1,3 +1,18 @@
+#[cfg(not(target_os = "linux"))]
+fn main() -> std::process::ExitCode {
+    eprintln!(
+        "warpgate-rbi-guest is only supported inside Linux Kata microVM guests (requires Linux / AF_VSOCK / seccomp-BPF)."
+    );
+    std::process::ExitCode::FAILURE
+}
+
+#[cfg(target_os = "linux")]
+fn main() -> std::process::ExitCode {
+    linux_main::run()
+}
+
+#[cfg(target_os = "linux")]
+mod linux_main {
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -89,7 +104,7 @@ struct Cli {
 }
 
 #[tokio::main]
-async fn main() -> ExitCode {
+pub async fn run() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -546,4 +561,5 @@ async fn wait_for_termination_signal() -> std::io::Result<()> {
         res = tokio::signal::ctrl_c() => res,
         _ = sigterm.recv() => Ok(()),
     }
+}
 }

@@ -1,4 +1,4 @@
-#![feature(setgroups)]
+#![cfg_attr(target_os = "linux", feature(setgroups))]
 
 //! Privilege-separated runtime broker (`warpgate-rbi-broker`) and guest supervisor
 //! (`warpgate-rbi-guest`) for Warpgate Remote Browser Isolation (RBI).
@@ -14,69 +14,78 @@
 //!   dropped to UID 1000 with `--remote-debugging-pipe` and `--disable-features=EncryptedClientHello`.
 
 pub mod audit;
+#[cfg(target_os = "linux")]
 pub mod broker;
+#[cfg(target_os = "linux")]
 pub mod cgroup;
 pub mod error;
+#[cfg(target_os = "linux")]
 pub mod guest;
+#[cfg(target_os = "linux")]
 pub mod peer_cred;
 pub mod protocol;
+#[cfg(target_os = "linux")]
 pub mod remote;
+#[cfg(target_os = "linux")]
 pub mod runtime;
+#[cfg(target_os = "linux")]
 pub mod vsock;
 
 pub use audit::{
     OrphanReapReason, OrphanReapSource, emit_orphan_reaped, emit_peer_denied,
     emit_remote_peer_denied,
 };
+#[cfg(target_os = "linux")]
 pub use broker::{
-    BrokerClient, BrokerConfig, BrokerServerHandle, BrokerService, DEFAULT_EGRESS_SOCKET_DIR,
-    DEFAULT_HEARTBEAT_TTL, DEFAULT_MAX_LEASE_TTL, DEFAULT_MAX_SESSIONS,
-    DEFAULT_MAX_VSOCK_EGRESS_CONNS_PER_CID, DEFAULT_RECONCILE_INTERVAL, DEFAULT_SOCKET_MODE,
-    GuestControlTarget, KernelEgressRejectReason, KernelEgressRouter, ReapedOrphan,
+    BrokerClient, BrokerConfig, BrokerServerHandle, BrokerService, DEFAULT_HEARTBEAT_TTL,
+    DEFAULT_MAX_LEASE_TTL, DEFAULT_MAX_SESSIONS, DEFAULT_MAX_VSOCK_EGRESS_CONNS_PER_CID,
+    DEFAULT_RECONCILE_INTERVAL, DEFAULT_SOCKET_MODE, GuestControlTarget, KernelEgressRejectReason,
+    KernelEgressRouter, ReapedOrphan,
 };
-pub use cgroup::{CgroupKillMethod, CgroupLimits, CgroupManager, SESSION_CGROUP_PREFIX};
+#[cfg(target_os = "linux")]
+pub use cgroup::{CgroupKillMethod, CgroupManager, SESSION_CGROUP_PREFIX};
 pub use error::BrokerError;
+#[cfg(target_os = "linux")]
 pub use guest::{
-    AnnexBAccessUnitSplitter, AsyncByteStream, CHROMIUM_CDP_READ_FD, CHROMIUM_CDP_WRITE_FD,
+    AnnexBAccessUnitSplitter, CHROMIUM_CDP_READ_FD, CHROMIUM_CDP_WRITE_FD,
     CHROMIUM_SECCOMP_BPF_LEN, CdpBridgeOutcome, ChromiumLaunchConfig, ChromiumLaunchSpec,
     DEFAULT_CA_CERT_PATH, DEFAULT_CDP_BRIDGE_DRAIN_TIMEOUT, DEFAULT_CHROMIUM_GID,
     DEFAULT_CHROMIUM_UID, DEFAULT_GUEST_PROXY_ADDR, DEFAULT_H264_FRAMERATE,
     DEFAULT_LOOPBACK_PROXY_MAX_CONNS, DEFAULT_POLICY_DIR, DEFAULT_XVFB_DISPLAY, EgressDialer,
-    DEFAULT_GUEST_SAS_DIR, GUEST_DEFAULT_MAX_FILE_SIZE_BYTES, GUEST_FILE_TRANSFER_MAX_CONNS,
-    GUEST_SAS_IN_DIR_MODE, GUEST_SAS_IN_SUBDIR, GUEST_SAS_OUT_DIR_MODE, GUEST_SAS_OUT_SUBDIR,
-    GUEST_SAS_UPLOAD_FILE_MODE, GuestClipboardMode, GuestFileTransferConfig, GuestFsPaths,
-    GuestHandshakeAck, GuestMediaAuFrame, GuestSessionConfig, GuestTransferPolicy,
+    GUEST_DEFAULT_MAX_FILE_SIZE_BYTES, GUEST_FILE_TRANSFER_MAX_CONNS, GUEST_SAS_IN_DIR_MODE,
+    GUEST_SAS_OUT_DIR_MODE, GUEST_SAS_UPLOAD_FILE_MODE, GuestFileTransferConfig, GuestFsPaths,
     H264CaptureConfig, LoopbackProxyForwarder, LoopbackProxyHandle, MANAGED_POLICY_FILENAME,
-    MAX_MEDIA_AU_BYTES, SpawnedCdpChild, TMPFS_DIR_MODE, TMPFS_FILE_MODE, TcpEgressDialer,
-    UdsEgressDialer, VsockEgressDialer, accept_host_media_vsock,
-    accept_single_shot_handshake_uds, accept_single_shot_handshake_uds_with_stream,
-    accept_single_shot_handshake_vsock_with_stream, apply_guest_session_files,
-    bridge_stream_to_cdp_pipe, bridge_stream_to_cdp_pipe_with_drain_timeout,
-    build_chromium_launch_spec, build_chromium_managed_policy, build_chromium_seccomp_bpf,
-    build_ffmpeg_command, build_ffmpeg_x11grab_args, build_xvfb_command, cleanup_guest_sas_dirs,
-    find_binary_in_path, handle_file_transfer_stream, handle_single_shot_handshake_stream,
+    SpawnedCdpChild, TMPFS_DIR_MODE, TMPFS_FILE_MODE, TcpEgressDialer, UdsEgressDialer,
+    VsockEgressDialer, accept_host_media_vsock, accept_single_shot_handshake_uds,
+    accept_single_shot_handshake_uds_with_stream, accept_single_shot_handshake_vsock_with_stream,
+    apply_guest_session_files, bridge_stream_to_cdp_pipe,
+    bridge_stream_to_cdp_pipe_with_drain_timeout, build_chromium_launch_spec,
+    build_chromium_managed_policy, build_chromium_seccomp_bpf, build_ffmpeg_command,
+    build_ffmpeg_x11grab_args, build_xvfb_command, cleanup_guest_sas_dirs, find_binary_in_path,
+    handle_file_transfer_stream, handle_single_shot_handshake_stream,
     install_chromium_seccomp_filter, is_h264_capture_available, prepare_guest_sas_dirs,
-    read_media_au_frame, sanitize_guest_upload_filename, serve_file_transfer_uds,
-    serve_file_transfer_vsock, serve_h264_stream, spawn_command_with_cdp_pipe,
-    terminate_child_gracefully, validate_custom_ca_pem, validate_guest_download_guid,
-    validate_loopback_proxy_addr, validate_target_url, validate_x11_display, write_media_au_frame,
+    sanitize_guest_upload_filename, serve_file_transfer_uds, serve_file_transfer_vsock,
+    serve_h264_stream, spawn_command_with_cdp_pipe, terminate_child_gracefully,
+    validate_custom_ca_pem, validate_guest_download_guid, validate_loopback_proxy_addr,
+    validate_target_url, validate_x11_display,
 };
-pub use vsock::{
-    DEFAULT_CONTROL_VSOCK_PORT, DEFAULT_EGRESS_VSOCK_PORT, DEFAULT_FILE_TRANSFER_VSOCK_PORT,
-    DEFAULT_MEDIA_VSOCK_PORT, VMADDR_CID_ANY, VMADDR_CID_HOST, VsockListener, VsockStream,
-};
+#[cfg(target_os = "linux")]
 pub use peer_cred::{PeerAuthPolicy, PeerIdentity, verify_peer_cred};
 pub use protocol::{
-    BrokerCapacity, BrokerRequest, BrokerResponse, ErrorCode, GuestFileTransferErrorCode,
-    GuestFileTransferRequest, GuestFileTransferResponse, MAX_FRAME_BYTES, REMOTE_BROKER_ALPN,
-    RemoteStreamKind, STREAM_KIND_CDP_PIPE, STREAM_KIND_CONTROL, STREAM_KIND_EGRESS_TUNNEL,
-    STREAM_KIND_FILE_TRANSFER_TUNNEL, STREAM_KIND_MEDIA_TUNNEL, SessionInfo, SessionProfile,
-    SessionState, read_frame, write_frame,
+    AsyncByteStream, BrokerCapacity, BrokerRequest, BrokerResponse, CgroupLimits,
+    DEFAULT_CONTROL_VSOCK_PORT, DEFAULT_EGRESS_SOCKET_DIR, DEFAULT_EGRESS_VSOCK_PORT,
+    DEFAULT_FILE_TRANSFER_VSOCK_PORT, DEFAULT_GUEST_SAS_DIR, DEFAULT_MEDIA_VSOCK_PORT, ErrorCode,
+    GUEST_SAS_IN_SUBDIR, GUEST_SAS_OUT_SUBDIR, GuestClipboardMode, GuestFileTransferErrorCode,
+    GuestFileTransferRequest, GuestFileTransferResponse, GuestHandshakeAck, GuestMediaAuFrame,
+    GuestSessionConfig, GuestTransferPolicy, MAX_FRAME_BYTES, MAX_MEDIA_AU_BYTES, QuicBiStream,
+    REMOTE_BROKER_ALPN, REMOTE_CONTROL_READ_TIMEOUT, RemoteStreamKind, STREAM_KIND_CDP_PIPE,
+    STREAM_KIND_CONTROL, STREAM_KIND_EGRESS_TUNNEL, STREAM_KIND_FILE_TRANSFER_TUNNEL,
+    STREAM_KIND_MEDIA_TUNNEL, SessionInfo, SessionProfile, SessionState, open_remote_tunnel_stream,
+    read_frame, read_media_au_frame, write_frame, write_media_au_frame,
 };
-pub use remote::{
-    QuicBiStream, REMOTE_CONTROL_READ_TIMEOUT, RemoteQuicBrokerListener, RemoteQuicServerHandle,
-    RemoteQuicTlsConfig, open_remote_tunnel_stream,
-};
+#[cfg(target_os = "linux")]
+pub use remote::{RemoteQuicBrokerListener, RemoteQuicServerHandle, RemoteQuicTlsConfig};
+#[cfg(target_os = "linux")]
 pub use runtime::{
     CONTAINER_ID_PREFIX, ContainerRuntime, CtrKataConfig, CtrKataRuntime,
     DEFAULT_IMAGE_REF_PLACEHOLDER, KATA_VM_RUN_ROOT, MockContainerRuntime, RuntimeSpawnSpec,
@@ -84,3 +93,5 @@ pub use runtime::{
     find_qemu_guest_cid, find_qemu_guest_cid_in_proc, kata_hvsock_path,
     parse_session_from_container_id,
 };
+#[cfg(target_os = "linux")]
+pub use vsock::{VMADDR_CID_ANY, VMADDR_CID_HOST, VsockListener, VsockStream};

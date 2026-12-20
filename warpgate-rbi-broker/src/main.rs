@@ -1,3 +1,18 @@
+#[cfg(not(target_os = "linux"))]
+fn main() -> std::process::ExitCode {
+    eprintln!(
+        "warpgate-rbi-broker is only supported on Linux hosts (requires KVM / Kata Containers / AF_VSOCK / cgroups v2)."
+    );
+    std::process::ExitCode::FAILURE
+}
+
+#[cfg(target_os = "linux")]
+fn main() -> std::process::ExitCode {
+    linux_main::run()
+}
+
+#[cfg(target_os = "linux")]
+mod linux_main {
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -137,7 +152,7 @@ fn parse_octal_mode(raw: &str) -> Result<u32, String> {
 }
 
 #[tokio::main]
-async fn main() -> ExitCode {
+pub async fn run() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -306,4 +321,5 @@ mod tests {
         .expect("CLI should parse explicit --egress-dir");
         assert_eq!(cli.egress_dir, PathBuf::from("/run/wg-rbi/egress"));
     }
+}
 }

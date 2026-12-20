@@ -1,18 +1,285 @@
+use std::io;
 use std::path::PathBuf;
+use std::pin::Pin;
+use std::task::{Context, Poll};
+use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use uuid::Uuid;
 
-use crate::cgroup::CgroupLimits;
 use crate::error::BrokerError;
 
 /// Maximum serialized JSON frame size accepted over the broker UDS/QUIC or guest handshake stream.
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 
+/// Maximum size of a single framed H.264 Annex-B Access Unit transmitted over `vsock:3130` (4 MiB).
+pub const MAX_MEDIA_AU_BYTES: usize = 4 * 1024 * 1024;
+
+/// Default host directory where Warpgate binds per-session egress UDS sockets.
+pub const DEFAULT_EGRESS_SOCKET_DIR: &str = "/run/warpgate-rbi/egress";
+
+/// Default guest `AF_VSOCK` port for the single-shot control handshake + CDP pipe.
+pub const DEFAULT_CONTROL_VSOCK_PORT: u32 = 3127;
+/// Default host `AF_VSOCK` port for guest-to-host egress proxy connections.
+pub const DEFAULT_EGRESS_VSOCK_PORT: u32 = 3129;
+/// Default guest `AF_VSOCK` port for WRBI v2 framed H.264 Access Unit streaming.
+pub const DEFAULT_MEDIA_VSOCK_PORT: u32 = 3130;
+/// Default guest `AF_VSOCK` port for host-initiated controlled file-transfer RPCs.
+pub const DEFAULT_FILE_TRANSFER_VSOCK_PORT: u32 = 3131;
+
+/// Default guest tmpfs directory for controlled bidirectional file-transfer staging.
+pub const DEFAULT_GUEST_SAS_DIR: &str = "/run/warpgate-rbi-guest/sas";
+/// Guest subdirectory for host-to-guest uploads (`0755`, files `0444`).
+pub const GUEST_SAS_IN_SUBDIR: &str = "in";
+/// Guest subdirectory for guest-to-host downloads (`0770`, owned `0:1000`).
+pub const GUEST_SAS_OUT_SUBDIR: &str = "out";
+
 /// ALPN protocol identifier negotiated over the remote QUIC+mTLS broker transport.
 pub const REMOTE_BROKER_ALPN: &[u8] = b"warpgate-rbi-broker/1";
+
+/// Read timeout for length-prefixed JSON frames on `0x01` Control/Heartbeat streams.
+pub const REMOTE_CONTROL_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Resource limits enforced on a per-session host cgroup v2 directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CgroupLimits {
+    /// CPU quota in microseconds per `cpu_period_us` (written as first token of `cpu.max`).
+    pub cpu_quota_us: u64,
+    /// CPU period in microseconds (written as second token of `cpu.max`).
+    pub cpu_period_us: u64,
+    /// Hard memory limit in bytes (written to `memory.max`).
+    pub memory_max_bytes: u64,
+    /// Maximum number of processes/threads in the cgroup (written to `pids.max`).
+    pub pids_max: u64,
+}
+
+impl CgroupLimits {
+    /// Formats the cgroup v2 `cpu.max` value (`"<quota> <period>"`).
+    pub fn cpu_max_value(&self) -> String {
+        format!("{} {}", self.cpu_quota_us, self.cpu_period_us)
+    }
+}
+
+/// Object-safe async bidirectional byte stream abstraction shared across UDS, vsock, and QUIC.
+pub trait AsyncByteStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncByteStream for T {}
+
+/// Combined `AsyncRead + AsyncWrite` wrapper around a QUIC bidirectional stream pair
+/// (`quinn::SendStream` + `quinn::RecvStream`).
+pub struct QuicBiStream {
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    send_finished: bool,
+}
+
+impl QuicBiStream {
+    pub const fn new(send: quinn::SendStream, recv: quinn::RecvStream) -> Self {
+        Self {
+            send,
+            recv,
+            send_finished: false,
+        }
+    }
+
+    pub fn into_split(self) -> (quinn::SendStream, quinn::RecvStream) {
+        (self.send, self.recv)
+    }
+}
+
+impl AsyncRead for QuicBiStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.recv).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for QuicBiStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        AsyncWrite::poll_write(Pin::new(&mut self.send), cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        AsyncWrite::poll_flush(Pin::new(&mut self.send), cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.send_finished {
+            return Poll::Ready(Ok(()));
+        }
+        let res = AsyncWrite::poll_shutdown(Pin::new(&mut self.send), cx);
+        if matches!(res, Poll::Ready(Ok(()))) {
+            self.send_finished = true;
+        }
+        res
+    }
+}
+
+/// Opens a bidirectional QUIC tunnel stream carrying `[kind_byte || session_id(16)]`.
+pub async fn open_remote_tunnel_stream(
+    conn: &quinn::Connection,
+    kind: RemoteStreamKind,
+    session_id: Uuid,
+) -> Result<QuicBiStream, BrokerError> {
+    let (mut send, recv) = conn
+        .open_bi()
+        .await
+        .map_err(|err| BrokerError::Transport(format!("failed to open QUIC tunnel stream: {err}")))?;
+    let mut header = [0u8; 17];
+    if let Some((first, rest)) = header.split_first_mut() {
+        *first = kind.as_byte();
+        rest.copy_from_slice(session_id.as_bytes());
+    }
+    send.write_all(&header).await.map_err(|err| {
+        BrokerError::Transport(format!("failed to write QUIC tunnel header: {err}"))
+    })?;
+    Ok(QuicBiStream::new(send, recv))
+}
+
+/// Clipboard policy mode mirrored from `TargetRemoteBrowserOptions::transfer_policy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuestClipboardMode {
+    #[default]
+    Disabled,
+    CopyOnly,
+    PasteOnly,
+    Bidirectional,
+}
+
+/// Transfer policy delivered to the guest supervisor during the single-shot handshake.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GuestTransferPolicy {
+    pub clipboard: GuestClipboardMode,
+    pub upload: bool,
+    pub download: bool,
+    pub print: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_file_size_bytes: Option<u64>,
+}
+
+/// Per-session configuration received once over the guest control-plane channel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuestSessionConfig {
+    pub session_id: Uuid,
+    pub target_url: String,
+    #[serde(default)]
+    pub transfer_policy: GuestTransferPolicy,
+    #[serde(default)]
+    pub custom_ca_pem: Option<String>,
+    #[serde(default)]
+    pub viewport_width: Option<u16>,
+    #[serde(default)]
+    pub viewport_height: Option<u16>,
+    /// Requests optional Xvfb + ffmpeg libx264 capture over `vsock:3130` when binaries are
+    /// installed in the guest image; falls back cleanly to headless CDP screencast otherwise.
+    #[serde(default)]
+    pub h264_capture: bool,
+}
+
+/// Acknowledgement returned to the host after writing policy and trust store files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuestHandshakeAck {
+    pub session_id: Uuid,
+    pub policy_path: PathBuf,
+    pub ca_cert_path: Option<PathBuf>,
+}
+
+/// Framed H.264 Annex-B Access Unit sent from `warpgate-rbi-guest` to the host over `vsock:3130`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestMediaAuFrame {
+    pub width: u16,
+    pub height: u16,
+    pub timestamp_ms: u32,
+    pub annex_b: Vec<u8>,
+}
+
+/// Writes one length-prefixed H.264 Access Unit frame onto the guest-to-host media stream:
+/// `[len: u32 BE][width: u16 BE][height: u16 BE][timestamp_ms: u32 BE][annex_b: len bytes]`.
+pub async fn write_media_au_frame<W>(
+    writer: &mut W,
+    frame: &GuestMediaAuFrame,
+) -> Result<(), BrokerError>
+where
+    W: AsyncWrite + Unpin,
+{
+    if frame.annex_b.is_empty() || frame.annex_b.len() > MAX_MEDIA_AU_BYTES {
+        return Err(BrokerError::Protocol(format!(
+            "media AU payload length {} out of bounds (1..={MAX_MEDIA_AU_BYTES})",
+            frame.annex_b.len()
+        )));
+    }
+    let len = u32::try_from(frame.annex_b.len())
+        .map_err(|_| BrokerError::Protocol("media AU length overflow".to_owned()))?;
+    let mut hdr = [0u8; 12];
+    hdr[0..4].copy_from_slice(&len.to_be_bytes());
+    hdr[4..6].copy_from_slice(&frame.width.to_be_bytes());
+    hdr[6..8].copy_from_slice(&frame.height.to_be_bytes());
+    hdr[8..12].copy_from_slice(&frame.timestamp_ms.to_be_bytes());
+    writer.write_all(&hdr).await?;
+    writer.write_all(&frame.annex_b).await?;
+    Ok(())
+}
+
+/// Reads one length-prefixed H.264 Access Unit frame from the guest-to-host media stream.
+///
+/// Returns `Ok(None)` on clean EOF before any header bytes were read.
+pub async fn read_media_au_frame<R>(
+    reader: &mut R,
+) -> Result<Option<GuestMediaAuFrame>, BrokerError>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut hdr = [0u8; 12];
+    let mut read = 0usize;
+    while read < hdr.len() {
+        let Some(slice) = hdr.get_mut(read..) else {
+            return Err(BrokerError::Protocol(
+                "internal media frame header buffer error".to_owned(),
+            ));
+        };
+        let n = reader.read(slice).await?;
+        if n == 0 {
+            if read == 0 {
+                return Ok(None);
+            }
+            return Err(BrokerError::Protocol(
+                "unexpected EOF while reading media AU header".to_owned(),
+            ));
+        }
+        read += n;
+    }
+
+    let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+    if len == 0 || len > MAX_MEDIA_AU_BYTES {
+        return Err(BrokerError::Protocol(format!(
+            "inbound media AU length {len} out of bounds (1..={MAX_MEDIA_AU_BYTES})"
+        )));
+    }
+    let width = u16::from_be_bytes([hdr[4], hdr[5]]);
+    let height = u16::from_be_bytes([hdr[6], hdr[7]]);
+    let timestamp_ms = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+
+    let mut annex_b = vec![0u8; len];
+    reader.read_exact(&mut annex_b).await?;
+    Ok(Some(GuestMediaAuFrame {
+        width,
+        height,
+        timestamp_ms,
+        annex_b,
+    }))
+}
 
 /// Stream-kind prefix byte for Control & Lease Heartbeat streams (`0x01`).
 pub const STREAM_KIND_CONTROL: u8 = 0x01;

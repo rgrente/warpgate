@@ -79,19 +79,23 @@ pub use protocol::{
     WRBI_V2_HEADER_LEN, WRBI_V2_VERSION, WrbiV2Header, decode_wrbi_v2_header,
     encode_wrbi_v2_h264_frame, is_h264_keyframe_au,
 };
-pub use proxy::{EgressProxy, TcpUpstreamConnector, UpstreamConnector};
+pub use proxy::{
+    DEFAULT_MAX_CONCURRENT_CONNECTIONS, EgressProxy, TcpUpstreamConnector, UpstreamConnector,
+};
 #[cfg(unix)]
-pub use proxy::{DEFAULT_MAX_CONCURRENT_CONNECTIONS, UdsEgressHandle, UdsEgressListener};
+pub use proxy::{UdsEgressHandle, UdsEgressListener};
 pub use remote_broker::{
     BrokerPool, BrokerPoolWorker, BrokerTransport, DEFAULT_HEARTBEAT_INTERVAL,
     RemoteBrokerEndpointConfig, RemoteHeartbeatGuard, RemoteQuicBrokerClient, WorkerCandidate,
     select_least_loaded_worker,
 };
+#[cfg(unix)]
+pub use session::LocalUdsFileTransferConnector;
 pub use session::{
     FileUploadError, FileUploadSuccess, GUEST_UPLOAD_CLEANUP_DELAY, GuestFileTransferConnector,
-    INPUT_CHANNEL_CAPACITY, LocalUdsFileTransferConnector, MAX_IN_FLIGHT_DOWNLOADS,
-    PENDING_FILE_CHOOSER_TTL, PendingFileChooser, RbiFileTransferHandle, RbiSession,
-    RbiSessionTimers, RemoteQuicFileTransferConnector, run_limit_timers,
+    INPUT_CHANNEL_CAPACITY, MAX_IN_FLIGHT_DOWNLOADS, PENDING_FILE_CHOOSER_TTL, PendingFileChooser,
+    RbiFileTransferHandle, RbiSession, RbiSessionTimers, RemoteQuicFileTransferConnector,
+    run_limit_timers,
 };
 pub use tls_ca::{SessionTlsCa, build_upstream_client_config};
 pub use tls_sni::{

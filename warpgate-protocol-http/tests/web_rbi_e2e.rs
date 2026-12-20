@@ -1,3 +1,5 @@
+#![cfg(target_os = "linux")]
+
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::PathBuf;

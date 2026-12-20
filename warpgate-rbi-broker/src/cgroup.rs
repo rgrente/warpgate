@@ -9,29 +9,10 @@ use nix::unistd::Pid;
 use uuid::Uuid;
 
 use crate::error::BrokerError;
+pub use crate::protocol::CgroupLimits;
 
 /// Prefix for per-session host cgroup v2 directory names.
 pub const SESSION_CGROUP_PREFIX: &str = "rbi-session-";
-
-/// Resource limits enforced on a per-session host cgroup v2 directory.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CgroupLimits {
-    /// CPU quota in microseconds per `cpu_period_us` (written as first token of `cpu.max`).
-    pub cpu_quota_us: u64,
-    /// CPU period in microseconds (written as second token of `cpu.max`).
-    pub cpu_period_us: u64,
-    /// Hard memory limit in bytes (written to `memory.max`).
-    pub memory_max_bytes: u64,
-    /// Maximum number of processes/threads in the cgroup (written to `pids.max`).
-    pub pids_max: u64,
-}
-
-impl CgroupLimits {
-    /// Formats the cgroup v2 `cpu.max` value (`"<quota> <period>"`).
-    pub fn cpu_max_value(&self) -> String {
-        format!("{} {}", self.cpu_quota_us, self.cpu_period_us)
-    }
-}
 
 /// Method used to terminate processes inside a session cgroup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

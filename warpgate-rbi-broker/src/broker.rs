@@ -43,8 +43,7 @@ pub const DEFAULT_MAX_SESSIONS: usize = 64;
 /// Default broker UDS permissions (`rw-rw----`, owner + group only).
 pub const DEFAULT_SOCKET_MODE: u32 = 0o660;
 
-/// Default host directory where Warpgate binds per-session egress UDS sockets.
-pub const DEFAULT_EGRESS_SOCKET_DIR: &str = "/run/warpgate-rbi/egress";
+pub use crate::protocol::DEFAULT_EGRESS_SOCKET_DIR;
 
 /// Default maximum concurrent `AF_VSOCK` / hybrid-vsock egress connections per guest CID (session).
 pub const DEFAULT_MAX_VSOCK_EGRESS_CONNS_PER_CID: usize = 128;
@@ -1628,7 +1627,9 @@ impl BrokerService {
             BrokerError::SessionAlreadyExists(_) => ErrorCode::AlreadyExists,
             BrokerError::SessionNotFound(_) => ErrorCode::NotFound,
             BrokerError::MaxSessionsReached(_) => ErrorCode::LimitReached,
-            BrokerError::Runtime(_) | BrokerError::Cgroup(_) => ErrorCode::RuntimeError,
+            BrokerError::Runtime(_)
+            | BrokerError::Cgroup(_)
+            | BrokerError::UnsupportedPlatform(_) => ErrorCode::RuntimeError,
             BrokerError::Io(_) | BrokerError::GuestConfig(_) | BrokerError::Transport(_) => {
                 ErrorCode::InternalError
             }

@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
+#[cfg(target_os = "linux")]
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::ops::Deref;
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,7 +12,10 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::future::BoxFuture;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite};
+#[cfg(target_os = "linux")]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(unix)]
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -29,10 +33,13 @@ use warpgate_core::recordings::{
 };
 use warpgate_core::{AdmittedTarget, SecretBackendRegistry, Services, TargetAuthorization};
 use warpgate_db_entities::Target::TargetKind;
+#[cfg(target_os = "linux")]
+use warpgate_rbi_broker::DEFAULT_CONTROL_VSOCK_PORT;
+#[cfg(unix)]
+use warpgate_rbi_broker::read_media_au_frame;
 use warpgate_rbi_broker::{
-    BrokerError, DEFAULT_CONTROL_VSOCK_PORT, GuestClipboardMode, GuestHandshakeAck,
-    GuestMediaAuFrame, GuestSessionConfig, GuestTransferPolicy, SessionProfile,
-    read_frame, read_media_au_frame, write_frame,
+    BrokerError, GuestClipboardMode, GuestHandshakeAck, GuestMediaAuFrame, GuestSessionConfig,
+    GuestTransferPolicy, SessionProfile, read_frame, write_frame,
 };
 use warpgate_web_clients_common::{
     ClientManager, LiveSessionPhase, PostApprovalCheck, register_provisional_web_client_session,
@@ -61,15 +68,20 @@ use crate::protocol::{
     FrameFormat, KeyEventType, MouseButtonKind, RbiClientMessage, RbiServerMessage,
     is_h264_keyframe_au,
 };
-use crate::proxy::{EgressProxy, UdsEgressListener};
+use crate::proxy::EgressProxy;
+#[cfg(target_os = "linux")]
+use crate::proxy::UdsEgressListener;
+#[cfg(not(target_os = "linux"))]
+use crate::remote_broker::UNSUPPORTED_LOCAL_BROKER_PLATFORM_MSG;
 use crate::remote_broker::{
     BrokerPool, BrokerPoolWorker, BrokerTransport, DEFAULT_HEARTBEAT_INTERVAL,
     RemoteBrokerEndpointConfig,
 };
+#[cfg(target_os = "linux")]
+use crate::session::LocalUdsFileTransferConnector;
 use crate::session::{
-    GuestFileTransferConnector, INPUT_CHANNEL_CAPACITY, LocalUdsFileTransferConnector,
-    RbiFileTransferHandle, RbiSession, RbiSessionTimers, RemoteQuicFileTransferConnector,
-    run_limit_timers,
+    GuestFileTransferConnector, INPUT_CHANNEL_CAPACITY, RbiFileTransferHandle, RbiSession,
+    RbiSessionTimers, RemoteQuicFileTransferConnector, run_limit_timers,
 };
 
 /// Default maximum concurrent RBI sessions per user.
@@ -259,6 +271,7 @@ impl RbiManagerConfig {
 /// so `EgressPolicy` unconditionally blocks access to the host's own management/LAN IPs
 /// even when `allow_private_egress = true`.
 pub fn collect_local_host_management_ips() -> Vec<IpAddr> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut ips = Vec::new();
     #[cfg(unix)]
     #[allow(unsafe_code)]
@@ -629,13 +642,13 @@ impl RbiSandboxLauncher for BrokerSandboxLauncher {
 
         let worker = self.pool.select_worker_for_launch().await?;
         match worker {
+            #[cfg(target_os = "linux")]
             BrokerPoolWorker::LocalUds {
                 client,
                 egress_socket_dir,
                 ..
             } => {
                 fs::create_dir_all(egress_socket_dir)?;
-                #[cfg(unix)]
                 fs::set_permissions(egress_socket_dir, fs::Permissions::from_mode(0o700))?;
 
                 let egress_socket_path =
@@ -732,6 +745,22 @@ impl RbiSandboxLauncher for BrokerSandboxLauncher {
                     spawn_ms,
                     handshake_ms,
                 }))
+            }
+            #[cfg(not(target_os = "linux"))]
+            BrokerPoolWorker::LocalUds {
+                label,
+                socket_path,
+                ..
+            } => {
+                warn!(
+                    session_id = %session_id,
+                    worker = %label,
+                    socket_path = %socket_path.display(),
+                    "Rejecting local-broker RBI session launch fail-closed on non-Linux host"
+                );
+                Err(RbiError::UnsupportedPlatform(
+                    UNSUPPORTED_LOCAL_BROKER_PLATFORM_MSG.to_owned(),
+                ))
             }
             BrokerPoolWorker::RemoteQuic { client, .. } => {
                 let client = Arc::clone(client);
@@ -851,11 +880,13 @@ impl RbiSandboxLauncher for BrokerSandboxLauncher {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn is_kata_hvsock_path(path: &Path) -> bool {
     let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     canonical.file_name().and_then(|n| n.to_str()) == Some("kata.hvsock")
 }
 
+#[cfg(target_os = "linux")]
 async fn read_hvsock_line_unbuffered(stream: &mut UnixStream) -> Result<String, RbiError> {
     let mut bytes = Vec::with_capacity(64);
     let mut byte = [0u8; 1];
@@ -883,6 +914,7 @@ async fn read_hvsock_line_unbuffered(stream: &mut UnixStream) -> Result<String, 
     })
 }
 
+#[cfg(target_os = "linux")]
 async fn perform_guest_handshake(
     vsock_uds_path: &Path,
     guest_cfg: &GuestSessionConfig,
@@ -2196,6 +2228,7 @@ fn validate_navigation_url(
 /// If connecting or reading fails (for example, when the guest image lacks `Xvfb`/`ffmpeg`
 /// and runs headless CDP screencast only), the task exits cleanly and closes `tx`, allowing
 /// the session loop to stay on or automatically fall back to `WRBI v1`.
+#[cfg(unix)]
 fn spawn_guest_media_reader(
     media_uds_path: PathBuf,
     tx: mpsc::Sender<GuestMediaAuFrame>,
@@ -2243,6 +2276,19 @@ fn spawn_guest_media_reader(
                 }
             }
         }
+    })
+}
+
+#[cfg(not(unix))]
+fn spawn_guest_media_reader(
+    media_uds_path: PathBuf,
+    _tx: mpsc::Sender<GuestMediaAuFrame>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        debug!(
+            path = %media_uds_path.display(),
+            "Local UDS media reader is unavailable on non-Unix hosts; keeping WRBI v1 CDP screencast"
+        );
     })
 }
 
@@ -2393,5 +2439,54 @@ mod tests {
             RbiManagerConfig::try_from_server_config(Some(&bad_remote), base_dir),
             Err(RbiError::Broker(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn unsupported_platform_error_is_fail_closed_and_user_facing() {
+        use warpgate_common::UserFacingReason;
+
+        let err = RbiError::UnsupportedPlatform(
+            "Remote Browser Isolation local microVM broker requires a Linux host".to_owned(),
+        );
+        assert!(err.to_string().contains("Linux host"));
+        assert!(
+            err.user_facing_reason()
+                .contains("not supported on this host operating system")
+        );
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            use warpgate_common::{TargetId, TargetSessionId, UserId};
+
+            let pool = BrokerPool::single_local(
+                "/run/warpgate-rbi/broker.sock",
+                "/run/warpgate-rbi/egress",
+            );
+            let launcher = BrokerSandboxLauncher::from_pool(pool, SessionProfile::Standard);
+            let options = TargetRemoteBrowserOptions {
+                url: "https://example.com".to_owned(),
+                ..Default::default()
+            };
+            let session_id = Uuid::new_v4();
+            let metadata = SessionMetadata {
+                session_id: TargetSessionId(session_id),
+                user_id: UserId(Uuid::new_v4()),
+                target_id: TargetId(Uuid::new_v4()),
+                target_name: "app".to_owned(),
+            };
+            let res = launcher
+                .launch(
+                    session_id,
+                    &options,
+                    &metadata,
+                    (1280, 720),
+                    ResolvedEgressAuth::default(),
+                )
+                .await;
+            assert!(
+                matches!(res, Err(RbiError::UnsupportedPlatform(_))),
+                "expected RbiError::UnsupportedPlatform on non-Linux host"
+            );
+        }
     }
 }

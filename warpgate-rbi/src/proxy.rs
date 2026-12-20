@@ -38,8 +38,7 @@ use crate::tls_ca::{SessionTlsCa, build_upstream_client_config};
 
 const MAX_HTTP_HEADERS: usize = 128;
 const MAX_CHUNK_LINE_BYTES: usize = 4096;
-/// Default maximum number of concurrent connections accepted by a per-session [`UdsEgressListener`].
-#[cfg(unix)]
+/// Default maximum number of concurrent connections accepted by a per-session `UdsEgressListener`.
 pub const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 128;
 
 /// Abstraction for establishing the upstream TCP connection to a pinned, already-validated

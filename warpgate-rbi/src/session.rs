@@ -72,16 +72,19 @@ pub trait GuestFileTransferConnector: Send + Sync {
 }
 
 /// Local UDS connector bridged by `warpgate-rbi-broker` to guest `vsock:3131`.
+#[cfg(unix)]
 pub struct LocalUdsFileTransferConnector {
     uds_path: PathBuf,
 }
 
+#[cfg(unix)]
 impl LocalUdsFileTransferConnector {
     pub const fn new(uds_path: PathBuf) -> Self {
         Self { uds_path }
     }
 }
 
+#[cfg(unix)]
 #[async_trait]
 impl GuestFileTransferConnector for LocalUdsFileTransferConnector {
     async fn open(&self) -> Result<Box<dyn AsyncByteStream>, BrokerError> {
