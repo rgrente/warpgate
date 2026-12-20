@@ -21,7 +21,9 @@ Despite the delivery of Vague 3 (`1080p H.264 WebCodecs` over `WRBI v2`), real-w
 
 ## Target Stream & Sequential Gated Delivery Model
 
-- **Target Git lineage**: `rgrente/warpgate` (`origin`), convergence branch **`integration/v032`** (post-`MEA-140` baseline `a71a4065+`, fully compliant with `Cranky.toml`, `rustfmt`, `biome ci`, 100% YAML `RbiServerConfig`, and multi-OS portability).
+- **Target Git lineage & human-gated branch policy**:
+  - Fork: `rgrente/warpgate` (`origin`), final convergence branch **`integration/v032`** (post-`MEA-140` baseline; Step 1 `MEA-166` landed at `ad070ef3`, fully compliant with `Cranky.toml`, `rustfmt`, `biome ci`, 100% YAML `RbiServerConfig`, and multi-OS portability).
+  - **Feature-branch isolation before human `GO`**: Because every step requires hands-on human validation (`GATE-1..5`) on the Docker preview stack, all subsequent implementation lots (`Step 2` onward) MUST execute and deploy `rbi-minimal` from dedicated feature branch **`feat/rbi-perf-fluidity`** (`origin/feat/rbi-perf-fluidity`, branched from `ad070ef3`), with **zero push or merge onto `integration/v032`** until Romain gives an explicit `GO` for convergence.
 - **Ordered step-by-step rollout with mandatory minimalist Docker deployment & human validation gate after EVERY step** (per Romain's explicit direction on `MEA-163`):
   1. **Step 1 (`Lot P0-1`)**: Guest zero-delay `30 fps` H.264 pipeline (`-threads 2` preserving `sliced_threads=1`, `-draw_mouse 0`, self-delimited `-f flv` zero-lookahead AU reader, even `& !1` alignment, bounded `ffmpeg stderr` warning) **+ bootstrap & deployment of the minimalist 3-container Docker test stack** (`/srv/data/projects/warpgate-dev-preview/rbi-minimal/` on `https://10.10.10.33:18892`) → **Human test gate**.
   2. **Step 2 (`Lot P0-2`)**: Host `TCP_NODELAY`, bounded initial GOP replay cache (instant `t = 0` H.264 even with recording), `CursorChanged` isolation from `GopShedder`, and `input_rx` `MouseMove`/`Wheel` coalescing **+ redeploy on `rbi-minimal`** → **Human test gate**.
