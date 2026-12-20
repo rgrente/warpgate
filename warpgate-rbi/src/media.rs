@@ -24,16 +24,17 @@ pub const DEFAULT_MAX_QUALITY: u8 = 85;
 /// Default maximum `everyNthFrame` skip factor under congestion.
 pub const DEFAULT_MAX_EVERY_NTH_FRAME: u32 = 4;
 
-/// Clamps a requested viewport size to `[320x240, session_limits.viewport_max]`.
+/// Clamps a requested viewport size to `[320x240, session_limits.viewport_max]` and aligns both
+/// dimensions down to even integers (`& !1`) so `yuv420p` H.264 encoders never receive odd sizes.
 ///
 /// Falls back to `RemoteBrowserViewport::default()` (1920x1080) if `viewport_max` is `None`.
 pub fn clamp_viewport(width: u16, height: u16, limits: &RemoteBrowserSessionLimits) -> (u16, u16) {
     let max = limits.viewport_max.clone().unwrap_or_default();
-    let max_w = max.width.max(MIN_VIEWPORT_WIDTH);
-    let max_h = max.height.max(MIN_VIEWPORT_HEIGHT);
+    let max_w = (max.width & !1).max(MIN_VIEWPORT_WIDTH);
+    let max_h = (max.height & !1).max(MIN_VIEWPORT_HEIGHT);
     (
-        width.clamp(MIN_VIEWPORT_WIDTH, max_w),
-        height.clamp(MIN_VIEWPORT_HEIGHT, max_h),
+        (width.clamp(MIN_VIEWPORT_WIDTH, max_w) & !1).max(MIN_VIEWPORT_WIDTH),
+        (height.clamp(MIN_VIEWPORT_HEIGHT, max_h) & !1).max(MIN_VIEWPORT_HEIGHT),
     )
 }
 
@@ -451,7 +452,36 @@ impl GopShedder {
 
 #[cfg(test)]
 mod tests {
+    use warpgate_common::RemoteBrowserViewport;
+
     use super::*;
+
+    #[test]
+    fn clamp_viewport_aligns_odd_requests_and_odd_limits_to_even_pixels() {
+        let default_limits = RemoteBrowserSessionLimits::default();
+        assert_eq!(clamp_viewport(597, 938, &default_limits), (596, 938));
+        assert_eq!(clamp_viewport(1281, 721, &default_limits), (1280, 720));
+        assert_eq!(clamp_viewport(321, 241, &default_limits), (320, 240));
+        assert_eq!(clamp_viewport(100, 100, &default_limits), (320, 240));
+
+        let odd_max_limits = RemoteBrowserSessionLimits {
+            viewport_max: Some(RemoteBrowserViewport {
+                width: 1365,
+                height: 767,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(clamp_viewport(1920, 1080, &odd_max_limits), (1364, 766));
+
+        let tiny_odd_limits = RemoteBrowserSessionLimits {
+            viewport_max: Some(RemoteBrowserViewport {
+                width: 319,
+                height: 239,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(clamp_viewport(500, 500, &tiny_odd_limits), (320, 240));
+    }
 
     #[test]
     fn adaptive_media_controller_tracks_steady_state_stats() {

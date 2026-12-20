@@ -20,22 +20,25 @@ mod linux_main {
     use std::time::Duration;
 
     use clap::Parser;
+    use tokio::io::AsyncReadExt;
     use tracing_subscriber::EnvFilter;
     use warpgate_rbi_broker::{
         AsyncByteStream, CdpBridgeOutcome, ChromiumLaunchConfig, DEFAULT_CA_CERT_PATH,
         DEFAULT_CHROMIUM_GID, DEFAULT_CHROMIUM_UID, DEFAULT_GUEST_PROXY_ADDR,
         DEFAULT_GUEST_SAS_DIR, DEFAULT_POLICY_DIR, EgressDialer, GuestFileTransferConfig,
-        GuestFsPaths, H264CaptureConfig, LoopbackProxyForwarder, UdsEgressDialer,
-        VsockEgressDialer, accept_host_media_vsock, accept_single_shot_handshake_uds_with_stream,
-        accept_single_shot_handshake_vsock_with_stream, bridge_stream_to_cdp_pipe,
-        build_chromium_launch_spec, build_ffmpeg_command, build_xvfb_command,
-        cleanup_guest_sas_dirs, is_h264_capture_available, prepare_guest_sas_dirs,
-        serve_file_transfer_uds, serve_file_transfer_vsock, serve_h264_stream,
-        terminate_child_gracefully,
+        GuestFsPaths, H264CaptureConfig, LoopbackProxyForwarder, MIN_GUEST_VIEWPORT_HEIGHT,
+        MIN_GUEST_VIEWPORT_WIDTH, UdsEgressDialer, VsockEgressDialer, accept_host_media_vsock,
+        accept_single_shot_handshake_uds_with_stream,
+        accept_single_shot_handshake_vsock_with_stream, align_even_dimension,
+        bridge_stream_to_cdp_pipe, build_chromium_launch_spec, build_ffmpeg_command,
+        build_xvfb_command, cleanup_guest_sas_dirs, is_h264_capture_available,
+        prepare_guest_sas_dirs, serve_file_transfer_uds, serve_file_transfer_vsock,
+        serve_flv_h264_stream, terminate_child_gracefully,
     };
 
     const CHILD_TERMINATE_GRACE: Duration = Duration::from_secs(2);
     const BRIDGE_DRAIN_AFTER_CHILD_EXIT: Duration = Duration::from_millis(200);
+    const FFMPEG_STDERR_MAX_BYTES: u64 = 4096;
 
     #[derive(Debug, Parser)]
     #[command(
@@ -216,8 +219,14 @@ mod linux_main {
         // 3. Optionally start Xvfb (UID 1000 + seccomp-BPF blocking AF_VSOCK) when H.264 mode is
         //    requested AND both Xvfb + ffmpeg are installed; otherwise fall back cleanly to headless
         //    CDP screencast (`--headless=new`).
-        let viewport_w = session_cfg.viewport_width.unwrap_or(1920);
-        let viewport_h = session_cfg.viewport_height.unwrap_or(1080);
+        let viewport_w = align_even_dimension(
+            session_cfg.viewport_width.unwrap_or(1920),
+            MIN_GUEST_VIEWPORT_WIDTH,
+        );
+        let viewport_h = align_even_dimension(
+            session_cfg.viewport_height.unwrap_or(1080),
+            MIN_GUEST_VIEWPORT_HEIGHT,
+        );
         let h264_requested = cli.enable_h264 || session_cfg.h264_capture;
         let mut xvfb_child: Option<tokio::process::Child> = None;
         let mut h264_capture_cfg: Option<H264CaptureConfig> = None;
@@ -542,17 +551,60 @@ mod linux_main {
             let _ = terminate_child_gracefully(&mut ffmpeg_child, CHILD_TERMINATE_GRACE).await;
             return;
         };
+        let stderr_task = ffmpeg_child.stderr.take().map(|stderr| {
+            tokio::spawn(async move {
+                let mut captured = Vec::new();
+                let _ = stderr
+                    .take(FFMPEG_STDERR_MAX_BYTES)
+                    .read_to_end(&mut captured)
+                    .await;
+                captured
+            })
+        });
+
+        let mut ended_before_shutdown = false;
+        let mut stream_err: Option<warpgate_rbi_broker::BrokerError> = None;
 
         tokio::select! {
-            res = serve_h264_stream(stdout, media_stream, cap_cfg.width, cap_cfg.height) => {
+            res = serve_flv_h264_stream(stdout, media_stream, cap_cfg.width, cap_cfg.height) => {
+                ended_before_shutdown = true;
                 if let Err(err) = res {
-                    tracing::debug!(error = %err, "Guest H.264 media stream ended with error");
+                    tracing::debug!(error = %err, "Guest FLV H.264 media stream ended with error");
+                    stream_err = Some(err);
                 }
             }
             _ = shutdown_rx.changed() => {}
         }
 
-        let _ = terminate_child_gracefully(&mut ffmpeg_child, CHILD_TERMINATE_GRACE).await;
+        let exit_status =
+            terminate_child_gracefully(&mut ffmpeg_child, CHILD_TERMINATE_GRACE).await;
+        let stderr_bytes = if let Some(mut handle) = stderr_task {
+            match tokio::time::timeout(Duration::from_millis(500), &mut handle).await {
+                Ok(Ok(bytes)) => bytes,
+                _ => {
+                    handle.abort();
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
+
+        if ended_before_shutdown {
+            let exit_failed = match &exit_status {
+                Ok(status) => !status.success(),
+                Err(_) => true,
+            };
+            if exit_failed || stream_err.is_some() || !stderr_bytes.is_empty() {
+                let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+                tracing::warn!(
+                    status = ?exit_status.ok(),
+                    error = ?stream_err,
+                    stderr = %stderr_text.trim(),
+                    "Guest ffmpeg capture exited unexpectedly"
+                );
+            }
+        }
     }
 
     async fn wait_for_termination_signal() -> std::io::Result<()> {

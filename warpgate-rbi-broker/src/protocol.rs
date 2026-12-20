@@ -221,13 +221,13 @@ where
     }
     let len = u32::try_from(frame.annex_b.len())
         .map_err(|_| BrokerError::Protocol("media AU length overflow".to_owned()))?;
-    let mut hdr = [0u8; 12];
-    hdr[0..4].copy_from_slice(&len.to_be_bytes());
-    hdr[4..6].copy_from_slice(&frame.width.to_be_bytes());
-    hdr[6..8].copy_from_slice(&frame.height.to_be_bytes());
-    hdr[8..12].copy_from_slice(&frame.timestamp_ms.to_be_bytes());
-    writer.write_all(&hdr).await?;
-    writer.write_all(&frame.annex_b).await?;
+    let mut packet = Vec::with_capacity(12 + frame.annex_b.len());
+    packet.extend_from_slice(&len.to_be_bytes());
+    packet.extend_from_slice(&frame.width.to_be_bytes());
+    packet.extend_from_slice(&frame.height.to_be_bytes());
+    packet.extend_from_slice(&frame.timestamp_ms.to_be_bytes());
+    packet.extend_from_slice(&frame.annex_b);
+    writer.write_all(&packet).await?;
     Ok(())
 }
 

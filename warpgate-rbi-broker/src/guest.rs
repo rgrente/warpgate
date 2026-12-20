@@ -72,8 +72,25 @@ pub const DEFAULT_CDP_BRIDGE_DRAIN_TIMEOUT: Duration = Duration::from_millis(500
 /// Default X11 display identifier used by `Xvfb` when H.264 capture is enabled.
 pub const DEFAULT_XVFB_DISPLAY: &str = ":99";
 
-/// Default capture framerate for `ffmpeg -f x11grab`.
-pub const DEFAULT_H264_FRAMERATE: u8 = 24;
+/// Default capture framerate for `ffmpeg -f x11grab` (`30 fps` = exact divisor of 60/120 Hz).
+pub const DEFAULT_H264_FRAMERATE: u8 = 30;
+
+/// Minimum even viewport width supported by guest H.264 (`yuv420p`) capture.
+pub const MIN_GUEST_VIEWPORT_WIDTH: u16 = 320;
+/// Minimum even viewport height supported by guest H.264 (`yuv420p`) capture.
+pub const MIN_GUEST_VIEWPORT_HEIGHT: u16 = 240;
+
+/// Maximum extra FLV header bytes beyond the standard 9-byte header.
+const MAX_FLV_EXTRA_HEADER_BYTES: usize = 1024;
+
+/// Aligns a pixel dimension down to an even integer (`& !1`), clamped to at least `min_even`
+/// (aligned to an even integer), so `Xvfb`, Chromium, and `ffmpeg -pix_fmt yuv420p` always agree
+/// on valid even dimensions.
+pub const fn align_even_dimension(dim: u16, min_even: u16) -> u16 {
+    let floor = min_even & !1;
+    let aligned = dim & !1;
+    if aligned < floor { floor } else { aligned }
+}
 
 /// Permission mode for `sas/in` directory.
 pub const GUEST_SAS_IN_DIR_MODE: u32 = 0o755;
@@ -1383,8 +1400,8 @@ impl H264CaptureConfig {
             xvfb_binary: PathBuf::from("Xvfb"),
             ffmpeg_binary: PathBuf::from("ffmpeg"),
             display: DEFAULT_XVFB_DISPLAY.to_owned(),
-            width,
-            height,
+            width: align_even_dimension(width, MIN_GUEST_VIEWPORT_WIDTH),
+            height: align_even_dimension(height, MIN_GUEST_VIEWPORT_HEIGHT),
             framerate: DEFAULT_H264_FRAMERATE,
             uid: DEFAULT_CHROMIUM_UID,
             gid: DEFAULT_CHROMIUM_GID,
@@ -1461,14 +1478,27 @@ pub fn build_ffmpeg_x11grab_args(cfg: &H264CaptureConfig) -> Result<Vec<String>,
             "ffmpeg capture dimensions must be non-zero".to_owned(),
         ));
     }
+    if cfg.width % 2 != 0 || cfg.height % 2 != 0 {
+        return Err(BrokerError::GuestConfig(format!(
+            "ffmpeg yuv420p capture dimensions must be even, got {}x{}",
+            cfg.width, cfg.height
+        )));
+    }
     validate_x11_display(&cfg.display)?;
     let fps = cfg.framerate.max(1);
+    let gop = u16::from(fps).saturating_mul(2);
     Ok(vec![
         "-hide_banner".to_owned(),
         "-loglevel".to_owned(),
         "error".to_owned(),
+        "-fflags".to_owned(),
+        "+nobuffer".to_owned(),
+        "-flags".to_owned(),
+        "+low_delay".to_owned(),
         "-f".to_owned(),
         "x11grab".to_owned(),
+        "-draw_mouse".to_owned(),
+        "0".to_owned(),
         "-framerate".to_owned(),
         fps.to_string(),
         "-video_size".to_owned(),
@@ -1483,26 +1513,28 @@ pub fn build_ffmpeg_x11grab_args(cfg: &H264CaptureConfig) -> Result<Vec<String>,
         "ultrafast".to_owned(),
         "-tune".to_owned(),
         "zerolatency".to_owned(),
+        "-threads".to_owned(),
+        "2".to_owned(),
         "-pix_fmt".to_owned(),
         "yuv420p".to_owned(),
         "-crf".to_owned(),
-        "28".to_owned(),
+        "25".to_owned(),
         "-maxrate".to_owned(),
         "2500k".to_owned(),
         "-bufsize".to_owned(),
-        "5000k".to_owned(),
+        "3000k".to_owned(),
         "-g".to_owned(),
-        "48".to_owned(),
-        "-x264-params".to_owned(),
-        "sliced-threads=0".to_owned(),
+        gop.to_string(),
+        "-flush_packets".to_owned(),
+        "1".to_owned(),
         "-f".to_owned(),
-        "h264".to_owned(),
+        "flv".to_owned(),
         "pipe:1".to_owned(),
     ])
 }
 
 /// Builds a privilege-dropped, seccomp-hardened `ffmpeg` command (UID/GID 1000, `AF_VSOCK` blocked)
-/// streaming raw Annex-B H.264 to `stdout`.
+/// streaming self-delimited FLV/AVC H.264 to `stdout` with piped `stderr` for bounded diagnostics.
 pub fn build_ffmpeg_command(cfg: &H264CaptureConfig) -> Result<StdCommand, BrokerError> {
     if cfg.uid == 0 || cfg.gid == 0 {
         return Err(BrokerError::GuestConfig(
@@ -1517,12 +1549,377 @@ pub fn build_ffmpeg_command(cfg: &H264CaptureConfig) -> Result<StdCommand, Broke
     cmd.groups(&[]);
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::null());
+    cmd.stderr(Stdio::piped());
     #[allow(unsafe_code)]
     unsafe {
         cmd.pre_exec(|| install_chromium_seccomp_filter());
     }
     Ok(cmd)
+}
+
+/// Zero-lookahead FLV/AVC tag reader that emits each H.264 Access Unit in Annex-B format as soon
+/// as its self-delimited FLV tag completes (zero waiting for frame `N+1`), injecting cached
+/// `[SPS][PPS]` from `AVCDecoderConfigurationRecord` onto every keyframe/IDR AU that lacks
+/// in-band parameter sets.
+#[derive(Debug)]
+pub struct FlvH264AuReader<R> {
+    reader: R,
+    header_parsed: bool,
+    nal_length_size: usize,
+    sps_pps_annex_b: Vec<u8>,
+    max_tag_bytes: usize,
+}
+
+impl<R: AsyncRead + Unpin> FlvH264AuReader<R> {
+    /// Creates a new FLV/AVC Access Unit reader enforcing [`MAX_MEDIA_AU_BYTES`] per tag.
+    pub const fn new(reader: R) -> Self {
+        Self::with_max_tag_bytes(reader, MAX_MEDIA_AU_BYTES)
+    }
+
+    /// Creates a new FLV/AVC Access Unit reader with an explicit per-tag memory cap.
+    pub const fn with_max_tag_bytes(reader: R, max_tag_bytes: usize) -> Self {
+        Self {
+            reader,
+            header_parsed: false,
+            nal_length_size: 4,
+            sps_pps_annex_b: Vec::new(),
+            max_tag_bytes,
+        }
+    }
+
+    /// Reads and returns the next complete H.264 Annex-B Access Unit, or `Ok(None)` on clean EOF.
+    pub async fn next_au(&mut self) -> Result<Option<Vec<u8>>, BrokerError> {
+        if !self.header_parsed {
+            if !self.read_flv_header().await? {
+                return Ok(None);
+            }
+            self.header_parsed = true;
+        }
+
+        loop {
+            let Some(tag_hdr) = self.read_tag_header().await? else {
+                return Ok(None);
+            };
+            let [flags_type, s0, s1, s2, ..] = tag_hdr;
+            let tag_type = flags_type & 0x1F;
+            let data_size = (usize::from(s0) << 16) | (usize::from(s1) << 8) | usize::from(s2);
+
+            if data_size > self.max_tag_bytes {
+                return Err(BrokerError::Protocol(format!(
+                    "FLV tag data size {data_size} exceeds MAX_MEDIA_AU_BYTES ({})",
+                    self.max_tag_bytes
+                )));
+            }
+
+            let mut payload = vec![0u8; data_size];
+            if data_size > 0 {
+                self.reader.read_exact(&mut payload).await?;
+            }
+            let mut prev_tag_size = [0u8; 4];
+            self.reader.read_exact(&mut prev_tag_size).await?;
+
+            // Skip non-video tags (e.g. script metadata tag 18, audio tag 8).
+            if tag_type != 9 {
+                continue;
+            }
+            let Some(video_hdr) = payload.get(..5) else {
+                continue;
+            };
+            let [first_byte, avc_packet_type, _, _, _] = *video_hdr else {
+                continue;
+            };
+            let codec_id = first_byte & 0x0F;
+            if codec_id != 7 {
+                // Not AVC / H.264
+                continue;
+            }
+            let frame_type = first_byte >> 4;
+            let body = payload.get(5..).unwrap_or(&[]);
+
+            match avc_packet_type {
+                0 => {
+                    self.parse_avc_decoder_config(body)?;
+                }
+                1 => {
+                    if let Some(annex_b) =
+                        self.convert_avc_nalus_to_annex_b(body, frame_type == 1)?
+                    {
+                        return Ok(Some(annex_b));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn read_flv_header(&mut self) -> Result<bool, BrokerError> {
+        let mut hdr = [0u8; 9];
+        let mut read = 0usize;
+        while read < hdr.len() {
+            let Some(slice) = hdr.get_mut(read..) else {
+                return Err(BrokerError::Protocol(
+                    "internal FLV header buffer error".to_owned(),
+                ));
+            };
+            let n = self.reader.read(slice).await?;
+            if n == 0 {
+                if read == 0 {
+                    return Ok(false);
+                }
+                return Err(BrokerError::Protocol(
+                    "unexpected EOF while reading FLV header".to_owned(),
+                ));
+            }
+            read += n;
+        }
+
+        let [b0, b1, b2, version, _flags, o0, o1, o2, o3] = hdr;
+        if [b0, b1, b2] != *b"FLV" || version != 1 {
+            return Err(BrokerError::Protocol(
+                "invalid FLV stream header signature or version".to_owned(),
+            ));
+        }
+        let data_offset = u32::from_be_bytes([o0, o1, o2, o3]) as usize;
+        if !(9..=9 + MAX_FLV_EXTRA_HEADER_BYTES).contains(&data_offset) {
+            return Err(BrokerError::Protocol(format!(
+                "invalid FLV header data offset {data_offset}"
+            )));
+        }
+        let extra = data_offset - 9;
+        if extra > 0 {
+            let mut skip = vec![0u8; extra];
+            self.reader.read_exact(&mut skip).await?;
+        }
+        let mut prev_tag_size_0 = [0u8; 4];
+        self.reader.read_exact(&mut prev_tag_size_0).await?;
+        Ok(true)
+    }
+
+    async fn read_tag_header(&mut self) -> Result<Option<[u8; 11]>, BrokerError> {
+        let mut hdr = [0u8; 11];
+        let mut read = 0usize;
+        while read < hdr.len() {
+            let Some(slice) = hdr.get_mut(read..) else {
+                return Err(BrokerError::Protocol(
+                    "internal FLV tag header buffer error".to_owned(),
+                ));
+            };
+            let n = self.reader.read(slice).await?;
+            if n == 0 {
+                if read == 0 {
+                    return Ok(None);
+                }
+                return Err(BrokerError::Protocol(
+                    "unexpected EOF while reading FLV tag header".to_owned(),
+                ));
+            }
+            read += n;
+        }
+        Ok(Some(hdr))
+    }
+
+    fn parse_avc_decoder_config(&mut self, cfg: &[u8]) -> Result<(), BrokerError> {
+        let Some(fixed) = cfg.get(..6) else {
+            return Err(BrokerError::Protocol(
+                "truncated AVCDecoderConfigurationRecord".to_owned(),
+            ));
+        };
+        let [_, _, _, _, len_size_minus_one, num_sps_byte] = *fixed else {
+            return Err(BrokerError::Protocol(
+                "truncated AVCDecoderConfigurationRecord".to_owned(),
+            ));
+        };
+        let nal_length_size = usize::from((len_size_minus_one & 0x03) + 1);
+        if !matches!(nal_length_size, 1 | 2 | 4) {
+            return Err(BrokerError::Protocol(format!(
+                "unsupported AVC NAL length size {nal_length_size}"
+            )));
+        }
+        let num_sps = usize::from(num_sps_byte & 0x1F);
+        let mut pos = 6usize;
+        let mut sps_pps = Vec::new();
+
+        for _ in 0..num_sps {
+            let Some(len_bytes) = cfg.get(pos..pos.saturating_add(2)) else {
+                return Err(BrokerError::Protocol(
+                    "truncated SPS length in AVCDecoderConfigurationRecord".to_owned(),
+                ));
+            };
+            let [hi, lo] = *len_bytes else {
+                return Err(BrokerError::Protocol(
+                    "truncated SPS length in AVCDecoderConfigurationRecord".to_owned(),
+                ));
+            };
+            let sps_len = usize::from(u16::from_be_bytes([hi, lo]));
+            pos = pos.saturating_add(2);
+            let Some(sps) = cfg.get(pos..pos.saturating_add(sps_len)) else {
+                return Err(BrokerError::Protocol(
+                    "truncated SPS payload in AVCDecoderConfigurationRecord".to_owned(),
+                ));
+            };
+            pos = pos.saturating_add(sps_len);
+            if !sps.is_empty() {
+                sps_pps.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+                sps_pps.extend_from_slice(sps);
+            }
+        }
+
+        let Some(&num_pps_byte) = cfg.get(pos) else {
+            return Err(BrokerError::Protocol(
+                "missing PPS count in AVCDecoderConfigurationRecord".to_owned(),
+            ));
+        };
+        pos = pos.saturating_add(1);
+        let num_pps = usize::from(num_pps_byte);
+
+        for _ in 0..num_pps {
+            let Some(len_bytes) = cfg.get(pos..pos.saturating_add(2)) else {
+                return Err(BrokerError::Protocol(
+                    "truncated PPS length in AVCDecoderConfigurationRecord".to_owned(),
+                ));
+            };
+            let [hi, lo] = *len_bytes else {
+                return Err(BrokerError::Protocol(
+                    "truncated PPS length in AVCDecoderConfigurationRecord".to_owned(),
+                ));
+            };
+            let pps_len = usize::from(u16::from_be_bytes([hi, lo]));
+            pos = pos.saturating_add(2);
+            let Some(pps) = cfg.get(pos..pos.saturating_add(pps_len)) else {
+                return Err(BrokerError::Protocol(
+                    "truncated PPS payload in AVCDecoderConfigurationRecord".to_owned(),
+                ));
+            };
+            pos = pos.saturating_add(pps_len);
+            if !pps.is_empty() {
+                sps_pps.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+                sps_pps.extend_from_slice(pps);
+            }
+        }
+
+        self.nal_length_size = nal_length_size;
+        self.sps_pps_annex_b = sps_pps;
+        Ok(())
+    }
+
+    fn convert_avc_nalus_to_annex_b(
+        &self,
+        body: &[u8],
+        is_flv_keyframe: bool,
+    ) -> Result<Option<Vec<u8>>, BrokerError> {
+        let len_size = self.nal_length_size;
+        let mut pos = 0usize;
+        let mut nalus: Vec<&[u8]> = Vec::new();
+        let mut has_sps = false;
+        let mut has_pps = false;
+        let mut has_idr = false;
+        let mut converted_bytes = 0usize;
+
+        while pos < body.len() {
+            let Some(len_slice) = body.get(pos..pos.saturating_add(len_size)) else {
+                return Err(BrokerError::Protocol(
+                    "truncated AVC NALU length prefix in FLV video tag".to_owned(),
+                ));
+            };
+            let nalu_len = match len_slice {
+                [b0] => usize::from(*b0),
+                [b0, b1] => usize::from(u16::from_be_bytes([*b0, *b1])),
+                [b0, b1, b2, b3] => u32::from_be_bytes([*b0, *b1, *b2, *b3]) as usize,
+                _ => {
+                    return Err(BrokerError::Protocol(format!(
+                        "unsupported AVC NAL length size {len_size}"
+                    )));
+                }
+            };
+            pos = pos.saturating_add(len_size);
+            let Some(nalu) = body.get(pos..pos.saturating_add(nalu_len)) else {
+                return Err(BrokerError::Protocol(
+                    "truncated AVC NALU payload in FLV video tag".to_owned(),
+                ));
+            };
+            pos = pos.saturating_add(nalu_len);
+            if let Some(&nal_header) = nalu.first() {
+                let nal_type = nal_header & 0x1F;
+                if nal_type == 7 {
+                    has_sps = true;
+                } else if nal_type == 8 {
+                    has_pps = true;
+                } else if nal_type == 5 {
+                    has_idr = true;
+                }
+                converted_bytes = converted_bytes.saturating_add(4).saturating_add(nalu.len());
+                nalus.push(nalu);
+            }
+        }
+
+        if nalus.is_empty() {
+            return Ok(None);
+        }
+
+        let need_sps_pps = (is_flv_keyframe || has_idr)
+            && (!has_sps || !has_pps)
+            && !self.sps_pps_annex_b.is_empty();
+        let total_bytes = converted_bytes.saturating_add(if need_sps_pps {
+            self.sps_pps_annex_b.len()
+        } else {
+            0
+        });
+        if total_bytes > self.max_tag_bytes {
+            return Err(BrokerError::Protocol(format!(
+                "converted Annex-B AU length {total_bytes} exceeds MAX_MEDIA_AU_BYTES ({})",
+                self.max_tag_bytes
+            )));
+        }
+
+        let mut annex_b = Vec::with_capacity(total_bytes);
+        if need_sps_pps {
+            annex_b.extend_from_slice(&self.sps_pps_annex_b);
+        }
+        for nalu in nalus {
+            annex_b.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+            annex_b.extend_from_slice(nalu);
+        }
+        Ok(Some(annex_b))
+    }
+}
+
+/// Reads a self-delimited FLV/AVC byte stream (from `ffmpeg -flush_packets 1 -f flv pipe:1`) via
+/// [`FlvH264AuReader`] and writes each Annex-B Access Unit immediately as a single coalesced
+/// [`GuestMediaAuFrame`] write onto `sink` with zero lookahead retention.
+pub async fn serve_flv_h264_stream<R, W>(
+    flv_reader: R,
+    mut sink: W,
+    width: u16,
+    height: u16,
+) -> Result<u64, BrokerError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let started = Instant::now();
+    let mut reader = FlvH264AuReader::new(flv_reader);
+    let mut frames_written = 0u64;
+
+    while let Some(annex_b) = reader.next_au().await? {
+        let ts = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+        let frame = GuestMediaAuFrame {
+            width,
+            height,
+            timestamp_ms: ts,
+            annex_b,
+        };
+        if let Err(err) = write_media_au_frame(&mut sink, &frame).await {
+            if let BrokerError::Io(ref io_err) = err
+                && is_benign_close(io_err)
+            {
+                return Ok(frames_written);
+            }
+            return Err(err);
+        }
+        frames_written = frames_written.saturating_add(1);
+    }
+    let _ = sink.flush().await;
+    Ok(frames_written)
 }
 
 /// Accepts one host media connection on `AF_VSOCK` (`VMADDR_CID_ANY`, `port`, default `3130`),
@@ -1913,26 +2310,39 @@ mod tests {
     #[test]
     fn h264_capture_command_builders_enforce_flags_and_non_root_uid() {
         let cfg = H264CaptureConfig::new(1280, 720);
+        assert_eq!(cfg.framerate, 30);
         let args = build_ffmpeg_x11grab_args(&cfg).unwrap();
         for required in [
+            "-fflags",
+            "+nobuffer",
+            "-flags",
+            "+low_delay",
             "-f",
             "x11grab",
+            "-draw_mouse",
+            "0",
+            "-framerate",
+            "30",
             "libx264",
             "-preset",
             "ultrafast",
             "-tune",
             "zerolatency",
+            "-threads",
+            "2",
             "-pix_fmt",
             "yuv420p",
             "-crf",
-            "28",
+            "25",
             "-maxrate",
             "2500k",
             "-bufsize",
-            "5000k",
+            "3000k",
             "-g",
-            "48",
-            "h264",
+            "60",
+            "-flush_packets",
+            "1",
+            "flv",
             "pipe:1",
         ] {
             assert!(
@@ -1940,8 +2350,25 @@ mod tests {
                 "missing expected ffmpeg arg {required} in {args:?}"
             );
         }
+        assert!(
+            !args.iter().any(|a| a.contains("sliced-threads=0")),
+            "sliced-threads=0 must be absent so -tune zerolatency preserves sliced_threads=1"
+        );
         assert!(build_xvfb_command(&cfg).is_ok());
         assert!(build_ffmpeg_command(&cfg).is_ok());
+
+        // Odd dimensions passed to H264CaptureConfig::new are aligned down to even >= 320x240.
+        let odd_aligned = H264CaptureConfig::new(597, 938);
+        assert_eq!((odd_aligned.width, odd_aligned.height), (596, 938));
+        assert!(build_ffmpeg_x11grab_args(&odd_aligned).is_ok());
+
+        let tiny_aligned = H264CaptureConfig::new(101, 99);
+        assert_eq!((tiny_aligned.width, tiny_aligned.height), (320, 240));
+
+        // Manually constructed odd dimensions are rejected fail-fast by build_ffmpeg_x11grab_args.
+        let mut manual_odd = cfg.clone();
+        manual_odd.width = 597;
+        assert!(build_ffmpeg_x11grab_args(&manual_odd).is_err());
 
         let mut root_cfg = cfg.clone();
         root_cfg.uid = 0;
@@ -1960,6 +2387,167 @@ mod tests {
         assert!(!spec.args.iter().any(|a| a == "--headless=new"));
         assert!(spec.args.iter().any(|a| a == "--remote-debugging-pipe"));
         assert!(spec.args.iter().any(|a| a == "--window-position=0,0"));
+    }
+
+    fn make_flv_header() -> Vec<u8> {
+        // "FLV", version 1, flags=0x01 (video), data_offset=9, PreviousTagSize0=0
+        vec![
+            b'F', b'L', b'V', 0x01, 0x01, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00, 0x00,
+        ]
+    }
+
+    fn make_flv_tag(tag_type: u8, payload: &[u8]) -> Vec<u8> {
+        let len = payload.len();
+        let mut out = Vec::with_capacity(11 + len + 4);
+        out.push(tag_type);
+        out.push(((len >> 16) & 0xFF) as u8);
+        out.push(((len >> 8) & 0xFF) as u8);
+        out.push((len & 0xFF) as u8);
+        out.extend_from_slice(&[0u8; 7]); // timestamp + stream_id
+        out.extend_from_slice(payload);
+        let prev_size = (11 + len) as u32;
+        out.extend_from_slice(&prev_size.to_be_bytes());
+        out
+    }
+
+    fn make_avc_seq_header_tag(sps: &[u8], pps: &[u8]) -> Vec<u8> {
+        let mut payload = vec![
+            0x17, // keyframe (1) + AVC (7)
+            0x00, // AVC sequence header
+            0x00, 0x00, 0x00, // composition time
+            0x01, // configurationVersion
+            0x42, 0xC0, 0x1F, // profile/compat/level
+            0xFF, // lengthSizeMinusOne = 3 (4-byte NAL length)
+            0xE1, // numOfSequenceParameterSets = 1
+        ];
+        payload.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+        payload.extend_from_slice(sps);
+        payload.push(0x01); // numOfPictureParameterSets = 1
+        payload.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+        payload.extend_from_slice(pps);
+        make_flv_tag(9, &payload)
+    }
+
+    fn make_avc_nalu_tag(keyframe: bool, nalus: &[&[u8]]) -> Vec<u8> {
+        let mut payload = vec![
+            if keyframe { 0x17 } else { 0x27 },
+            0x01, // AVC NALU
+            0x00,
+            0x00,
+            0x00,
+        ];
+        for nalu in nalus {
+            payload.extend_from_slice(&(nalu.len() as u32).to_be_bytes());
+            payload.extend_from_slice(nalu);
+        }
+        make_flv_tag(9, &payload)
+    }
+
+    #[tokio::test]
+    async fn flv_h264_reader_emits_immediately_without_next_tag_and_injects_sps_pps_on_idr() {
+        let sps = [0x67, 0x42, 0xC0, 0x1F];
+        let pps = [0x68, 0xCE, 0x3C, 0x80];
+        let idr1 = [0x65, 0x88, 0x84, 0x21];
+        let p1 = [0x41, 0x9A, 0x22, 0x33];
+        let idr2 = [0x65, 0x88, 0xFF, 0x01];
+
+        let (mut flv_tx, flv_rx) = tokio::io::duplex(8192);
+        let (mut media_tx, mut media_rx) = tokio::io::duplex(8192);
+
+        let server = tokio::spawn(async move {
+            serve_flv_h264_stream(flv_rx, &mut media_tx, 1280, 720)
+                .await
+                .unwrap()
+        });
+
+        // Write header + onMetaData (skipped) + AVC sequence header + ONLY 1 IDR tag, keeping
+        // the pipe open (NO subsequent tag and NO EOF). Frame 1 must arrive immediately (0-lookahead).
+        flv_tx.write_all(&make_flv_header()).await.unwrap();
+        flv_tx
+            .write_all(&make_flv_tag(18, b"metadata"))
+            .await
+            .unwrap();
+        flv_tx
+            .write_all(&make_avc_seq_header_tag(&sps, &pps))
+            .await
+            .unwrap();
+        flv_tx
+            .write_all(&make_avc_nalu_tag(true, &[&idr1]))
+            .await
+            .unwrap();
+        flv_tx.flush().await.unwrap();
+
+        let f1 = tokio::time::timeout(Duration::from_secs(2), read_media_au_frame(&mut media_rx))
+            .await
+            .expect("first FLV frame must emit immediately without waiting for frame N+1")
+            .unwrap()
+            .unwrap();
+        assert_eq!((f1.width, f1.height), (1280, 720));
+        let mut expected_idr1 = Vec::new();
+        expected_idr1.extend_from_slice(&[0, 0, 0, 1]);
+        expected_idr1.extend_from_slice(&sps);
+        expected_idr1.extend_from_slice(&[0, 0, 0, 1]);
+        expected_idr1.extend_from_slice(&pps);
+        expected_idr1.extend_from_slice(&[0, 0, 0, 1]);
+        expected_idr1.extend_from_slice(&idr1);
+        assert_eq!(f1.annex_b, expected_idr1);
+
+        // Delta frame must NOT duplicate SPS/PPS and must also emit immediately.
+        flv_tx
+            .write_all(&make_avc_nalu_tag(false, &[&p1]))
+            .await
+            .unwrap();
+        flv_tx.flush().await.unwrap();
+
+        let f2 = tokio::time::timeout(Duration::from_secs(2), read_media_au_frame(&mut media_rx))
+            .await
+            .expect("delta FLV frame must emit immediately without waiting for frame N+1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(f2.annex_b, vec![0, 0, 0, 1, 0x41, 0x9A, 0x22, 0x33]);
+
+        // Periodic IDR (e.g. -g 60) lacking in-band SPS/PPS must have cached [SPS][PPS] prepended.
+        flv_tx
+            .write_all(&make_avc_nalu_tag(true, &[&idr2]))
+            .await
+            .unwrap();
+        flv_tx.flush().await.unwrap();
+
+        let f3 = tokio::time::timeout(Duration::from_secs(2), read_media_au_frame(&mut media_rx))
+            .await
+            .expect("periodic IDR must emit immediately")
+            .unwrap()
+            .unwrap();
+        let mut expected_idr2 = Vec::new();
+        expected_idr2.extend_from_slice(&[0, 0, 0, 1]);
+        expected_idr2.extend_from_slice(&sps);
+        expected_idr2.extend_from_slice(&[0, 0, 0, 1]);
+        expected_idr2.extend_from_slice(&pps);
+        expected_idr2.extend_from_slice(&[0, 0, 0, 1]);
+        expected_idr2.extend_from_slice(&idr2);
+        assert_eq!(f3.annex_b, expected_idr2);
+
+        drop(flv_tx);
+        assert!(read_media_au_frame(&mut media_rx).await.unwrap().is_none());
+        assert_eq!(server.await.unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn flv_h264_reader_rejects_tag_exceeding_max_media_au_bytes() {
+        let mut stream = make_flv_header();
+        let oversized = (MAX_MEDIA_AU_BYTES as u32) + 1;
+        stream.push(9); // video tag
+        stream.push(((oversized >> 16) & 0xFF) as u8);
+        stream.push(((oversized >> 8) & 0xFF) as u8);
+        stream.push((oversized & 0xFF) as u8);
+        stream.extend_from_slice(&[0u8; 7]);
+
+        let mut reader = FlvH264AuReader::new(std::io::Cursor::new(stream));
+        let err = reader.next_au().await.unwrap_err();
+        assert!(
+            err.to_string().contains("MAX_MEDIA_AU_BYTES"),
+            "unexpected error: {err}"
+        );
     }
 }
 
