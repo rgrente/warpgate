@@ -200,6 +200,30 @@ impl<M: Sheddable + From<SessionPhase>> Outbox<M> {
         (true, dropped_now)
     }
 
+    /// Attempts to queue a message without evicting any existing queued message.
+    ///
+    /// Non-droppable messages always succeed. Droppable messages succeed only when both
+    /// `queued_droppable < shed_cap` and `queued_droppable_bytes + msg_bytes <= shed_byte_cap`
+    /// (if configured); otherwise returns `false` without mutating the queue or drop counters.
+    fn try_enqueue_without_eviction(&mut self, msg: M) -> bool {
+        if !msg.is_droppable() {
+            self.buffer.push_back(msg);
+            return true;
+        }
+        let msg_bytes = msg.droppable_bytes();
+        if self.queued_droppable >= self.shed_cap
+            || self
+                .shed_byte_cap
+                .is_some_and(|cap| self.queued_droppable_bytes.saturating_add(msg_bytes) > cap)
+        {
+            return false;
+        }
+        self.queued_droppable = self.queued_droppable.saturating_add(1);
+        self.queued_droppable_bytes = self.queued_droppable_bytes.saturating_add(msg_bytes);
+        self.buffer.push_back(msg);
+        true
+    }
+
     fn transition(&mut self, phase: SessionPhase) {
         self.phase = phase.clone();
         self.phase_queued = true;
@@ -318,6 +342,18 @@ impl<M: Sheddable + From<SessionPhase>> WebSession<M> {
             self.output_notify.notify_waiters();
         }
         dropped
+    }
+
+    /// Attempts to queue an outbound message without evicting any existing queued message.
+    ///
+    /// Returns `true` if the message was enqueued and waiters were notified, or `false` if the
+    /// outbox is currently at its droppable frame/byte capacity (leaving existing frames untouched).
+    pub async fn try_push_without_eviction(&self, msg: M) -> bool {
+        let enqueued = self.outbox.lock().await.try_enqueue_without_eviction(msg);
+        if enqueued {
+            self.output_notify.notify_waiters();
+        }
+        enqueued
     }
 
     /// Returns the current droppable queue occupancy and cumulative drop count.
@@ -1038,6 +1074,43 @@ mod tests {
                 SizedMessage::Phase(SessionPhase::Connected),
                 SizedMessage::Frame { id: 2, bytes: 40 },
                 SizedMessage::Frame { id: 3, bytes: 50 },
+            ]
+        );
+    }
+
+    #[test]
+    fn outbox_try_enqueue_without_eviction_preserves_existing_frames_when_full() {
+        let mut outbox = Outbox::<SizedMessage>::new(4, 2, Some(100));
+        assert!(outbox.try_enqueue_without_eviction(SizedMessage::Frame { id: 1, bytes: 40 }));
+        assert!(outbox.try_enqueue_without_eviction(SizedMessage::Frame { id: 2, bytes: 40 }));
+        // Count cap reached -> rejected without evicting id=1 or incrementing dropped_droppable.
+        assert!(!outbox.try_enqueue_without_eviction(SizedMessage::Frame { id: 3, bytes: 0 }));
+        assert_eq!(
+            outbox.stats(),
+            OutboxStats {
+                queued_droppable: 2,
+                queued_droppable_bytes: 80,
+                dropped_droppable: 0,
+            }
+        );
+
+        // Byte cap reached with count capacity remaining -> rejected without eviction.
+        let mut byte_capped = Outbox::<SizedMessage>::new(4, 4, Some(50));
+        assert!(byte_capped.try_enqueue_without_eviction(SizedMessage::Frame { id: 1, bytes: 40 }));
+        assert!(!byte_capped.try_enqueue_without_eviction(SizedMessage::Frame { id: 2, bytes: 20 }));
+        assert_eq!(
+            byte_capped.drain(),
+            vec![SizedMessage::Frame { id: 1, bytes: 40 }]
+        );
+
+        // Non-droppable structural messages still succeed even when droppable cap is full.
+        assert!(outbox.try_enqueue_without_eviction(SizedMessage::Phase(SessionPhase::Connected)));
+        assert_eq!(
+            outbox.drain(),
+            vec![
+                SizedMessage::Frame { id: 1, bytes: 40 },
+                SizedMessage::Frame { id: 2, bytes: 40 },
+                SizedMessage::Phase(SessionPhase::Connected),
             ]
         );
     }

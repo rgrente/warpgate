@@ -14,6 +14,10 @@ pub const MIN_VIEWPORT_HEIGHT: u16 = 240;
 pub const DEFAULT_MAX_BUFFERED_FRAMES: usize = 8;
 /// Default maximum buffered droppable frame payload bytes per RBI session (4 MiB).
 pub const DEFAULT_MAX_BUFFERED_FRAME_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum number of H.264 Access Units retained in [`InitialGopCache`] before viewer activation.
+pub const MAX_CACHED_GOP_FRAMES: usize = 64;
+/// Maximum cumulative Annex-B bytes retained in [`InitialGopCache`] before viewer activation (2 MiB).
+pub const MAX_CACHED_GOP_BYTES: usize = 2 * 1024 * 1024;
 
 /// Default initial screencast quality (1-100).
 pub const DEFAULT_INITIAL_QUALITY: u8 = 75;
@@ -450,6 +454,121 @@ impl GopShedder {
     }
 }
 
+/// Single H.264 Access Unit retained in [`InitialGopCache`] pending viewer WRBI v2 activation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedGopFrame {
+    pub width: u16,
+    pub height: u16,
+    pub timestamp_ms: u32,
+    pub annex_b: Vec<u8>,
+    pub is_keyframe: bool,
+}
+
+/// Bounded ring-style cache holding the most recent keyframe-led H.264 GOP while
+/// `!viewer_h264_active` (for example when `RemoteBrowserRecorder` opened `vsock:3130`
+/// prior to `MediaCapabilities { h264_webcodecs: true }`).
+///
+/// Invariant: whenever `frames` is non-empty, `frames[0].is_keyframe == true`,
+/// `frames.len() <= max_frames`, and `total_bytes <= max_bytes`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitialGopCache {
+    frames: Vec<CachedGopFrame>,
+    total_bytes: usize,
+    max_frames: usize,
+    max_bytes: usize,
+}
+
+impl Default for InitialGopCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InitialGopCache {
+    pub const fn new() -> Self {
+        Self::with_limits(MAX_CACHED_GOP_FRAMES, MAX_CACHED_GOP_BYTES)
+    }
+
+    pub const fn with_limits(max_frames: usize, max_bytes: usize) -> Self {
+        Self {
+            frames: Vec::new(),
+            total_bytes: 0,
+            max_frames,
+            max_bytes,
+        }
+    }
+
+    /// Updates the cache with a newly arrived H.264 Access Unit.
+    ///
+    /// - A keyframe (`is_keyframe == true`) resets the cache and becomes the new leading frame if
+    ///   it fits within `max_frames > 0` and `max_bytes`; otherwise the cache is cleared.
+    /// - A delta frame (`is_keyframe == false`) is appended only if the cache already starts with
+    ///   a valid keyframe and both frame-count and byte caps remain satisfied; otherwise the cache
+    ///   is invalidated (`clear()`) until the next keyframe arrives.
+    pub fn push(&mut self, frame: CachedGopFrame) {
+        let bytes = frame.annex_b.len();
+        if frame.is_keyframe {
+            self.clear();
+            if self.max_frames > 0 && bytes <= self.max_bytes {
+                self.total_bytes = bytes;
+                self.frames.push(frame);
+            }
+            return;
+        }
+
+        if self.frames.is_empty() {
+            return;
+        }
+
+        if self.frames.len() < self.max_frames
+            && self.total_bytes.saturating_add(bytes) <= self.max_bytes
+        {
+            self.total_bytes = self.total_bytes.saturating_add(bytes);
+            self.frames.push(frame);
+        } else {
+            self.clear();
+        }
+    }
+
+    /// Returns `true` if the cache holds a valid keyframe-led sequence that fits entirely within
+    /// the given session outbox frame-count and byte budgets (ensuring replay cannot evict the
+    /// leading IDR keyframe).
+    pub const fn can_replay_within(
+        &self,
+        max_buffered_frames: usize,
+        max_buffered_bytes: usize,
+    ) -> bool {
+        !self.frames.is_empty()
+            && self.frames.len() <= max_buffered_frames
+            && self.total_bytes <= max_buffered_bytes
+    }
+
+    /// Drains all cached Access Units in presentation order and resets retained memory to `0`.
+    pub fn drain(&mut self) -> Vec<CachedGopFrame> {
+        self.total_bytes = 0;
+        std::mem::take(&mut self.frames)
+    }
+
+    /// Clears all cached Access Units and frees retained payload memory.
+    pub fn clear(&mut self) {
+        self.frames.clear();
+        self.frames.shrink_to_fit();
+        self.total_bytes = 0;
+    }
+
+    pub const fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub const fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    pub const fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use warpgate_common::RemoteBrowserViewport;
@@ -552,5 +671,67 @@ mod tests {
         assert!(!shedder.should_forward(false));
         assert!(shedder.should_forward(true));
         assert!(!shedder.awaiting_keyframe());
+    }
+
+    fn make_cached_frame(is_keyframe: bool, bytes: usize, ts: u32) -> CachedGopFrame {
+        CachedGopFrame {
+            width: 1280,
+            height: 720,
+            timestamp_ms: ts,
+            annex_b: vec![if is_keyframe { 0x65 } else { 0x41 }; bytes],
+            is_keyframe,
+        }
+    }
+
+    #[test]
+    fn initial_gop_cache_requires_leading_keyframe_and_enforces_caps() {
+        let mut cache = InitialGopCache::with_limits(3, 100);
+        assert!(cache.is_empty());
+        assert!(!cache.can_replay_within(8, 1024));
+
+        // Deltas before any keyframe are ignored.
+        cache.push(make_cached_frame(false, 20, 1));
+        assert!(cache.is_empty());
+
+        // Keyframe starts GOP; deltas append while within frame & byte limits.
+        cache.push(make_cached_frame(true, 40, 2));
+        cache.push(make_cached_frame(false, 30, 3));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.total_bytes(), 70);
+        assert!(cache.can_replay_within(2, 70));
+        assert!(!cache.can_replay_within(1, 70));
+        assert!(!cache.can_replay_within(2, 69));
+
+        // Exceeding byte cap invalidates cache cleanly until next keyframe.
+        cache.push(make_cached_frame(false, 31, 4));
+        assert!(cache.is_empty());
+        assert_eq!(cache.total_bytes(), 0);
+
+        // Subsequent delta stays ignored until next keyframe.
+        cache.push(make_cached_frame(false, 10, 5));
+        assert!(cache.is_empty());
+
+        // Oversized keyframe clears cache without storing.
+        cache.push(make_cached_frame(true, 101, 6));
+        assert!(cache.is_empty());
+
+        // Valid keyframe + deltas up to frame cap, then overflow clears.
+        cache.push(make_cached_frame(true, 10, 7));
+        cache.push(make_cached_frame(false, 10, 8));
+        cache.push(make_cached_frame(false, 10, 9));
+        assert_eq!(cache.len(), 3);
+        cache.push(make_cached_frame(false, 10, 10));
+        assert!(cache.is_empty());
+
+        // New keyframe resets previous GOP and drain empties memory.
+        cache.push(make_cached_frame(true, 20, 11));
+        cache.push(make_cached_frame(false, 15, 12));
+        cache.push(make_cached_frame(true, 25, 13));
+        let drained = cache.drain();
+        assert!(cache.is_empty());
+        assert_eq!(cache.total_bytes(), 0);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].timestamp_ms, 13);
+        assert!(drained[0].is_keyframe);
     }
 }

@@ -59,8 +59,8 @@ use crate::file_transfer::{DEFAULT_SAS_ROOT_DIR, SessionFileSas, sweep_orphan_sa
 use crate::icap::{IcapScanner, Rfc3507IcapClient};
 use crate::ip_filter::merge_host_management_ips;
 use crate::media::{
-    AdaptiveMediaConfig, AdaptiveMediaController, DEFAULT_MAX_BUFFERED_FRAME_BYTES,
-    DEFAULT_MAX_BUFFERED_FRAMES, GopShedder, clamp_viewport,
+    AdaptiveMediaConfig, AdaptiveMediaController, CachedGopFrame, DEFAULT_MAX_BUFFERED_FRAME_BYTES,
+    DEFAULT_MAX_BUFFERED_FRAMES, GopShedder, InitialGopCache, clamp_viewport,
 };
 use crate::origin::NormalizedOrigin;
 use crate::policy::{EgressPolicy, PolicyEventSink, ResolvedEgressAuth, SessionMetadata};
@@ -109,6 +109,105 @@ pub const TARGET_POLL_INTERVAL: Duration = TARGET_POLL_BACKOFF_SCHEDULE[0];
 pub const TARGET_POLL_MAX_ATTEMPTS: usize = 81;
 /// Interval between periodic steady-state media summary logs for active sessions.
 const MEDIA_STATS_LOG_INTERVAL: Duration = Duration::from_secs(30);
+/// Grace delay before starting fallback WRBI v1 `Page.startScreencast` when WRBI v2 H.264
+/// transport is available, allowing WebCodecs clients to activate H.264 at `t = 0` without
+/// ever starting or tearing down CDP JPEG screencasting.
+const SCREENCAST_FALLBACK_GRACE: Duration = Duration::from_millis(400);
+/// Maximum number of queued client input messages drained and coalesced per `input_rx` wake.
+const MAX_INPUT_COALESCE_BATCH: usize = 64;
+/// Maximum number of H.264 AU inter-arrival samples retained per `MEDIA_STATS_LOG_INTERVAL` window.
+const MAX_AU_DT_SAMPLES: usize = 2048;
+
+/// Coalesces consecutive `MouseMove` events (keeping the latest `(x, y, modifiers)`) and
+/// consecutive `Wheel` events with identical `modifiers` (summing `(delta_x, delta_y)` at the
+/// latest `(x, y)`), while treating all other messages as strict ordering barriers.
+pub fn coalesce_input_batch(batch: Vec<RbiClientMessage>) -> Vec<RbiClientMessage> {
+    let mut out = Vec::with_capacity(batch.len());
+    for msg in batch {
+        match msg {
+            RbiClientMessage::MouseMove { x, y, modifiers } => {
+                if let Some(RbiClientMessage::MouseMove {
+                    x: prev_x,
+                    y: prev_y,
+                    modifiers: prev_mod,
+                }) = out.last_mut()
+                {
+                    *prev_x = x;
+                    *prev_y = y;
+                    *prev_mod = modifiers;
+                } else {
+                    out.push(RbiClientMessage::MouseMove { x, y, modifiers });
+                }
+            }
+            RbiClientMessage::Wheel {
+                x,
+                y,
+                delta_x,
+                delta_y,
+                modifiers,
+            } => {
+                if let Some(RbiClientMessage::Wheel {
+                    x: prev_x,
+                    y: prev_y,
+                    delta_x: prev_dx,
+                    delta_y: prev_dy,
+                    modifiers: prev_mod,
+                }) = out.last_mut()
+                    && *prev_mod == modifiers
+                {
+                    *prev_x = x;
+                    *prev_y = y;
+                    *prev_dx += delta_x;
+                    *prev_dy += delta_y;
+                } else {
+                    out.push(RbiClientMessage::Wheel {
+                        x,
+                        y,
+                        delta_x,
+                        delta_y,
+                        modifiers,
+                    });
+                }
+            }
+            other => {
+                out.push(other);
+            }
+        }
+    }
+    out
+}
+
+/// Bounded per-window sampler for H.264 Access Unit inter-arrival intervals (`ms`).
+#[derive(Debug, Default)]
+struct AuInterArrivalStats {
+    last_au_at: Option<Instant>,
+    deltas_ms: Vec<u64>,
+}
+
+impl AuInterArrivalStats {
+    fn record(&mut self, now: Instant) {
+        if let Some(prev) = self.last_au_at
+            && self.deltas_ms.len() < MAX_AU_DT_SAMPLES
+        {
+            self.deltas_ms
+                .push(duration_ms(now.saturating_duration_since(prev)));
+        }
+        self.last_au_at = Some(now);
+    }
+
+    fn take_quantiles(&mut self) -> (u64, u64, u64) {
+        if self.deltas_ms.is_empty() {
+            return (0, 0, 0);
+        }
+        self.deltas_ms.sort_unstable();
+        let n = self.deltas_ms.len();
+        let p50 = self.deltas_ms.get((n - 1) / 2).copied().unwrap_or(0);
+        let p95 = self.deltas_ms.get(((n - 1) * 95) / 100).copied().unwrap_or(0);
+        let max = self.deltas_ms.last().copied().unwrap_or(0);
+        self.deltas_ms.clear();
+        (p50, p95, max)
+    }
+}
 
 /// Returns the bounded backoff delay before the next fallback `Target.getTargets` poll
 /// (`attempt` is 0-indexed: `50ms`, `100ms`, `150ms`, `250ms`, capped at `250ms`).
@@ -1536,6 +1635,7 @@ async fn drive_admitted_session(
     let mut first_frame_ms: Option<u64> = None;
 
     let mut remote_media_rx = sandbox.media_rx.take();
+    let h264_transport_available = sandbox.media_uds_path.is_some() || remote_media_rx.is_some();
 
     let run_result: Result<(), RbiError> = async {
         let egress_policy = EgressPolicy::from_target_options(&options, metadata.clone())?
@@ -1545,6 +1645,7 @@ async fn drive_admitted_session(
 
         let mut current_viewport = initial_viewport;
         let mut page_navigated = false;
+        let mut screencast_started = false;
 
         if driver.primary_page_session_id().await.is_some() {
             let attach_ms = duration_ms(attach_started.elapsed());
@@ -1559,7 +1660,10 @@ async fn drive_admitted_session(
                 .set_viewport(current_viewport.0, current_viewport.1)
                 .await?;
             driver.navigate(&options.url).await?;
-            driver.start_screencast(media.current_params()).await?;
+            if !h264_transport_available {
+                driver.start_screencast(media.current_params()).await?;
+                screencast_started = true;
+            }
             page_navigated = true;
         }
 
@@ -1582,6 +1686,10 @@ async fn drive_admitted_session(
         tokio::pin!(target_poll_sleep);
         let mut target_poll_armed = !page_navigated;
         let mut target_poll_attempts: usize = 0;
+        let screencast_grace_sleep = tokio::time::sleep(SCREENCAST_FALLBACK_GRACE);
+        tokio::pin!(screencast_grace_sleep);
+        let mut screencast_grace_armed =
+            page_navigated && h264_transport_available && !screencast_started;
         let mut media_stats_interval = tokio::time::interval_at(
             tokio::time::Instant::now() + MEDIA_STATS_LOG_INTERVAL,
             MEDIA_STATS_LOG_INTERVAL,
@@ -1613,10 +1721,15 @@ async fn drive_admitted_session(
             }
         }
         let mut client_h264_webcodecs = false;
+        let mut client_h264_disabled = false;
         let mut viewer_h264_active = false;
         let mut recorder_h264_active = false;
         let mut pointer_buttons_mask: u8 = 0;
         let mut gop_shedder = GopShedder::new();
+        let mut initial_gop_cache = InitialGopCache::new();
+        let mut au_dt_stats = AuInterArrivalStats::default();
+        let mut last_sent_cursor: Option<String> = None;
+        let mut pending_cursor: Option<String> = None;
         let mut media_rx: Option<mpsc::Receiver<GuestMediaAuFrame>> = None;
         let mut media_reader_task = AbortOnDrop(None);
 
@@ -1635,6 +1748,21 @@ async fn drive_admitted_session(
         }
 
         loop {
+            if let Some(cursor) = pending_cursor.take()
+                && last_sent_cursor.as_deref() != Some(cursor.as_str())
+            {
+                if session
+                    .try_push_without_eviction(RbiServerMessage::CursorChanged {
+                        cursor: cursor.clone(),
+                    })
+                    .await
+                {
+                    last_sent_cursor = Some(cursor);
+                } else {
+                    pending_cursor = Some(cursor);
+                }
+            }
+
             tokio::select! {
                 biased;
 
@@ -1651,6 +1779,17 @@ async fn drive_admitted_session(
                             })
                             .await;
                         last_nav_pushed_at = Some(tokio::time::Instant::now());
+                    }
+                }
+
+                () = &mut screencast_grace_sleep, if screencast_grace_armed => {
+                    screencast_grace_armed = false;
+                    if !viewer_h264_active
+                        && !screencast_started
+                        && driver.primary_page_session_id().await.is_some()
+                    {
+                        driver.start_screencast(media.current_params()).await?;
+                        screencast_started = true;
                     }
                 }
 
@@ -1681,6 +1820,7 @@ async fn drive_admitted_session(
                 _ = media_stats_interval.tick() => {
                     let stats = media.stats();
                     let params = media.current_params();
+                    let (au_dt_p50_ms, au_dt_p95_ms, au_dt_max_ms) = au_dt_stats.take_quantiles();
                     info!(
                         session_id = %target_session_id,
                         frames_sent = stats.frames_sent,
@@ -1688,6 +1828,9 @@ async fn drive_admitted_session(
                         outbox_drops = stats.outbox_drops,
                         h264_active = viewer_h264_active,
                         gop_shed_frames = gop_shedder.shed_frames(),
+                        au_dt_p50_ms,
+                        au_dt_p95_ms,
+                        au_dt_max_ms,
                         quality = params.quality,
                         every_nth_frame = params.every_nth_frame,
                         "RBI steady-state media stats"
@@ -1695,151 +1838,229 @@ async fn drive_admitted_session(
                 }
 
                 maybe_input = input_rx.recv() => {
-                    let Some(input) = maybe_input else {
+                    let Some(first_input) = maybe_input else {
                         break;
                     };
-                    match input {
-                        RbiClientMessage::MediaCapabilities { h264_webcodecs } => {
-                            client_h264_webcodecs = h264_webcodecs;
-                            if h264_webcodecs {
-                                if media_rx.is_none() {
-                                    if let Some(rx) = remote_media_rx.take() {
-                                        media_rx = Some(rx);
-                                    } else if let Some(media_path) = sandbox.media_uds_path.clone() {
-                                        let (tx, rx) = mpsc::channel::<GuestMediaAuFrame>(16);
-                                        let task = spawn_guest_media_reader(media_path, tx);
-                                        media_rx = Some(rx);
-                                        media_reader_task.set(task);
-                                    }
-                                }
-                            } else {
-                                if recorder.is_none() {
-                                    media_reader_task.abort();
-                                    media_rx = None;
-                                }
-                                if viewer_h264_active {
-                                    viewer_h264_active = false;
-                                    if driver.primary_page_session_id().await.is_some() {
-                                        driver.start_screencast(media.current_params()).await?;
-                                    }
-                                }
-                            }
+                    let mut raw_batch = Vec::with_capacity(MAX_INPUT_COALESCE_BATCH);
+                    raw_batch.push(first_input);
+                    while raw_batch.len() < MAX_INPUT_COALESCE_BATCH {
+                        match input_rx.try_recv() {
+                            Ok(next) => raw_batch.push(next),
+                            Err(_) => break,
                         }
-                        RbiClientMessage::RequestKeyframe => {
-                            gop_shedder.request_keyframe();
-                        }
-                        RbiClientMessage::CancelFileChooser { request_id } => {
-                            if let Some(ft) = &file_transfer_handle {
-                                ft.cancel_file_chooser(request_id).await;
-                            }
-                        }
-                        RbiClientMessage::DismissDownload { transfer_id } => {
-                            if let Some(ft) = &file_transfer_handle {
-                                let _ = ft.dismiss_download(transfer_id).await;
-                            }
-                        }
-                        RbiClientMessage::Navigate { url } => {
-                            match validate_navigation_url(&url, &egress_policy) {
-                                Ok(validated_url) => {
-                                    if driver.primary_page_session_id().await.is_some() {
-                                        driver.navigate(&validated_url).await?;
-                                    }
-                                }
-                                Err((reason, audit_host)) => {
-                                    emit_egress_blocked(&metadata, &audit_host, reason);
-                                    if let Some(rec) = &recorder {
-                                        rec.record_policy_event(
-                                            "egress_blocked",
-                                            &format!(
-                                                "{} ({})",
-                                                sanitize_destination_host(&audit_host),
-                                                reason.as_str()
-                                            ),
-                                        );
-                                    }
-                                    session
-                                        .push(RbiServerMessage::Error {
-                                            message: "Navigation blocked: origin not allowed by target policy"
-                                                .to_owned(),
-                                        })
-                                        .await;
-                                }
-                            }
-                        }
-                        other => {
-                            if let Some(rec) = &recorder {
-                                match &other {
-                                    RbiClientMessage::MouseButton {
-                                        x,
-                                        y,
-                                        button,
-                                        pressed,
-                                        ..
-                                    } => {
-                                        let bit = mouse_button_bit(*button);
-                                        if *pressed {
-                                            pointer_buttons_mask |= bit;
-                                        } else {
-                                            pointer_buttons_mask &= !bit;
-                                        }
-                                        rec.record_pointer_input(
-                                            coord_to_u16(*x),
-                                            coord_to_u16(*y),
-                                            pointer_buttons_mask,
-                                            *pressed,
-                                        );
-                                    }
-                                    RbiClientMessage::Key { event_type, .. } => {
-                                        if matches!(
-                                            event_type,
-                                            KeyEventType::KeyDown | KeyEventType::RawKeyDown
-                                        ) {
-                                            rec.record_input_tick();
+                    }
+                    for input in coalesce_input_batch(raw_batch) {
+                        match input {
+                            RbiClientMessage::MediaCapabilities { h264_webcodecs } => {
+                                client_h264_webcodecs = h264_webcodecs;
+                                if h264_webcodecs {
+                                    client_h264_disabled = false;
+                                    if media_rx.is_none() {
+                                        if let Some(rx) = remote_media_rx.take() {
+                                            media_rx = Some(rx);
+                                        } else if let Some(media_path) = sandbox.media_uds_path.clone() {
+                                            let (tx, rx) = mpsc::channel::<GuestMediaAuFrame>(16);
+                                            let task = spawn_guest_media_reader(media_path, tx);
+                                            media_rx = Some(rx);
+                                            media_reader_task.set(task);
                                         }
                                     }
-                                    RbiClientMessage::Wheel { .. } => {
-                                        rec.record_input_tick();
-                                    }
-                                    // ClipboardPaste plaintext is strictly never recorded.
-                                    _ => {}
-                                }
-                            }
-                            match driver
-                                .dispatch_input(
-                                    &other,
-                                    &options.transfer_policy,
-                                    &options.session_limits,
-                                    &metadata,
-                                )
-                                .await?
-                            {
-                                InputDispatchOutcome::Resized { width, height } => {
-                                    current_viewport = (width, height);
-                                    if let Some(rec) = &recorder {
-                                        rec.record_resize(width, height);
-                                    }
-                                    let new_params = media.set_viewport(width, height);
+                                    let max_buffered_frames = config.max_buffered_frames.max(1);
+                                    let max_buffered_frame_bytes =
+                                        config.max_buffered_frame_bytes.max(1);
                                     if !viewer_h264_active
+                                        && initial_gop_cache.can_replay_within(
+                                            max_buffered_frames,
+                                            max_buffered_frame_bytes,
+                                        )
+                                    {
+                                        let cached_frames = initial_gop_cache.drain();
+                                        let replayed_count = cached_frames.len();
+                                        viewer_h264_active = true;
+                                        gop_shedder = GopShedder::new();
+                                        screencast_grace_armed = false;
+                                        if screencast_started {
+                                            let _ = driver.stop_screencast().await;
+                                            screencast_started = false;
+                                        }
+                                        info!(
+                                            session_id = %target_session_id,
+                                            replayed_frames = replayed_count,
+                                            "Activated WRBI v2 H.264 media transport via InitialGopCache replay"
+                                        );
+                                        for cached in cached_frames {
+                                            let frame_bytes = cached.annex_b.len();
+                                            let seq = media.next_seq();
+                                            let frame = RbiServerMessage::H264Frame {
+                                                data: cached.annex_b,
+                                                width: cached.width,
+                                                height: cached.height,
+                                                seq,
+                                                timestamp_ms: cached.timestamp_ms,
+                                                is_keyframe: cached.is_keyframe,
+                                            };
+                                            let oversized = frame_bytes > max_buffered_frame_bytes;
+                                            let dropped_delta = session.push_frame(frame).await;
+                                            gop_shedder.on_outbox_push(
+                                                cached.is_keyframe,
+                                                dropped_delta,
+                                                oversized,
+                                            );
+                                            if first_frame_ms.is_none() {
+                                                let ttff_ms = duration_ms(started_at.elapsed());
+                                                first_frame_ms = Some(ttff_ms);
+                                                info!(
+                                                    session_id = %target_session_id,
+                                                    spawn_ms = launch_timings.spawn_ms,
+                                                    handshake_ms = launch_timings.handshake_ms,
+                                                    target_attach_ms = target_attach_ms.unwrap_or(0),
+                                                    first_frame_ms = ttff_ms,
+                                                    transport = "wrbi_v2_h264",
+                                                    "RBI first frame delivered"
+                                                );
+                                            }
+                                            let _ = media
+                                                .record_frame_delivery(frame_bytes, dropped_delta);
+                                        }
+                                        initial_gop_cache.clear();
+                                    }
+                                } else {
+                                    client_h264_disabled = true;
+                                    screencast_grace_armed = false;
+                                    if recorder.is_none() {
+                                        media_reader_task.abort();
+                                        media_rx = None;
+                                        initial_gop_cache.clear();
+                                    }
+                                    if viewer_h264_active {
+                                        viewer_h264_active = false;
+                                    }
+                                    if !screencast_started
                                         && driver.primary_page_session_id().await.is_some()
                                     {
-                                        driver.start_screencast(new_params).await?;
+                                        driver.start_screencast(media.current_params()).await?;
+                                        screencast_started = true;
                                     }
-                                    session
-                                        .push(RbiServerMessage::ResizeAck { width, height })
-                                        .await;
                                 }
-                                InputDispatchOutcome::TransferBlocked(channel) => {
-                                    if let Some(rec) = &recorder {
-                                        rec.record_policy_event(
-                                            "transfer_blocked",
-                                            channel.as_str(),
-                                        );
+                            }
+                            RbiClientMessage::RequestKeyframe => {
+                                gop_shedder.request_keyframe();
+                            }
+                            RbiClientMessage::CancelFileChooser { request_id } => {
+                                if let Some(ft) = &file_transfer_handle {
+                                    ft.cancel_file_chooser(request_id).await;
+                                }
+                            }
+                            RbiClientMessage::DismissDownload { transfer_id } => {
+                                if let Some(ft) = &file_transfer_handle {
+                                    let _ = ft.dismiss_download(transfer_id).await;
+                                }
+                            }
+                            RbiClientMessage::Navigate { url } => {
+                                match validate_navigation_url(&url, &egress_policy) {
+                                    Ok(validated_url) => {
+                                        if driver.primary_page_session_id().await.is_some() {
+                                            driver.navigate(&validated_url).await?;
+                                        }
                                     }
-                                    session
-                                        .push(RbiServerMessage::TransferBlocked { channel })
-                                        .await;
+                                    Err((reason, audit_host)) => {
+                                        emit_egress_blocked(&metadata, &audit_host, reason);
+                                        if let Some(rec) = &recorder {
+                                            rec.record_policy_event(
+                                                "egress_blocked",
+                                                &format!(
+                                                    "{} ({})",
+                                                    sanitize_destination_host(&audit_host),
+                                                    reason.as_str()
+                                                ),
+                                            );
+                                        }
+                                        session
+                                            .push(RbiServerMessage::Error {
+                                                message: "Navigation blocked: origin not allowed by target policy"
+                                                    .to_owned(),
+                                            })
+                                            .await;
+                                    }
                                 }
-                                InputDispatchOutcome::Dispatched | InputDispatchOutcome::Ignored => {}
+                            }
+                            other => {
+                                if let Some(rec) = &recorder {
+                                    match &other {
+                                        RbiClientMessage::MouseButton {
+                                            x,
+                                            y,
+                                            button,
+                                            pressed,
+                                            ..
+                                        } => {
+                                            let bit = mouse_button_bit(*button);
+                                            if *pressed {
+                                                pointer_buttons_mask |= bit;
+                                            } else {
+                                                pointer_buttons_mask &= !bit;
+                                            }
+                                            rec.record_pointer_input(
+                                                coord_to_u16(*x),
+                                                coord_to_u16(*y),
+                                                pointer_buttons_mask,
+                                                *pressed,
+                                            );
+                                        }
+                                        RbiClientMessage::Key { event_type, .. } => {
+                                            if matches!(
+                                                event_type,
+                                                KeyEventType::KeyDown | KeyEventType::RawKeyDown
+                                            ) {
+                                                rec.record_input_tick();
+                                            }
+                                        }
+                                        RbiClientMessage::Wheel { .. } => {
+                                            rec.record_input_tick();
+                                        }
+                                        // ClipboardPaste plaintext is strictly never recorded.
+                                        _ => {}
+                                    }
+                                }
+                                match driver
+                                    .dispatch_input(
+                                        &other,
+                                        &options.transfer_policy,
+                                        &options.session_limits,
+                                        &metadata,
+                                    )
+                                    .await?
+                                {
+                                    InputDispatchOutcome::Resized { width, height } => {
+                                        current_viewport = (width, height);
+                                        if let Some(rec) = &recorder {
+                                            rec.record_resize(width, height);
+                                        }
+                                        let new_params = media.set_viewport(width, height);
+                                        if !viewer_h264_active
+                                            && screencast_started
+                                            && driver.primary_page_session_id().await.is_some()
+                                        {
+                                            driver.start_screencast(new_params).await?;
+                                        }
+                                        session
+                                            .push(RbiServerMessage::ResizeAck { width, height })
+                                            .await;
+                                    }
+                                    InputDispatchOutcome::TransferBlocked(channel) => {
+                                        if let Some(rec) = &recorder {
+                                            rec.record_policy_event(
+                                                "transfer_blocked",
+                                                channel.as_str(),
+                                            );
+                                        }
+                                        session
+                                            .push(RbiServerMessage::TransferBlocked { channel })
+                                            .await;
+                                    }
+                                    InputDispatchOutcome::Dispatched
+                                    | InputDispatchOutcome::Ignored => {}
+                                }
                             }
                         }
                     }
@@ -1939,11 +2160,18 @@ async fn drive_admitted_session(
                             }
                         }
                         CdpDriverEvent::CursorChanged { cursor } => {
-                            let dropped = session
-                                .push_frame(RbiServerMessage::CursorChanged { cursor })
-                                .await;
-                            if viewer_h264_active && dropped > 0 {
-                                gop_shedder.on_frame_dropped(false);
+                            if last_sent_cursor.as_deref() == Some(cursor.as_str()) {
+                                pending_cursor = None;
+                            } else if session
+                                .try_push_without_eviction(RbiServerMessage::CursorChanged {
+                                    cursor: cursor.clone(),
+                                })
+                                .await
+                            {
+                                last_sent_cursor = Some(cursor);
+                                pending_cursor = None;
+                            } else {
+                                pending_cursor = Some(cursor);
                             }
                         }
                         CdpDriverEvent::ChildTargetAttached { is_primary_page: true, .. } => {
@@ -1965,8 +2193,17 @@ async fn drive_admitted_session(
                                 page_navigated = true;
                                 target_poll_armed = false;
                             }
-                            if !viewer_h264_active {
-                                driver.start_screencast(media.current_params()).await?;
+                            if !viewer_h264_active && !screencast_started {
+                                if !h264_transport_available || client_h264_disabled {
+                                    driver.start_screencast(media.current_params()).await?;
+                                    screencast_started = true;
+                                    screencast_grace_armed = false;
+                                } else if !screencast_grace_armed {
+                                    screencast_grace_sleep
+                                        .as_mut()
+                                        .reset(tokio::time::Instant::now() + SCREENCAST_FALLBACK_GRACE);
+                                    screencast_grace_armed = true;
+                                }
                             }
                         }
                         CdpDriverEvent::ChildTargetAttached { is_primary_page: false, .. } => {}
@@ -2021,6 +2258,7 @@ async fn drive_admitted_session(
                 } => {
                     match maybe_au {
                         Some(au) => {
+                            au_dt_stats.record(Instant::now());
                             let is_keyframe = is_h264_keyframe_au(&au.annex_b);
                             let (w, h) = if au.width > 0 && au.height > 0 {
                                 (au.width, au.height)
@@ -2030,44 +2268,51 @@ async fn drive_admitted_session(
 
                             // Pre-outbox media tap: record every H.264 AU independent of viewer
                             // capabilities or WebSocket outbox backpressure.
-                            let annex_b = if let Some(rec) = &recorder {
+                            if let Some(rec) = &recorder {
                                 if !recorder_h264_active && is_keyframe {
                                     recorder_h264_active = true;
                                 }
                                 if recorder_h264_active {
-                                    if client_h264_webcodecs {
-                                        rec.record_h264_frame(
-                                            Bytes::copy_from_slice(&au.annex_b),
-                                            w,
-                                            h,
-                                            au.timestamp_ms,
-                                        );
-                                        au.annex_b
-                                    } else {
-                                        rec.record_h264_frame(
-                                            Bytes::from(au.annex_b),
-                                            w,
-                                            h,
-                                            au.timestamp_ms,
-                                        );
-                                        continue;
-                                    }
-                                } else {
-                                    au.annex_b
+                                    rec.record_h264_frame(
+                                        Bytes::copy_from_slice(&au.annex_b),
+                                        w,
+                                        h,
+                                        au.timestamp_ms,
+                                    );
                                 }
-                            } else {
-                                au.annex_b
-                            };
+                            }
+
                             if !client_h264_webcodecs {
+                                if !viewer_h264_active {
+                                    initial_gop_cache.push(CachedGopFrame {
+                                        width: w,
+                                        height: h,
+                                        timestamp_ms: au.timestamp_ms,
+                                        annex_b: au.annex_b,
+                                        is_keyframe,
+                                    });
+                                }
                                 continue;
                             }
                             if !viewer_h264_active {
                                 if !is_keyframe {
+                                    initial_gop_cache.push(CachedGopFrame {
+                                        width: w,
+                                        height: h,
+                                        timestamp_ms: au.timestamp_ms,
+                                        annex_b: au.annex_b,
+                                        is_keyframe,
+                                    });
                                     continue;
                                 }
+                                initial_gop_cache.clear();
                                 viewer_h264_active = true;
                                 gop_shedder = GopShedder::new();
-                                let _ = driver.stop_screencast().await;
+                                screencast_grace_armed = false;
+                                if screencast_started {
+                                    let _ = driver.stop_screencast().await;
+                                    screencast_started = false;
+                                }
                                 info!(
                                     session_id = %target_session_id,
                                     width = w,
@@ -2078,6 +2323,7 @@ async fn drive_admitted_session(
                             if !gop_shedder.should_forward(is_keyframe) {
                                 continue;
                             }
+                            let annex_b = au.annex_b;
                             let frame_bytes = annex_b.len();
                             let max_buffered_frames = config.max_buffered_frames.max(1);
                             let max_buffered_frame_bytes = config.max_buffered_frame_bytes.max(1);
@@ -2125,15 +2371,20 @@ async fn drive_admitted_session(
                             media_rx = None;
                             media_reader_task.abort();
                             recorder_h264_active = false;
-                            if viewer_h264_active {
-                                viewer_h264_active = false;
-                                info!(
-                                    session_id = %target_session_id,
-                                    "Guest H.264 media stream closed; falling back to WRBI v1 CDP screencast"
-                                );
-                                if driver.primary_page_session_id().await.is_some() {
-                                    driver.start_screencast(media.current_params()).await?;
-                                }
+                            initial_gop_cache.clear();
+                            let viewer_h264_was_active = viewer_h264_active;
+                            viewer_h264_active = false;
+                            screencast_grace_armed = false;
+                            warn!(
+                                session_id = %target_session_id,
+                                viewer_h264_was_active,
+                                "WRBI v2 guest H.264 media stream closed; falling back to WRBI v1 CDP screencast"
+                            );
+                            if !screencast_started
+                                && driver.primary_page_session_id().await.is_some()
+                            {
+                                driver.start_screencast(media.current_params()).await?;
+                                screencast_started = true;
                             }
                         }
                     }
@@ -2314,6 +2565,126 @@ mod tests {
         assert_eq!(target_poll_delay(3), Duration::from_millis(250));
         assert_eq!(target_poll_delay(4), Duration::from_millis(250));
         assert_eq!(target_poll_delay(100), Duration::from_millis(250));
+    }
+
+    #[test]
+    fn coalesce_input_batch_merges_moves_and_same_modifier_wheels_across_barriers() {
+        let batch = vec![
+            RbiClientMessage::MouseMove {
+                x: 10.0,
+                y: 20.0,
+                modifiers: 0,
+            },
+            RbiClientMessage::MouseMove {
+                x: 30.0,
+                y: 40.0,
+                modifiers: 1,
+            },
+            RbiClientMessage::MouseButton {
+                x: 30.0,
+                y: 40.0,
+                button: MouseButtonKind::Left,
+                pressed: true,
+                click_count: 1,
+                modifiers: 1,
+            },
+            RbiClientMessage::MouseMove {
+                x: 50.0,
+                y: 60.0,
+                modifiers: 1,
+            },
+            RbiClientMessage::Wheel {
+                x: 50.0,
+                y: 60.0,
+                delta_x: 0.0,
+                delta_y: 100.0,
+                modifiers: 0,
+            },
+            RbiClientMessage::Wheel {
+                x: 55.0,
+                y: 65.0,
+                delta_x: -5.0,
+                delta_y: 120.0,
+                modifiers: 0,
+            },
+            RbiClientMessage::Wheel {
+                x: 55.0,
+                y: 65.0,
+                delta_x: 0.0,
+                delta_y: 30.0,
+                modifiers: 2,
+            },
+            RbiClientMessage::RequestKeyframe,
+            RbiClientMessage::Wheel {
+                x: 55.0,
+                y: 65.0,
+                delta_x: 0.0,
+                delta_y: 10.0,
+                modifiers: 2,
+            },
+        ];
+
+        let coalesced = coalesce_input_batch(batch);
+        assert_eq!(
+            coalesced,
+            vec![
+                RbiClientMessage::MouseMove {
+                    x: 30.0,
+                    y: 40.0,
+                    modifiers: 1,
+                },
+                RbiClientMessage::MouseButton {
+                    x: 30.0,
+                    y: 40.0,
+                    button: MouseButtonKind::Left,
+                    pressed: true,
+                    click_count: 1,
+                    modifiers: 1,
+                },
+                RbiClientMessage::MouseMove {
+                    x: 50.0,
+                    y: 60.0,
+                    modifiers: 1,
+                },
+                RbiClientMessage::Wheel {
+                    x: 55.0,
+                    y: 65.0,
+                    delta_x: -5.0,
+                    delta_y: 220.0,
+                    modifiers: 0,
+                },
+                RbiClientMessage::Wheel {
+                    x: 55.0,
+                    y: 65.0,
+                    delta_x: 0.0,
+                    delta_y: 30.0,
+                    modifiers: 2,
+                },
+                RbiClientMessage::RequestKeyframe,
+                RbiClientMessage::Wheel {
+                    x: 55.0,
+                    y: 65.0,
+                    delta_x: 0.0,
+                    delta_y: 10.0,
+                    modifiers: 2,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn au_inter_arrival_stats_computes_quantiles_and_resets() {
+        let mut stats = AuInterArrivalStats::default();
+        assert_eq!(stats.take_quantiles(), (0, 0, 0));
+
+        let t0 = Instant::now();
+        stats.record(t0);
+        stats.record(t0 + Duration::from_millis(30));
+        stats.record(t0 + Duration::from_millis(63));
+        stats.record(t0 + Duration::from_millis(100));
+        let (p50, p95, max) = stats.take_quantiles();
+        assert_eq!((p50, p95, max), (33, 33, 37));
+        assert_eq!(stats.take_quantiles(), (0, 0, 0));
     }
 
     #[test]

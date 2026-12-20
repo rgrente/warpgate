@@ -59,12 +59,13 @@ pub use manager::{
     DEFAULT_MAX_SESSIONS_PER_USER, DEFAULT_MAX_TOTAL_SESSIONS, RbiClientManager, RbiManagerConfig,
     RbiSandboxInstance, RbiSandboxLauncher, SandboxLaunchTimings, TARGET_POLL_BACKOFF_SCHEDULE,
     TARGET_POLL_INTERVAL, TARGET_POLL_MAX_ATTEMPTS, build_guest_session_config,
-    perform_guest_handshake_on_stream, target_poll_delay,
+    coalesce_input_batch, perform_guest_handshake_on_stream, target_poll_delay,
 };
 pub use media::{
-    AdaptiveMediaConfig, AdaptiveMediaController, BoundedFrameQueue, DEFAULT_INITIAL_QUALITY,
-    DEFAULT_MAX_BUFFERED_FRAME_BYTES, DEFAULT_MAX_BUFFERED_FRAMES, DEFAULT_MAX_EVERY_NTH_FRAME,
-    DEFAULT_MAX_QUALITY, DEFAULT_MIN_QUALITY, EnqueueOutcome, GopShedder, MIN_VIEWPORT_HEIGHT,
+    AdaptiveMediaConfig, AdaptiveMediaController, BoundedFrameQueue, CachedGopFrame,
+    DEFAULT_INITIAL_QUALITY, DEFAULT_MAX_BUFFERED_FRAME_BYTES, DEFAULT_MAX_BUFFERED_FRAMES,
+    DEFAULT_MAX_EVERY_NTH_FRAME, DEFAULT_MAX_QUALITY, DEFAULT_MIN_QUALITY, EnqueueOutcome,
+    GopShedder, InitialGopCache, MAX_CACHED_GOP_BYTES, MAX_CACHED_GOP_FRAMES, MIN_VIEWPORT_HEIGHT,
     MIN_VIEWPORT_WIDTH, MediaStats, ScreencastParams, clamp_viewport,
 };
 pub use origin::{NormalizedOrigin, OriginAllowlist, OriginScheme, WildcardOrigin};

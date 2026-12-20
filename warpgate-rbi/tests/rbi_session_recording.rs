@@ -22,9 +22,10 @@ use warpgate_core::{Services, TargetAuthorization};
 use warpgate_db_entities::Parameters::{self, ConfigMigrationValues, set_config_migration_values};
 use warpgate_db_entities::Recording::{self, RecordingKind};
 use warpgate_rbi::{
-    CdpTransport, ChannelCdpPeer, ChannelCdpTransport, KeyEventType, MouseButtonKind,
-    RbiClientManager, RbiClientMessage, RbiError, RbiManagerConfig, RbiSandboxInstance,
-    RbiSandboxLauncher, RbiSessionTimers, SessionMetadata, SessionRevokeReason,
+    CURSOR_BINDING_NAME, CdpTransport, ChannelCdpPeer, ChannelCdpTransport, KeyEventType,
+    MouseButtonKind, RbiClientManager, RbiClientMessage, RbiError, RbiManagerConfig,
+    RbiSandboxInstance, RbiSandboxLauncher, RbiServerMessage, RbiSessionTimers, SessionMetadata,
+    SessionRevokeReason,
 };
 use warpgate_rbi_broker::GuestMediaAuFrame;
 use warpgate_web_clients_common::PostApprovalCheck;
@@ -697,4 +698,236 @@ async fn termination_paths_timeout_crash_and_egress_auth_failed_finalize_recordi
         assert!(data_text.contains("secret_resolution_failed"));
         assert!(index_text.contains("egress_auth_failed"));
     }
+}
+
+#[tokio::test]
+async fn initial_gop_cache_replays_immediately_with_active_recorder() {
+    let (_dir, services) = make_services(true).await;
+    let launcher = Arc::new(RecordingMockLauncher::new(true));
+    let manager = RbiClientManager::with_launcher(RbiManagerConfig::default(), launcher.clone());
+
+    let user_id = UserId(Uuid::new_v4());
+    let auth_user = make_full_user(user_id, "gop-user");
+    let target = make_rbi_target("gop-app", "https://gop.example.com/");
+
+    let sid = manager
+        .create_session(
+            &services,
+            make_rbi_auth(user_id, "gop-user", target),
+            None,
+            None,
+            Some((1280, 720)),
+            allow_post_approval_check(),
+        )
+        .await
+        .unwrap();
+
+    let mut peer = launcher.take_peer(sid.0).await;
+    let media_tx = launcher.take_media_tx(sid.0).await;
+    let session = manager.lookup_user_session(sid, &auth_user).await.unwrap();
+
+    // Wait briefly for primary target attach (well below 400ms screencast grace).
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // Guest emits IDR + 2 deltas while recorder is active and BEFORE viewer sends MediaCapabilities.
+    media_tx
+        .send(GuestMediaAuFrame {
+            width: 1280,
+            height: 720,
+            timestamp_ms: 100,
+            annex_b: SAMPLE_IDR_AU.to_vec(),
+        })
+        .await
+        .unwrap();
+    media_tx
+        .send(GuestMediaAuFrame {
+            width: 1280,
+            height: 720,
+            timestamp_ms: 133,
+            annex_b: SAMPLE_P_AU.to_vec(),
+        })
+        .await
+        .unwrap();
+    media_tx
+        .send(GuestMediaAuFrame {
+            width: 1280,
+            height: 720,
+            timestamp_ms: 166,
+            annex_b: SAMPLE_P_AU.to_vec(),
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Drain initial non-media messages before viewer announces WebCodecs capability.
+    let _ = session.drain_buffer().await;
+
+    // Viewer advertises h264_webcodecs=true: InitialGopCache must replay immediately at t=0
+    // without waiting for another IDR keyframe.
+    session.send_input(RbiClientMessage::MediaCapabilities {
+        h264_webcodecs: true,
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let replayed = session.drain_buffer().await;
+    let h264_frames: Vec<(u32, bool)> = replayed
+        .iter()
+        .filter_map(|m| match m {
+            RbiServerMessage::H264Frame {
+                timestamp_ms,
+                is_keyframe,
+                ..
+            } => Some((*timestamp_ms, *is_keyframe)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        h264_frames,
+        vec![(100, true), (133, false), (166, false)],
+        "expected immediate replay of cached GOP (IDR + 2 deltas) without waiting for next IDR"
+    );
+
+    // Confirm Page.startScreencast was never invoked during the 400ms grace window.
+    let mut saw_start_screencast = false;
+    while let Ok(cmd) = peer.inbound_commands.try_recv() {
+        if cmd.contains("Page.startScreencast") {
+            saw_start_screencast = true;
+        }
+    }
+    assert!(
+        !saw_start_screencast,
+        "Page.startScreencast must not start when H.264 activates within 400ms grace"
+    );
+
+    session.revoke(SessionRevokeReason::AdminRevoked).await;
+    let _ = wait_for_ended_recording(&services).await;
+}
+
+#[tokio::test]
+async fn cursor_changed_never_evicts_h264_frames_or_freezes_gop() {
+    let (_dir, services) = make_services(false).await;
+    let launcher = Arc::new(RecordingMockLauncher::new(true));
+    let cfg = RbiManagerConfig {
+        max_buffered_frames: 2,
+        ..RbiManagerConfig::default()
+    };
+    let manager = RbiClientManager::with_launcher(cfg, launcher.clone());
+
+    let user_id = UserId(Uuid::new_v4());
+    let auth_user = make_full_user(user_id, "cursor-user");
+    let target = make_rbi_target("cursor-app", "https://cursor.example.com/");
+
+    let sid = manager
+        .create_session(
+            &services,
+            make_rbi_auth(user_id, "cursor-user", target),
+            None,
+            None,
+            Some((1280, 720)),
+            allow_post_approval_check(),
+        )
+        .await
+        .unwrap();
+
+    let peer = launcher.take_peer(sid.0).await;
+    let media_tx = launcher.take_media_tx(sid.0).await;
+    let session = manager.lookup_user_session(sid, &auth_user).await.unwrap();
+
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    session.send_input(RbiClientMessage::MediaCapabilities {
+        h264_webcodecs: true,
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let _ = session.drain_buffer().await;
+
+    // Fill the 2-frame outbox with IDR + P-frame 1.
+    media_tx
+        .send(GuestMediaAuFrame {
+            width: 1280,
+            height: 720,
+            timestamp_ms: 10,
+            annex_b: SAMPLE_IDR_AU.to_vec(),
+        })
+        .await
+        .unwrap();
+    media_tx
+        .send(GuestMediaAuFrame {
+            width: 1280,
+            height: 720,
+            timestamp_ms: 43,
+            annex_b: SAMPLE_P_AU.to_vec(),
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Emit rapid CursorChanged events while outbox is full (2/2 frames).
+    for cursor in ["pointer", "text"] {
+        peer.outbound_events
+            .send(
+                json!({
+                    "method": "Runtime.bindingCalled",
+                    "sessionId": "page-rec-1",
+                    "params": {
+                        "name": CURSOR_BINDING_NAME,
+                        "payload": cursor
+                    }
+                })
+                .to_string(),
+            )
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Drain outbox: BOTH H.264 frames must still be intact (not evicted by CursorChanged),
+    // and dropped_frames must be 0.
+    let batch1 = session.drain_buffer().await;
+    let h264_ts1: Vec<u32> = batch1
+        .iter()
+        .filter_map(|m| match m {
+            RbiServerMessage::H264Frame { timestamp_ms, .. } => Some(*timestamp_ms),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(h264_ts1, vec![10, 43], "CursorChanged evicted H.264 frames");
+    assert_eq!(
+        session.dropped_frames(),
+        0,
+        "CursorChanged must not cause outbox frame drops"
+    );
+
+    // Send P-frame 2: GopShedder must NOT be frozen, so P-frame 2 is forwarded AND the
+    // coalesced pending cursor ("text") is flushed now that outbox has space.
+    media_tx
+        .send(GuestMediaAuFrame {
+            width: 1280,
+            height: 720,
+            timestamp_ms: 76,
+            annex_b: SAMPLE_P_AU.to_vec(),
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    let batch2 = session.drain_buffer().await;
+    assert!(
+        batch2.iter().any(|m| matches!(
+            m,
+            RbiServerMessage::H264Frame {
+                timestamp_ms: 76,
+                is_keyframe: false,
+                ..
+            }
+        )),
+        "P-frame 2 was shed; GopShedder was falsely frozen by CursorChanged: {batch2:?}"
+    );
+    assert!(
+        batch2
+            .iter()
+            .any(|m| matches!(m, RbiServerMessage::CursorChanged { cursor } if cursor == "text")),
+        "expected pending cursor 'text' to flush once outbox freed: {batch2:?}"
+    );
+
+    session.revoke(SessionRevokeReason::AdminRevoked).await;
 }

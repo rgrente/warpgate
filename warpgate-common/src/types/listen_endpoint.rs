@@ -4,7 +4,9 @@ use std::time::Duration;
 
 use futures::stream::iter;
 use futures::{Stream, StreamExt};
-use poem::listener::{AcceptorExt, BoxAcceptor, TcpAcceptor};
+use poem::http::uri::Scheme;
+use poem::listener::{Acceptor, AcceptorExt, BoxAcceptor, TcpAcceptor};
+use poem::web::{LocalAddr, RemoteAddr};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -29,9 +31,29 @@ fn bind_socket(addr: SocketAddr) -> std::io::Result<Socket> {
     if addr.is_ipv6() {
         socket.set_only_v6(true)?;
     }
+    let _ = socket.set_tcp_nodelay(true);
     socket.set_nonblocking(true)?;
     socket.bind(&addr.into())?;
     Ok(socket)
+}
+
+struct NodelayAcceptor<A>(A);
+
+impl<A> Acceptor for NodelayAcceptor<A>
+where
+    A: Acceptor<Io = TcpStream>,
+{
+    type Io = TcpStream;
+
+    fn local_addr(&self) -> Vec<LocalAddr> {
+        self.0.local_addr()
+    }
+
+    async fn accept(&mut self) -> std::io::Result<(Self::Io, LocalAddr, RemoteAddr, Scheme)> {
+        let (stream, local_addr, remote_addr, scheme) = self.0.accept().await?;
+        let _ = stream.set_nodelay(true);
+        Ok((stream, local_addr, remote_addr, scheme))
+    }
 }
 
 fn listen_on(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
@@ -84,7 +106,7 @@ impl ListenEndpoint {
         self.tcp_listeners()
             .await?
             .into_iter()
-            .map(|listener| TcpAcceptor::from_tokio(listener).map(AcceptorExt::boxed))
+            .map(|listener| TcpAcceptor::from_tokio(listener).map(|a| NodelayAcceptor(a).boxed()))
             .reduce(|a, b| Ok(a?.combine(b?).boxed()))
             .ok_or_else(|| WarpgateError::InconsistentState("no address to listen on".into()))?
             .map_err(Into::into)
@@ -102,7 +124,10 @@ impl ListenEndpoint {
         .flatten_unordered(None)
         .filter_map(|result| async {
             match result {
-                Ok(stream) => Some(stream),
+                Ok(stream) => {
+                    let _ = stream.set_nodelay(true);
+                    Some(stream)
+                }
                 Err(error) => {
                     // #1962 - accept errors as transient (e.g. EMFILE)
                     // and don't kill the listener
@@ -224,5 +249,46 @@ mod tests {
             let (_, peer) = listener.accept().await.unwrap();
             assert_eq!(peer, client.local_addr().unwrap());
         }
+    }
+
+    #[tokio::test]
+    async fn poem_acceptor_sets_tcp_nodelay_on_accepted_streams() {
+        let endpoint = ListenEndpoint::from(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
+        let listener = endpoint.tcp_listeners().await.unwrap().pop().unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut acceptor = NodelayAcceptor(TcpAcceptor::from_tokio(listener).unwrap());
+
+        let client_task = tokio::spawn(async move { TcpStream::connect(addr).await.unwrap() });
+        let (stream, _, _, _) = acceptor.accept().await.unwrap();
+        assert_eq!(stream.nodelay().ok(), Some(true));
+        let _client = client_task.await.unwrap();
+
+        // Also verify ListenEndpoint::poem_acceptor() end-to-end accepts connections cleanly.
+        let mut boxed = endpoint.poem_acceptor().await.unwrap();
+        let boxed_addr = *boxed.local_addr().first().unwrap().as_socket_addr().unwrap();
+        let client_task =
+            tokio::spawn(async move { TcpStream::connect(boxed_addr).await.unwrap() });
+        let (_io, _, _, _) = boxed.accept().await.unwrap();
+        let _client = client_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tcp_accept_stream_sets_tcp_nodelay_on_accepted_streams() {
+        let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let endpoint = ListenEndpoint::from(SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+        let mut stream = endpoint.tcp_accept_stream().await.unwrap();
+
+        let client_task = tokio::spawn(async move {
+            TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+                .await
+                .unwrap()
+        });
+        let accepted = stream.next().await.unwrap();
+        assert_eq!(accepted.nodelay().ok(), Some(true));
+        let _client = client_task.await.unwrap();
     }
 }

@@ -3695,7 +3695,9 @@ async fn manager_h264_outbox_saturation_and_cursor_eviction_preserve_gop_integri
     .await
     .unwrap();
 
-    for _ in 0..12 {
+    // With H.264 transport available, Page.startScreencast is deferred by the 400ms grace timer,
+    // so only the 11 initial policy/viewport/navigation commands are emitted before MediaCapabilities.
+    for _ in 0..11 {
         let _ = recv_cdp_cmd(&mut peer).await;
     }
 
@@ -3717,6 +3719,8 @@ async fn manager_h264_outbox_saturation_and_cursor_eviction_preserve_gop_integri
     let step_before_cursor_w = Arc::clone(&step_before_cursor);
     let step_after_cursor = Arc::new(tokio::sync::Notify::new());
     let step_after_cursor_w = Arc::clone(&step_after_cursor);
+    let step_before_kf4 = Arc::new(tokio::sync::Notify::new());
+    let step_before_kf4_w = Arc::clone(&step_before_kf4);
 
     let kf1 = kf(0x01);
     let p1 = delta(0x11);
@@ -3783,30 +3787,42 @@ async fn manager_h264_outbox_saturation_and_cursor_eviction_preserve_gop_integri
         }
         stream.flush().await.unwrap();
 
-        // Batch 4: After CursorChanged eviction + drain, send P6 (must be shed) then KF4.
+        // Batch 4: After CursorChanged non-eviction + drain, send P6 (must NOT be shed),
+        // then after drain send KF4.
         step_after_cursor_w.notified().await;
-        for (ts, payload) in [(90, p6), (100, kf4)] {
-            write_media_au_frame(
-                &mut stream,
-                &GuestMediaAuFrame {
-                    width: 1280,
-                    height: 720,
-                    timestamp_ms: ts,
-                    annex_b: payload,
-                },
-            )
-            .await
-            .unwrap();
-        }
+        write_media_au_frame(
+            &mut stream,
+            &GuestMediaAuFrame {
+                width: 1280,
+                height: 720,
+                timestamp_ms: 90,
+                annex_b: p6,
+            },
+        )
+        .await
+        .unwrap();
+        stream.flush().await.unwrap();
+
+        step_before_kf4_w.notified().await;
+        write_media_au_frame(
+            &mut stream,
+            &GuestMediaAuFrame {
+                width: 1280,
+                height: 720,
+                timestamp_ms: 100,
+                annex_b: kf4,
+            },
+        )
+        .await
+        .unwrap();
         stream.shutdown().await.unwrap();
     });
 
-    // Activate WRBI v2 H.264 transport.
+    // Activate WRBI v2 H.264 transport within the 400ms grace window (no Page.startScreencast
+    // was started, so no Page.stopScreencast is needed).
     session.send_input(RbiClientMessage::MediaCapabilities {
         h264_webcodecs: true,
     });
-    let stop_cmd = recv_cdp_cmd(&mut peer).await;
-    assert_eq!(stop_cmd["method"], "Page.stopScreencast");
 
     // Wait for Batch 1 to saturate the 2-frame outbox and process P2/P3.
     tokio::time::timeout(Duration::from_secs(2), async {
@@ -3895,53 +3911,79 @@ async fn manager_h264_outbox_saturation_and_cursor_eviction_preserve_gop_integri
         .await
         .unwrap();
 
-    // Wait for CursorChanged to evict KF3 from the full outbox.
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if session.dropped_frames() >= 1 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("expected CursorChanged to evict oldest queued frame");
-
-    // Drain outbox (contains P5 + CursorChanged) so outbox is empty for Batch 4.
-    let drained_after_cursor = session.drain_buffer().await;
-    assert!(
-        drained_after_cursor.iter().any(
-            |m| matches!(m, RbiServerMessage::CursorChanged { cursor } if cursor == "pointer")
-        )
+    // CursorChanged must NOT evict KF3 from the full outbox; it is held in pending_cursor
+    // until outbox space frees up, keeping dropped_frames == 0.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        session.dropped_frames(),
+        0,
+        "CursorChanged must never evict queued H.264 frames"
     );
 
-    // Batch 4: Because CursorChanged evicted a frame while h264_active, gop_shedder must shed P6
-    // and only forward KF4.
+    // Drain outbox: BOTH KF3 (ts=70) and P5 (ts=80) remain intact.
+    let drained_after_cursor = session.drain_buffer().await;
+    let batch3_ts: Vec<u32> = drained_after_cursor
+        .iter()
+        .filter_map(|m| match m {
+            RbiServerMessage::H264Frame { timestamp_ms, .. } => Some(*timestamp_ms),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        batch3_ts,
+        vec![70, 80],
+        "KF3 and P5 must remain intact after CursorChanged on full outbox"
+    );
+
+    // Batch 4: Because CursorChanged never evicted a video frame or triggered GopShedder,
+    // P6 (ts=90) is forwarded AND the pending cursor ("pointer") flushes cleanly.
     step_after_cursor.notify_one();
-    let mut batch4_frames = Vec::new();
+    let mut batch4_p6 = None;
+    let mut saw_pointer_cursor = false;
     tokio::time::timeout(Duration::from_secs(2), async {
-        while batch4_frames.is_empty() {
+        while batch4_p6.is_none() || !saw_pointer_cursor {
             for msg in session.drain_buffer().await {
-                if matches!(msg, RbiServerMessage::H264Frame { .. }) {
-                    batch4_frames.push(msg);
+                match msg {
+                    RbiServerMessage::H264Frame { .. } => batch4_p6 = Some(msg),
+                    RbiServerMessage::CursorChanged { cursor } if cursor == "pointer" => {
+                        saw_pointer_cursor = true;
+                    }
+                    _ => {}
                 }
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("expected KF4 after CursorChanged eviction GOP shedding");
+    .expect("expected P6 and flushed CursorChanged without GOP freeze");
+
+    let (h_p6, _) = decode_wrbi_v2_header(&batch4_p6.unwrap().to_binary_frame().unwrap()).unwrap();
+    assert!(!h_p6.is_keyframe);
+    assert_eq!(h_p6.timestamp_ms, 90);
+    assert!(saw_pointer_cursor);
+
+    // Then KF4 (ts=100) also arrives cleanly.
+    step_before_kf4.notify_one();
+    let mut batch4_kf4 = None;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while batch4_kf4.is_none() {
+            for msg in session.drain_buffer().await {
+                if matches!(msg, RbiServerMessage::H264Frame { .. }) {
+                    batch4_kf4 = Some(msg);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expected KF4 after P6");
 
     guest_media_task.await.unwrap();
 
-    assert_eq!(
-        batch4_frames.len(),
-        1,
-        "P6 must be shed by gop_shedder after CursorChanged eviction"
-    );
-    let (h4, _) = decode_wrbi_v2_header(&batch4_frames[0].to_binary_frame().unwrap()).unwrap();
-    assert!(h4.is_keyframe);
-    assert_eq!(h4.timestamp_ms, 100);
+    let (h_kf4, _) =
+        decode_wrbi_v2_header(&batch4_kf4.unwrap().to_binary_frame().unwrap()).unwrap();
+    assert!(h_kf4.is_keyframe);
+    assert_eq!(h_kf4.timestamp_ms, 100);
 
     session.abort();
 }
