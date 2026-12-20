@@ -591,7 +591,8 @@
                 Web terminal
             </Button>
         {/if}
-        {#if instructionsTarget?.kind === TargetKind.RemoteBrowser && webClientsEnabled}
+        {#if instructionsTarget?.kind === TargetKind.RemoteBrowser &&
+            webClientsEnabled}
             {@const rbiTarget = instructionsTarget}
             <Button
                 color="primary"

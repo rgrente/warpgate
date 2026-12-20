@@ -41,7 +41,8 @@
         },
         {
             value: TargetKind.RemoteBrowser,
-            description: 'Access a web application in an isolated remote browser',
+            description:
+                'Access a web application in an isolated remote browser',
         },
     ]
 </script>
