@@ -47,6 +47,11 @@ const DISCONNECT_GRACE: Duration = Duration::from_secs(60);
 
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
 
+/// Maximum time `run_stream_loop` waits after cancellation for `run_web_client_lifecycle`
+/// to enqueue the terminal `SessionPhase::Closed` message and mark the session dead.
+/// Keeps logout/revocation teardown strictly bounded even if a backend hangs.
+const CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LiveSessionPhase {
     AwaitingApproval,
@@ -332,7 +337,7 @@ impl<M: Sheddable + From<SessionPhase>> WebSession<M> {
     async fn end(&self, reason: CloseReason, message: Option<String>) {
         self.transition(SessionPhase::Closed { reason, message })
             .await;
-        self.is_dead.store(true, Ordering::Relaxed);
+        self.is_dead.store(true, Ordering::Release);
         self.output_notify.notify_waiters();
     }
 
@@ -366,7 +371,7 @@ impl<M: Sheddable + From<SessionPhase>> WebSession<M> {
     }
 
     fn is_dead(&self) -> bool {
-        self.is_dead.load(Ordering::Relaxed)
+        self.is_dead.load(Ordering::Acquire)
     }
 
     pub const fn cancellation(&self) -> &CancellationToken {
@@ -713,6 +718,7 @@ pub async fn run_stream_loop<S, M, Fut>(
     keepalive.tick().await; // consume the immediate first tick
 
     let cancel = session.cancellation();
+    let mut client_closed = false;
 
     loop {
         let notified = session.wait_buffer();
@@ -732,7 +738,11 @@ pub async fn run_stream_loop<S, M, Fut>(
         if !closed && had_messages && sink.flush().await.is_err() {
             closed = true;
         }
-        if closed || session.is_dead() || cancel.is_cancelled() {
+        if closed {
+            client_closed = true;
+            break;
+        }
+        if session.is_dead() || cancel.is_cancelled() {
             break;
         }
 
@@ -746,34 +756,62 @@ pub async fn run_stream_loop<S, M, Fut>(
             maybe_msg = stream.next() => {
                 match maybe_msg {
                     Some(Ok(Message::Text(text))) => decode_and_handle(text).await,
-                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(Message::Close(_))) | None => {
+                        client_closed = true;
+                        break;
+                    }
                     _ => {}
                 }
             }
 
             _ = keepalive.tick() => {
                 if sink.send(Message::Ping(vec![])).await.is_err() {
+                    client_closed = true;
                     break;
                 }
             }
         }
     }
 
-    // Flush any final structural messages (such as `SessionPhase::Closed`) that
-    // were queued just before cancellation woke the loop.
-    let trailing = session.drain_buffer().await;
-    let mut fed_trailing = false;
-    for msg in trailing {
-        if !msg.is_droppable() {
-            if sink.feed(encode(&msg)).await.is_err() {
-                fed_trailing = false;
-                break;
-            }
-            fed_trailing = true;
+    if !client_closed {
+        // When cancelled, give `run_web_client_lifecycle` a short bounded window
+        // to finish tearing down the backend and enqueue `SessionPhase::Closed`.
+        if cancel.is_cancelled() && !session.is_dead() {
+            let _ = tokio::time::timeout(CLOSE_DRAIN_TIMEOUT, async {
+                while !session.is_dead() {
+                    let notified = session.wait_buffer();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if session.is_dead() {
+                        break;
+                    }
+                    notified.await;
+                }
+            })
+            .await;
         }
-    }
-    if fed_trailing {
-        let _ = sink.flush().await;
+
+        // Flush any final structural messages (such as `SessionPhase::Closed`) that
+        // were queued just before or during cancellation teardown.
+        let trailing = session.drain_buffer().await;
+        let mut fed_trailing = false;
+        let mut sink_ok = true;
+        for msg in trailing {
+            if !msg.is_droppable() {
+                if sink.feed(encode(&msg)).await.is_err() {
+                    fed_trailing = false;
+                    sink_ok = false;
+                    break;
+                }
+                fed_trailing = true;
+            }
+        }
+        if fed_trailing && sink.flush().await.is_err() {
+            sink_ok = false;
+        }
+        if sink_ok {
+            let _ = sink.send(Message::Close(None)).await;
+        }
     }
 
     if cancel.is_cancelled() || session.is_dead() {
@@ -785,6 +823,12 @@ pub async fn run_stream_loop<S, M, Fut>(
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::expect_used,
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::type_complexity
+)]
 mod tests {
     use super::*;
 
@@ -1280,6 +1324,172 @@ mod tests {
             .unwrap();
 
         assert!(session.disconnect_timer.lock().await.is_none());
+        assert!(session.removed.load(Ordering::SeqCst));
+        assert!(registry.sessions.lock().await.is_empty());
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn run_stream_loop_waits_for_closed_phase_and_sends_close_frame_on_cancel() {
+        use poem::listener::{Acceptor, Listener, TcpListener};
+        use poem::web::websocket::WebSocket;
+        use poem::{IntoResponse, Route, Server, handler};
+        use sea_orm::Database;
+        use tokio::sync::oneshot;
+        use tokio_tungstenite::tungstenite::Message as ClientMessage;
+        use uuid::Uuid;
+        use warpgate_common::NodeId;
+        use warpgate_core::CachedParameter;
+        use warpgate_core::rate_limiting::RateLimiterRegistry;
+        use warpgate_db_entities::Parameters::{
+            self, ConfigMigrationValues, set_config_migration_values,
+        };
+        use warpgate_db_migrations::migrate_database;
+
+        set_config_migration_values(ConfigMigrationValues::default());
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        migrate_database(&db).await.unwrap();
+
+        let rate_limiters = Arc::new(Mutex::new(RateLimiterRegistry::new(db.clone())));
+        let policy = Arc::new(CachedParameter::new(db.clone(), |db| {
+            Box::pin(Parameters::Entity::post_quantum_policy(db))
+        }));
+        let state = State::new(&db, &rate_limiters, NodeId(Uuid::new_v4()), policy);
+
+        let cancel = CancellationToken::new();
+        let server_handle = State::register_node_local_user_session(
+            &state,
+            Protocol::Ssh,
+            UserSessionStateInit {
+                remote_address: None,
+                handle: Box::new(WebSessionHandle(cancel.clone())),
+            },
+        )
+        .await
+        .unwrap();
+        let session_id = server_handle.lock().await.user_session_id();
+
+        let session = Arc::new(TestSession {
+            inner: WebSession::new(
+                session_id,
+                UserId(Uuid::new_v4()),
+                "ssh-target".into(),
+                TargetKind::Ssh,
+                server_handle,
+                cancel.clone(),
+                8,
+                8,
+            ),
+            removed: AtomicBool::new(false),
+        });
+        let registry: ClientManager<TestSession> = ClientManager::new();
+        registry.try_insert(session.clone(), 4).await.unwrap();
+
+        let (started_tx, started_rx) = oneshot::channel::<()>();
+        let (finished_tx, finished_rx) = oneshot::channel::<()>();
+        let started_tx = Arc::new(Mutex::new(Some(started_tx)));
+        let finished_tx = Arc::new(Mutex::new(Some(finished_tx)));
+
+        let session_for_ws = session.clone();
+        let registry_for_ws = registry.clone();
+
+        #[handler]
+        fn ws_handler(
+            ws: WebSocket,
+            poem::web::Data(ctx): poem::web::Data<&(
+                Arc<TestSession>,
+                ClientManager<TestSession>,
+                Arc<Mutex<Option<oneshot::Sender<()>>>>,
+                Arc<Mutex<Option<oneshot::Sender<()>>>>,
+            )>,
+        ) -> impl IntoResponse {
+            let (session, registry, started_tx, finished_tx) = ctx.clone();
+            ws.on_upgrade(move |socket| async move {
+                if let Some(tx) = started_tx.lock().await.take() {
+                    let _ = tx.send(());
+                }
+                run_stream_loop(
+                    &session,
+                    registry,
+                    socket,
+                    |msg| Message::Text(format!("{:?}", msg.0)),
+                    |_| async {},
+                )
+                .await;
+                if let Some(tx) = finished_tx.lock().await.take() {
+                    let _ = tx.send(());
+                }
+            })
+        }
+
+        let app = Route::new().at(
+            "/ws",
+            poem::EndpointExt::data(
+                ws_handler,
+                (session_for_ws, registry_for_ws, started_tx, finished_tx),
+            ),
+        );
+        let acceptor = TcpListener::bind("127.0.0.1:0")
+            .into_acceptor()
+            .await
+            .unwrap();
+        let addr = *acceptor.local_addr()[0].as_socket_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = Server::new_with_acceptor(acceptor).run(app).await;
+        });
+
+        let (mut client_ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws"))
+            .await
+            .unwrap();
+        started_rx.await.unwrap();
+
+        // Simulate `DELETE /sessions/{id}`: cancel fires first, then lifecycle teardown
+        // enqueues `SessionPhase::Closed` shortly afterward.
+        let session_for_end = session.clone();
+        cancel.cancel();
+        let end_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            session_for_end.end(CloseReason::Disconnected, None).await;
+        });
+
+        let first = tokio::time::timeout(Duration::from_secs(2), client_ws.next())
+            .await
+            .expect("timed out waiting for closed phase frame")
+            .expect("stream ended before closed phase frame")
+            .unwrap();
+        match first {
+            ClientMessage::Text(text) => {
+                assert_eq!(
+                    text,
+                    format!(
+                        "{:?}",
+                        SessionPhase::Closed {
+                            reason: CloseReason::Disconnected,
+                            message: None,
+                        }
+                    )
+                );
+            }
+            other => panic!("expected Text closed phase frame, got {other:?}"),
+        }
+
+        let second = tokio::time::timeout(Duration::from_secs(2), client_ws.next())
+            .await
+            .expect("timed out waiting for websocket Close frame")
+            .expect("stream ended before websocket Close frame")
+            .unwrap();
+        assert!(
+            matches!(second, ClientMessage::Close(_)),
+            "expected Close frame after closed phase, got {second:?}"
+        );
+
+        end_task.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), finished_rx)
+            .await
+            .expect("run_stream_loop did not exit promptly after close drain")
+            .unwrap();
+
         assert!(session.removed.load(Ordering::SeqCst));
         assert!(registry.sessions.lock().await.is_empty());
 

@@ -12,7 +12,7 @@ import os
 import time
 import subprocess
 from dataclasses import dataclass
-from typing import Callable, Dict, Optional, Set
+from typing import Callable, Dict, Optional, Set, Tuple, Union
 from json import load
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -30,7 +30,7 @@ from .util import wait_port
 @dataclass
 class AdminApiTestCase:
     id: str
-    permission: Optional[str]
+    permission: Optional[Union[str, Tuple[str, ...]]]
     call: Callable[[sdk.DefaultApi, Dict[str, object]], sdk.ApiResponse]
     expected_statuses: Set[int]
 
@@ -1104,6 +1104,12 @@ ADMIN_API_TEST_CASES: list[AdminApiTestCase] = [
         call=lambda api, r: api.get_connection_security_with_http_info(),
         expected_statuses={200},
     ),
+    AdminApiTestCase(
+        id="get_rbi_icap_profiles",
+        permission=("targets_create", "targets_edit", "config_edit"),
+        call=lambda api, r: api.get_rbi_icap_profiles_with_http_info(),
+        expected_statuses={200},
+    ),
 ]
 
 
@@ -1288,29 +1294,42 @@ def test_admin_api_permission_enforcement(
 ):
     url = f"https://localhost:{pg_wg.http_port}"
 
+    allowed_perms: Tuple[str, ...] = (
+        case.permission
+        if isinstance(case.permission, tuple)
+        else (case.permission,)
+        if case.permission
+        else ()
+    )
+
     # Base-check endpoints (permission=None) admit any admin. An admin holds at least one
     # permission — a permissionless role is not a real admin — so grant a benign baseline.
-    allow_payload = make_limited_admin_role_payload(
-        **({case.permission: True} if case.permission else {"sessions_view": True})
-    )
-    allowed_role = _create_admin_role(admin_client, allow_payload)
-    allowed_user = _create_user_with_role(admin_client, allowed_role.id)
-    token = _create_user_api_token(url, allowed_user.username, "123")
-    with new_admin_client(url, token) as allowed_api:
-        try:
-            response = case.call(allowed_api, api_test_resources)
-            status, body = response.status_code, response.data
-        except sdk.ApiException as e:
-            status, body = e.status, e.body
-        assert (
-            status in case.expected_statuses
-        ), f"{case.id} expected {case.expected_statuses} but got {status}: {body}"
+    for perm in allowed_perms or ("sessions_view",):
+        allow_payload = make_limited_admin_role_payload(**{perm: True})
+        allowed_role = _create_admin_role(admin_client, allow_payload)
+        allowed_user = _create_user_with_role(admin_client, allowed_role.id)
+        token = _create_user_api_token(url, allowed_user.username, "123")
+        with new_admin_client(url, token) as allowed_api:
+            try:
+                response = case.call(allowed_api, api_test_resources)
+                status, body = response.status_code, response.data
+            except sdk.ApiException as e:
+                status, body = e.status, e.body
+            assert (
+                status in case.expected_statuses
+            ), f"{case.id} (perm={perm}) expected {case.expected_statuses} but got {status}: {body}"
 
-    if case.permission:
+    if allowed_perms:
+        denied_base = make_limited_admin_role_payload(
+            **{perm: True for perm in allowed_perms}
+        )
         denied_role = _create_admin_role(
             admin_client,
             {
-                **{k: not v if isinstance(v, bool) else v for k, v in allow_payload.items()},
+                **{
+                    k: not v if isinstance(v, bool) else v
+                    for k, v in denied_base.items()
+                },
                 "name": f"denied-{uuid4()}",
             },
         )
