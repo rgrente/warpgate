@@ -1194,10 +1194,13 @@ async fn nt_res_10_hidpi_cdp_chromeless_and_recorder_pointer_scaling() {
                 saw_hidpi_metrics = true;
             }
         }
+        // Under Emulation.setDeviceMetricsOverride(scale=1.5), Chromium divides
+        // Input.dispatchMouseEvent coordinates by `scale`, so CdpDriver scales CSS (1280, 720)
+        // by 1.5 -> (1920, 1080) to hit the exact CSS bottom-right corner 1:1.
         if method == "Input.dispatchMouseEvent"
             && cmd["params"]["type"] == "mousePressed"
-            && cmd["params"]["x"] == 1280.0
-            && cmd["params"]["y"] == 720.0
+            && cmd["params"]["x"] == 1920.0
+            && cmd["params"]["y"] == 1080.0
         {
             saw_css_click = true;
         }

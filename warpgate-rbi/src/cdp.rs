@@ -487,6 +487,7 @@ pub struct CdpDriver {
     next_id: AtomicU64,
     primary_page_session_id: Mutex<Option<String>>,
     primary_frame_id: Mutex<Option<String>>,
+    effective_dpr_bits: AtomicU64,
     nav_state_flags: Mutex<(bool, bool)>,
     last_navigation_state: Mutex<Option<(String, bool, bool)>>,
     last_cursor: Mutex<Option<&'static str>>,
@@ -501,6 +502,7 @@ impl CdpDriver {
             next_id: AtomicU64::new(1),
             primary_page_session_id: Mutex::new(None),
             primary_frame_id: Mutex::new(None),
+            effective_dpr_bits: AtomicU64::new(1.0_f64.to_bits()),
             nav_state_flags: Mutex::new((false, false)),
             last_navigation_state: Mutex::new(None),
             last_cursor: Mutex::new(None),
@@ -845,13 +847,20 @@ impl CdpDriver {
         let page_sid = self
             .require_page_session_id("Emulation.setDeviceMetricsOverride")
             .await?;
+        let scale = if eff.effective_dpr.is_finite() && eff.effective_dpr > 0.0 {
+            eff.effective_dpr
+        } else {
+            1.0
+        };
+        self.effective_dpr_bits
+            .store(scale.to_bits(), Ordering::Relaxed);
         self.send_command(
             "Emulation.setDeviceMetricsOverride",
             json!({
                 "width": eff.css_width,
                 "height": eff.css_height,
-                "deviceScaleFactor": eff.effective_dpr,
-                "scale": eff.effective_dpr,
+                "deviceScaleFactor": scale,
+                "scale": scale,
                 "screenWidth": eff.css_width,
                 "screenHeight": eff.css_height,
                 "positionX": 0,
@@ -863,6 +872,15 @@ impl CdpDriver {
         )
         .await?;
         Ok(())
+    }
+
+    fn current_input_scale(&self) -> f64 {
+        let scale = f64::from_bits(self.effective_dpr_bits.load(Ordering::Relaxed));
+        if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        }
     }
 
     /// Starts (or updates) adaptive JPEG/WebP screencast streaming via `Page.startScreencast`.
@@ -972,12 +990,15 @@ impl CdpDriver {
                     );
                     return Ok(InputDispatchOutcome::Ignored);
                 };
+                // Chromium divides `Input.dispatchMouseEvent` coordinates by `scale` when
+                // `Emulation.setDeviceMetricsOverride(scale = effective_dpr)` is active.
+                let scale = self.current_input_scale();
                 self.send_command(
                     "Input.dispatchMouseEvent",
                     json!({
                         "type": "mouseMoved",
-                        "x": x,
-                        "y": y,
+                        "x": x * scale,
+                        "y": y * scale,
                         "modifiers": modifiers,
                     }),
                     Some(&page_sid),
@@ -1005,12 +1026,13 @@ impl CdpDriver {
                 } else {
                     "mouseReleased"
                 };
+                let scale = self.current_input_scale();
                 self.send_command(
                     "Input.dispatchMouseEvent",
                     json!({
                         "type": event_type,
-                        "x": x,
-                        "y": y,
+                        "x": x * scale,
+                        "y": y * scale,
                         "button": button.cdp_name(),
                         "clickCount": click_count,
                         "modifiers": modifiers,
@@ -1034,12 +1056,13 @@ impl CdpDriver {
                     );
                     return Ok(InputDispatchOutcome::Ignored);
                 };
+                let scale = self.current_input_scale();
                 self.send_command(
                     "Input.dispatchMouseEvent",
                     json!({
                         "type": "mouseWheel",
-                        "x": x,
-                        "y": y,
+                        "x": x * scale,
+                        "y": y * scale,
                         "deltaX": delta_x,
                         "deltaY": delta_y,
                         "modifiers": modifiers,
