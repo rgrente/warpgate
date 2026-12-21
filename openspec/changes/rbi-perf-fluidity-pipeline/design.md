@@ -159,6 +159,32 @@ warpgate-rbi-guest (Kata microVM, 3.0 vCPU Standard quota, UID/GID 1000 + seccom
 
 ---
 
+## 4c. Step 3c (`Lot P0-5`) — Chromeless X11 `--kiosk` Viewport (`0 px` Browser Chrome, `0 px` `--no-sandbox` Banner & `1:1` Pointer Alignment)
+
+### 4c.1 Root Cause Diagnosed on `GATE-3b` Hands-On Test
+- In `WRBI v1` (`Page.startScreencast`), CDP captured only Blink's inner `WebContents` viewport. Once Step 3b activated `WRBI v2` (`Xvfb` + `ffmpeg -f x11grab -i :99`) at `t = 0` in normal mode, `x11grab` captured the entire `Xvfb` root screen where `build_chromium_launch_spec` (`warpgate-rbi-broker/src/guest.rs`) launched Chromium as a standard desktop browser window (`--window-position=0,0 --window-size=W,H`) **without `--kiosk` or `--test-type`**.
+- Consequences:
+  1. **Native Chromium UI exposed inside RBI video**: tab strip, omnibox/address bar, navigation buttons, and 3-dot browser menu (`⋮`) appeared beneath Warpgate's own `WebRbi.svelte` toolbar.
+  2. **`ShowBadFlagsPrompt` `--no-sandbox` warning infobar visible**: Chromium displayed *"You are using an unsupported command-line flag: --no-sandbox…"*, misleadingly suggesting the session was unsandboxed — whereas true isolation is enforced by the outer **Kata `4.4.0` hardware microVM** (`0` guest NICs, `--read-only` rootfs, `UID/GID 1000` drop with `groups(&[])`, and `install_chromium_seccomp_filter()` blocking `AF_VSOCK`, `io_uring_*`, `ptrace`, and `process_vm_*`).
+  3. **`~115–125 px` vertical mouse pointer offset**: `x11grab` mapped `(0, 0)` to the top of Chromium's tab bar while CDP `Input.dispatchMouseEvent(x, y)` mapped `(0, 0)` to `WebContents` below the toolbar + infobar.
+
+### 4c.2 Chromeless X11 Kiosk Launch Flags (`warpgate-rbi-broker/src/guest.rs`)
+- In `build_chromium_launch_spec`, when `cfg.x11_display.is_some()`, pass:
+  ```text
+  --ozone-platform=x11
+  --kiosk
+  --test-type
+  --noerrdialogs
+  --disable-infobars
+  --disable-session-crashed-bubble
+  --window-position=0,0
+  ```
+  alongside `--window-size=<W>,<H>` (required on bare `Xvfb` without an EWMH window manager so the frameless kiosk window matches the `<W>×<H>` `Xvfb` screen `1:1`).
+- `--kiosk` hides 100% of browser chrome (tab strip, omnibox, 3-dot menu, bookmarks bar, status bubble, and client-side window decorations); `--test-type` suppresses `ShowBadFlagsPrompt` (`bad_flags_prompt.cc`) without relaxing TLS certificate validation, SOP/CORS/CSP, or managed enterprise policies; `--noerrdialogs`, `--disable-infobars`, and `--disable-session-crashed-bubble` suppress modal/infobar overlays.
+- `WebContents` now occupies `100.0%` of `Xvfb` from `(0, 0)` to `(W, H)`, achieving pixel-exact `1:1` alignment between `x11grab` video pixels and CDP `Input.dispatchMouseEvent(x, y)`.
+
+---
+
 ## 5. Minimalist Docker Test Environment Contract (`/srv/data/projects/warpgate-dev-preview/rbi-minimal/`)
 
 To satisfy Romain's requirement for real hands-on validation after every single step without the overhead of OpenFGA, PostgreSQL, OIDC Mock, or SSH/HTTP demo targets:
