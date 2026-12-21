@@ -43,7 +43,14 @@
               seq: number
               format?: 'jpeg' | 'webp'
           }
-        | { type: 'resize_ack'; width: number; height: number }
+        | {
+              type: 'resize_ack'
+              width: number
+              height: number
+              stream_width?: number
+              stream_height?: number
+              effective_dpr?: number
+          }
         | { type: 'transfer_blocked'; channel: TransferChannel }
         | {
               type: 'navigation_state'
@@ -130,8 +137,11 @@
     let sessionNotFound = $state(false)
     let opening = $state(false)
     let sessionInfo = $state<WebClientSessionInfo | null>(null)
-    let viewportWidth = $state(1280)
-    let viewportHeight = $state(720)
+    let viewportCssWidth = $state(1280)
+    let viewportCssHeight = $state(720)
+    let streamWidth = $state(1280)
+    let streamHeight = $state(720)
+    let effectiveDpr = $state(1)
     let currentUrl = $state('')
     let urlInput = $state('')
     let urlInputFocused = $state(false)
@@ -408,7 +418,15 @@
         markDownloadConsumed(transferId)
     }
 
-    function viewportSize(): { width: number; height: number } | null {
+    function currentDevicePixelRatio(): number {
+        const raw = typeof window !== 'undefined' ? window.devicePixelRatio : 1
+        if (!Number.isFinite(raw) || raw <= 1) {
+            return 1
+        }
+        return Math.min(2, Math.round(raw * 20) / 20)
+    }
+
+    function viewportSize(): ViewportSize | null {
         const rawW = Math.floor(viewportArea?.clientWidth ?? window.innerWidth)
         const rawH = Math.floor(
             viewportArea?.clientHeight ?? window.innerHeight,
@@ -417,8 +435,9 @@
             return null
         }
         return {
-            width: Math.max(320, rawW & ~1),
-            height: Math.max(240, rawH & ~1),
+            width: Math.max(320, rawW),
+            height: Math.max(240, rawH),
+            devicePixelRatio: currentDevicePixelRatio(),
         }
     }
 
@@ -505,11 +524,13 @@
         const isH264 =
             hudTransport === 'h264' ||
             (hudTransport === 'none' && serverH264Active === true)
+        const dprSuffix =
+            effectiveDpr > 1.001 ? `, dpr ${effectiveDpr.toFixed(2)}` : ''
         const modeLabel = isH264
-            ? `WRBI v2 H.264 ${hudWidth || viewportWidth}×${hudHeight || viewportHeight} (${decoderCodec || FALLBACK_AVC_CODEC})`
+            ? `WRBI v2 H.264 ${hudWidth || streamWidth}×${hudHeight || streamHeight} (${decoderCodec || FALLBACK_AVC_CODEC}${dprSuffix})`
             : hudTransport === 'v1'
-              ? `WRBI v1 ${hudWidth || viewportWidth}×${hudHeight || viewportHeight}`
-              : `WRBI init ${viewportWidth}×${viewportHeight}`
+              ? `WRBI v1 ${hudWidth || streamWidth}×${hudHeight || streamHeight}${dprSuffix}`
+              : `WRBI init ${viewportCssWidth}×${viewportCssHeight}${dprSuffix}`
         const rttLabel = wsRttMs !== null ? `${wsRttMs.toFixed(1)} ms` : '—'
         const qDepth = videoDecoder?.decodeQueueSize ?? 0
         const outboxSuffix =
@@ -571,19 +592,28 @@
     interface ViewportSize {
         width: number
         height: number
+        devicePixelRatio: number
     }
 
     const resizeRequests = new Subject<ViewportSize>()
 
     function sendResize(size: ViewportSize) {
-        send({ type: 'resize', width: size.width, height: size.height })
+        send({
+            type: 'resize',
+            width: size.width,
+            height: size.height,
+            device_pixel_ratio: size.devicePixelRatio,
+        })
     }
 
     const resizeSubscription = resizeRequests
         .pipe(
             debounceTime(250),
             distinctUntilChanged(
-                (a, b) => a.width === b.width && a.height === b.height,
+                (a, b) =>
+                    a.width === b.width &&
+                    a.height === b.height &&
+                    a.devicePixelRatio === b.devicePixelRatio,
             ),
         )
         .subscribe(sendResize)
@@ -983,12 +1013,25 @@
                 }
                 break
             case 'resize_ack':
-                viewportWidth = msg.width
-                viewportHeight = msg.height
-                if (canvas) {
-                    canvas.width = msg.width
-                    canvas.height = msg.height
+                viewportCssWidth = msg.width
+                viewportCssHeight = msg.height
+                streamWidth = msg.stream_width ?? msg.width
+                streamHeight = msg.stream_height ?? msg.height
+                effectiveDpr = msg.effective_dpr ?? 1
+                // Zero black-flash: in WRBI v2 H.264 mode, keep the current canvas backing bitmap
+                // intact until `tick()` atomically resizes and draws the first decoded VideoFrame
+                // at the new resolution.
+                if (
+                    !h264WebCodecsSupported &&
+                    !videoDecoder &&
+                    canvas &&
+                    (canvas.width !== streamWidth ||
+                        canvas.height !== streamHeight)
+                ) {
+                    canvas.width = streamWidth
+                    canvas.height = streamHeight
                 }
+                refreshDebugHud(true)
                 break
             case 'transfer_blocked':
                 showTransferBlockedToast(msg.channel)
@@ -1127,15 +1170,15 @@
             try {
                 if (canvas && ctx) {
                     const w =
-                        frame.displayWidth || frame.codedWidth || viewportWidth
+                        frame.displayWidth || frame.codedWidth || streamWidth
                     const h =
-                        frame.displayHeight ||
-                        frame.codedHeight ||
-                        viewportHeight
+                        frame.displayHeight || frame.codedHeight || streamHeight
                     if (canvas.width !== w || canvas.height !== h) {
                         canvas.width = w
                         canvas.height = h
                     }
+                    streamWidth = w
+                    streamHeight = h
                     ctx.drawImage(frame, 0, 0, canvas.width, canvas.height)
                     painted = true
                     recordPaintedFrame('h264', w, h, isVisualDelta)
@@ -1193,11 +1236,11 @@
         if (rect.width <= 0 || rect.height <= 0) {
             return { x: 0, y: 0 }
         }
-        const x = ((e.clientX - rect.left) * canvas.width) / rect.width
-        const y = ((e.clientY - rect.top) * canvas.height) / rect.height
+        const x = ((e.clientX - rect.left) * viewportCssWidth) / rect.width
+        const y = ((e.clientY - rect.top) * viewportCssHeight) / rect.height
         return {
-            x: Math.max(0, Math.min(canvas.width, Math.round(x))),
-            y: Math.max(0, Math.min(canvas.height, Math.round(y))),
+            x: Math.max(0, Math.min(viewportCssWidth, Math.round(x))),
+            y: Math.max(0, Math.min(viewportCssHeight, Math.round(y))),
         }
     }
 
@@ -1243,13 +1286,13 @@
             e.deltaMode === 1
                 ? 36
                 : e.deltaMode === 2
-                  ? viewportWidth || 1280
+                  ? viewportCssWidth || 1280
                   : 1
         const scaleY =
             e.deltaMode === 1
                 ? 36
                 : e.deltaMode === 2
-                  ? viewportHeight || 720
+                  ? viewportCssHeight || 720
                   : 1
         const deltaX = e.deltaX * scaleX
         const deltaY = e.deltaY * scaleY
@@ -1410,6 +1453,7 @@
                 targetId,
                 width: size?.width,
                 height: size?.height,
+                devicePixelRatio: size?.devicePixelRatio,
             },
         })
         sessionId = id
@@ -1417,11 +1461,38 @@
     }
 
     let resizeObserver: ResizeObserver | undefined
+    let dprMediaQuery: MediaQueryList | undefined
+    let dprChangeHandler: (() => void) | undefined
+    let windowResizeHandler: (() => void) | undefined
+
+    function emitViewportResize() {
+        const size = viewportSize()
+        if (size) {
+            resizeRequests.next(size)
+        }
+    }
+
+    function watchDevicePixelRatio() {
+        if (dprMediaQuery && dprChangeHandler) {
+            dprMediaQuery.removeEventListener('change', dprChangeHandler)
+        }
+        if (typeof window === 'undefined' || !window.matchMedia) {
+            return
+        }
+        dprMediaQuery = window.matchMedia(
+            `(resolution: ${window.devicePixelRatio}dppx)`,
+        )
+        dprChangeHandler = () => {
+            emitViewportResize()
+            watchDevicePixelRatio()
+        }
+        dprMediaQuery.addEventListener('change', dprChangeHandler)
+    }
 
     onMount(async () => {
         if (canvas) {
-            canvas.width = viewportWidth
-            canvas.height = viewportHeight
+            canvas.width = streamWidth
+            canvas.height = streamHeight
             ctx =
                 canvas.getContext('2d', {
                     alpha: false,
@@ -1429,14 +1500,12 @@
                 }) ?? canvas.getContext('2d')
         }
         if (viewportArea) {
-            resizeObserver = new ResizeObserver(() => {
-                const size = viewportSize()
-                if (size) {
-                    resizeRequests.next(size)
-                }
-            })
+            resizeObserver = new ResizeObserver(emitViewportResize)
             resizeObserver.observe(viewportArea)
         }
+        windowResizeHandler = emitViewportResize
+        window.addEventListener('resize', windowResizeHandler)
+        watchDevicePixelRatio()
         rafHandle = requestAnimationFrame(tick)
         if (rbiDebugEnabled) {
             refreshDebugHud(true)
@@ -1483,6 +1552,12 @@
         closeVideoDecoder()
         ws?.close()
         resizeObserver?.disconnect()
+        if (windowResizeHandler) {
+            window.removeEventListener('resize', windowResizeHandler)
+        }
+        if (dprMediaQuery && dprChangeHandler) {
+            dprMediaQuery.removeEventListener('change', dprChangeHandler)
+        }
         resizeSubscription.unsubscribe()
         if (rafHandle !== null) {
             cancelAnimationFrame(rafHandle)

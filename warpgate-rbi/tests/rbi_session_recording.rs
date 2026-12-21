@@ -22,12 +22,15 @@ use warpgate_core::{Services, TargetAuthorization};
 use warpgate_db_entities::Parameters::{self, ConfigMigrationValues, set_config_migration_values};
 use warpgate_db_entities::Recording::{self, RecordingKind};
 use warpgate_rbi::{
-    CURSOR_BINDING_NAME, CdpTransport, ChannelCdpPeer, ChannelCdpTransport, KeyEventType,
-    MouseButtonKind, RbiClientManager, RbiClientMessage, RbiError, RbiManagerConfig,
-    RbiSandboxInstance, RbiSandboxLauncher, RbiServerMessage, RbiSessionTimers, SessionMetadata,
-    SessionRevokeReason,
+    CURSOR_BINDING_NAME, CdpTransport, ChannelCdpPeer, ChannelCdpTransport,
+    GuestFileTransferConnector, KeyEventType, MouseButtonKind, RbiClientManager, RbiClientMessage,
+    RbiError, RbiManagerConfig, RbiSandboxInstance, RbiSandboxLauncher, RbiServerMessage,
+    RbiSessionTimers, SessionMetadata, SessionRevokeReason,
 };
-use warpgate_rbi_broker::GuestMediaAuFrame;
+use warpgate_rbi_broker::{
+    AsyncByteStream, BrokerError, GuestFileTransferErrorCode, GuestFileTransferRequest,
+    GuestFileTransferResponse, GuestMediaAuFrame, read_frame, write_frame,
+};
 use warpgate_web_clients_common::PostApprovalCheck;
 
 const SAMPLE_IDR_AU: &[u8] = &[
@@ -122,6 +125,7 @@ struct RecordingMockLauncher {
     peers: Mutex<Vec<(Uuid, ChannelCdpPeer)>>,
     media_txs: StdMutex<Vec<(Uuid, mpsc::Sender<GuestMediaAuFrame>)>>,
     enable_h264: bool,
+    connector: Option<Arc<dyn GuestFileTransferConnector>>,
 }
 
 impl RecordingMockLauncher {
@@ -130,7 +134,13 @@ impl RecordingMockLauncher {
             peers: Mutex::new(Vec::new()),
             media_txs: StdMutex::new(Vec::new()),
             enable_h264,
+            connector: None,
         }
+    }
+
+    fn with_connector(mut self, connector: Arc<dyn GuestFileTransferConnector>) -> Self {
+        self.connector = Some(connector);
+        self
     }
 
     async fn take_peer(&self, session_id: Uuid) -> ChannelCdpPeer {
@@ -198,6 +208,9 @@ impl RbiSandboxLauncher for RecordingMockLauncher {
             let (tx, rx) = mpsc::channel(32);
             self.media_txs.lock().unwrap().push((session_id, tx));
             inst = inst.with_media_rx(Some(rx));
+        }
+        if let Some(conn) = &self.connector {
+            inst = inst.with_file_transfer_connector(Some(Arc::clone(conn)));
         }
         Ok(inst)
     }
@@ -931,4 +944,307 @@ async fn cursor_changed_never_evicts_h264_frames_or_freezes_gop() {
     );
 
     session.revoke(SessionRevokeReason::AdminRevoked).await;
+}
+
+struct MockGuestResizeConnector {
+    calls: Arc<StdMutex<Vec<(u16, u16)>>>,
+    rpc_delay: Duration,
+    fail_next: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait]
+impl GuestFileTransferConnector for MockGuestResizeConnector {
+    async fn open(&self) -> Result<Box<dyn AsyncByteStream>, BrokerError> {
+        let (host_end, mut guest_end) = tokio::io::duplex(4096);
+        let calls = Arc::clone(&self.calls);
+        let delay = self.rpc_delay;
+        let fail_next = Arc::clone(&self.fail_next);
+        tokio::spawn(async move {
+            if let Ok(Some(GuestFileTransferRequest::ResizeDisplay { width, height })) =
+                read_frame(&mut guest_end).await
+            {
+                calls.lock().unwrap().push((width, height));
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                let resp = if fail_next.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    GuestFileTransferResponse::Error {
+                        code: GuestFileTransferErrorCode::EncoderReconfigureFailed,
+                        message: "simulated ffmpeg failure".to_owned(),
+                    }
+                } else {
+                    GuestFileTransferResponse::DisplayResized { width, height }
+                };
+                let _ = write_frame(&mut guest_end, &resp).await;
+            }
+        });
+        Ok(Box::new(host_end))
+    }
+}
+
+#[tokio::test]
+async fn nt_res_04_server_coalesces_resize_burst_and_stays_non_blocking() {
+    let (_dir, services) = make_services(false).await;
+    let resize_calls: Arc<StdMutex<Vec<(u16, u16)>>> = Arc::new(StdMutex::new(Vec::new()));
+    let fail_next = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let connector = Arc::new(MockGuestResizeConnector {
+        calls: Arc::clone(&resize_calls),
+        rpc_delay: Duration::from_millis(80),
+        fail_next: Arc::clone(&fail_next),
+    });
+    let launcher = Arc::new(RecordingMockLauncher::new(true).with_connector(connector));
+    let manager = RbiClientManager::with_launcher(RbiManagerConfig::default(), launcher.clone());
+
+    let user_id = UserId(Uuid::new_v4());
+    let auth_user = make_full_user(user_id, "coalesce-user");
+    let target = make_rbi_target("coalesce-app", "https://coalesce.example.com/");
+
+    let sid = manager
+        .create_session_with_dpr(
+            &services,
+            make_rbi_auth(user_id, "coalesce-user", target),
+            None,
+            None,
+            Some((960, 600)),
+            Some(1.0),
+            allow_post_approval_check(),
+        )
+        .await
+        .unwrap();
+
+    let _peer = launcher.take_peer(sid.0).await;
+    let media_tx = launcher.take_media_tx(sid.0).await;
+    let session = manager.lookup_user_session(sid, &auth_user).await.unwrap();
+
+    // Transfer policy has upload=false, download=false -> SAS/handle must remain absent even though
+    // `vsock:3131` connector is wired for ResizeDisplay.
+    assert!(session.file_transfer_handle().await.is_none());
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    session.send_input(RbiClientMessage::MediaCapabilities {
+        h264_webcodecs: true,
+    });
+    media_tx
+        .send(GuestMediaAuFrame {
+            width: 960,
+            height: 600,
+            timestamp_ms: 10,
+            annex_b: SAMPLE_IDR_AU.to_vec(),
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let _ = session.drain_buffer().await;
+
+    // Send burst of 50 rapid Resize messages within ~100ms, ending at 1600x900.
+    for i in 0..50u16 {
+        let w = 980 + i * 12;
+        let h = 610 + i * 6;
+        let (req_w, req_h) = if i == 49 { (1600, 900) } else { (w, h) };
+        session.send_input(RbiClientMessage::Resize {
+            width: req_w,
+            height: req_h,
+            device_pixel_ratio: Some(1.0),
+        });
+        if i == 0 {
+            // While RPC #1 (80ms delay) is in flight, verify G-SEC-03 non-blocking:
+            // Ping/Pong and 60 fps H.264 media frames must still flow immediately.
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            session.send_input(RbiClientMessage::Ping { ts: Some(4242) });
+            media_tx
+                .send(GuestMediaAuFrame {
+                    width: 960,
+                    height: 600,
+                    timestamp_ms: 26,
+                    annex_b: SAMPLE_P_AU.to_vec(),
+                })
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let in_flight_msgs = session.drain_buffer().await;
+            assert!(
+                in_flight_msgs
+                    .iter()
+                    .any(|m| matches!(m, RbiServerMessage::Pong { ts: 4242, .. })),
+                "Pong must not stall while ResizeDisplay RPC is in flight: {in_flight_msgs:?}"
+            );
+            assert!(
+                in_flight_msgs
+                    .iter()
+                    .any(|m| matches!(m, RbiServerMessage::H264Frame { timestamp_ms: 26, .. })),
+                "H.264 media_rx must not stall while ResizeDisplay RPC is in flight"
+            );
+        }
+    }
+
+    // Wait for 500ms server cooldown + trailing RPC completion.
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    let calls = resize_calls.lock().unwrap().clone();
+    assert!(
+        calls.len() <= 2,
+        "expected <= 2 ResizeDisplay RPCs for 50-message burst, got {}: {calls:?}",
+        calls.len()
+    );
+    assert_eq!(
+        calls.last().copied(),
+        Some((1600, 900)),
+        "expected trailing coalesced ResizeDisplay to apply latest 1600x900: {calls:?}"
+    );
+
+    // Trigger simulated EncoderReconfigureFailed and verify rollback ResizeAck to 1600x900.
+    let _ = session.drain_buffer().await;
+    fail_next.store(true, std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(550)).await;
+    session.send_input(RbiClientMessage::Resize {
+        width: 1280,
+        height: 720,
+        device_pixel_ratio: Some(1.0),
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let rollback_msgs = session.drain_buffer().await;
+    assert!(
+        rollback_msgs.iter().any(|m| matches!(
+            m,
+            RbiServerMessage::ResizeAck {
+                width: 1600,
+                height: 900,
+                stream_width: 1600,
+                stream_height: 900,
+                ..
+            }
+        )),
+        "expected rollback ResizeAck(1600x900) after EncoderReconfigureFailed: {rollback_msgs:?}"
+    );
+
+    session.revoke(SessionRevokeReason::AdminRevoked).await;
+}
+
+#[tokio::test]
+async fn nt_res_10_hidpi_cdp_chromeless_and_recorder_pointer_scaling() {
+    let (_dir, services) = make_services(true).await;
+    let launcher = Arc::new(RecordingMockLauncher::new(true));
+    let manager = RbiClientManager::with_launcher(RbiManagerConfig::default(), launcher.clone());
+
+    let user_id = UserId(Uuid::new_v4());
+    let auth_user = make_full_user(user_id, "hidpi-user");
+    let target = make_rbi_target("hidpi-app", "https://hidpi.example.com/");
+
+    // Standard profile (1920x1080 cap) with 1280x720 CSS @ DPR 2.0 -> 1920x1080 @ effective_dpr 1.5.
+    let sid = manager
+        .create_session_with_dpr(
+            &services,
+            make_rbi_auth(user_id, "hidpi-user", target),
+            None,
+            None,
+            Some((1280, 720)),
+            Some(2.0),
+            allow_post_approval_check(),
+        )
+        .await
+        .unwrap();
+
+    let mut peer = launcher.take_peer(sid.0).await;
+    let session = manager.lookup_user_session(sid, &auth_user).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let initial_msgs = session.drain_buffer().await;
+    assert!(
+        initial_msgs.iter().any(|m| matches!(
+            m,
+            RbiServerMessage::ResizeAck {
+                width: 1280,
+                height: 720,
+                stream_width: 1920,
+                stream_height: 1080,
+                effective_dpr,
+            } if (*effective_dpr - 1.5).abs() < 1e-6
+        )),
+        "expected HiDPI ResizeAck(1280x720 -> 1920x1080 @ 1.5): {initial_msgs:?}"
+    );
+
+    // Click at bottom-right CSS corner (1280, 720).
+    session.send_input(RbiClientMessage::MouseButton {
+        x: 1280.0,
+        y: 720.0,
+        button: MouseButtonKind::Left,
+        pressed: true,
+        click_count: 1,
+        modifiers: 0,
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let mut saw_hidpi_metrics = false;
+    let mut saw_window_bounds = false;
+    let mut saw_css_click = false;
+    while let Ok(raw) = peer.inbound_commands.try_recv() {
+        let cmd: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        let method = cmd["method"].as_str().unwrap_or("");
+        if method == "Browser.setWindowBounds" {
+            saw_window_bounds = true;
+        }
+        if method == "Emulation.setDeviceMetricsOverride" {
+            let p = &cmd["params"];
+            if p["width"] == 1280
+                && p["height"] == 720
+                && p["deviceScaleFactor"] == 1.5
+                && p["scale"] == 1.5
+                && p["dontSetVisibleSize"] == true
+                && p["mobile"] == false
+            {
+                saw_hidpi_metrics = true;
+            }
+        }
+        if method == "Input.dispatchMouseEvent"
+            && cmd["params"]["type"] == "mousePressed"
+            && cmd["params"]["x"] == 1280.0
+            && cmd["params"]["y"] == 720.0
+        {
+            saw_css_click = true;
+        }
+    }
+    assert!(
+        saw_hidpi_metrics,
+        "expected Emulation.setDeviceMetricsOverride with HiDPI scale=1.5 and dontSetVisibleSize=true"
+    );
+    assert!(
+        !saw_window_bounds,
+        "Browser.setWindowBounds must never be called (would break chromeless --kiosk)"
+    );
+    assert!(
+        saw_css_click,
+        "expected Input.dispatchMouseEvent at exact CSS coords (1280, 720)"
+    );
+
+    session.revoke(SessionRevokeReason::AdminRevoked).await;
+    let rec = wait_for_ended_recording(&services).await;
+    let (data_bytes, _index_bytes) = read_recording_files(&services.recordings, &rec).await;
+    let data_text = String::from_utf8(data_bytes).unwrap();
+    let items: Vec<RemoteBrowserRecordingItem> = data_text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+
+    assert!(
+        items.iter().any(|it| matches!(
+            it,
+            RemoteBrowserRecordingItem::Resize {
+                width: 1920,
+                height: 1080,
+                ..
+            }
+        )),
+        "expected recorder Resize(1920x1080): {items:?}"
+    );
+    assert!(
+        items.iter().any(|it| matches!(
+            it,
+            RemoteBrowserRecordingItem::PointerInput {
+                x: 1920,
+                y: 1080,
+                ..
+            }
+        )),
+        "expected recorder PointerInput scaled to physical (1920, 1080): {items:?}"
+    );
 }

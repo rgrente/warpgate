@@ -1,11 +1,13 @@
 use std::collections::BTreeMap;
 #[cfg(target_os = "linux")]
 use std::fs;
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::ops::Deref;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -38,8 +40,9 @@ use warpgate_rbi_broker::DEFAULT_CONTROL_VSOCK_PORT;
 #[cfg(unix)]
 use warpgate_rbi_broker::read_media_au_frame;
 use warpgate_rbi_broker::{
-    BrokerError, GuestClipboardMode, GuestHandshakeAck, GuestMediaAuFrame, GuestSessionConfig,
-    GuestTransferPolicy, SessionProfile, read_frame, write_frame,
+    BrokerError, GuestClipboardMode, GuestFileTransferRequest, GuestFileTransferResponse,
+    GuestHandshakeAck, GuestMediaAuFrame, GuestSessionConfig, GuestTransferPolicy, SessionProfile,
+    read_frame, write_frame,
 };
 use warpgate_web_clients_common::{
     ClientManager, LiveSessionPhase, PostApprovalCheck, register_provisional_web_client_session,
@@ -60,7 +63,8 @@ use crate::icap::{IcapScanner, Rfc3507IcapClient};
 use crate::ip_filter::merge_host_management_ips;
 use crate::media::{
     AdaptiveMediaConfig, AdaptiveMediaController, CachedGopFrame, DEFAULT_MAX_BUFFERED_FRAME_BYTES,
-    DEFAULT_MAX_BUFFERED_FRAMES, GopShedder, InitialGopCache, clamp_viewport,
+    DEFAULT_MAX_BUFFERED_FRAMES, EffectiveViewport, GopShedder, InitialGopCache,
+    compute_effective_viewport, effective_viewport_ceiling,
 };
 use crate::origin::NormalizedOrigin;
 use crate::policy::{EgressPolicy, PolicyEventSink, ResolvedEgressAuth, SessionMetadata};
@@ -121,6 +125,10 @@ const SCREENCAST_H264_NEGOTIATED_GRACE: Duration = Duration::from_millis(1500);
 const MAX_INPUT_COALESCE_BATCH: usize = 64;
 /// Maximum number of H.264 AU inter-arrival samples retained per `MEDIA_STATS_LOG_INTERVAL` window.
 const MAX_AU_DT_SAMPLES: usize = 2048;
+/// Minimum server-side interval between consecutive guest display/encoder reconfigurations.
+pub const MIN_SERVER_RESIZE_INTERVAL: Duration = Duration::from_millis(500);
+/// Hard host-side timeout for a single guest `ResizeDisplay` RPC over `vsock:3131` / QUIC `0x05`.
+pub const GUEST_RESIZE_RPC_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Coalesces consecutive `MouseMove` events (keeping the latest `(x, y, modifiers)`) and
 /// consecutive `Wheel` events with identical `modifiers` (summing `(delta_x, delta_y)` at the
@@ -800,7 +808,12 @@ impl RbiSandboxLauncher for BrokerSandboxLauncher {
                 // Single-shot host-to-guest control handshake over the broker's vsock UDS channel.
                 let mut guest_cfg =
                     build_guest_session_config(session_id, options, viewport, custom_ca_pem);
+                let (max_w, max_h) =
+                    effective_viewport_ceiling(&options.session_limits, self.profile);
                 guest_cfg.h264_capture = self.enable_h264_capture;
+                guest_cfg.max_viewport_width = Some(max_w);
+                guest_cfg.max_viewport_height = Some(max_h);
+                guest_cfg.h264_bitrate_kbps = Some(self.profile.h264_bitrate_kbps());
                 let handshake_started = Instant::now();
                 let cdp_stream = tokio::select! {
                     res = tokio::time::timeout(
@@ -918,7 +931,12 @@ impl RbiSandboxLauncher for BrokerSandboxLauncher {
 
                 let mut guest_cfg =
                     build_guest_session_config(session_id, options, viewport, custom_ca_pem);
+                let (max_w, max_h) =
+                    effective_viewport_ceiling(&options.session_limits, self.profile);
                 guest_cfg.h264_capture = self.enable_h264_capture;
+                guest_cfg.max_viewport_width = Some(max_w);
+                guest_cfg.max_viewport_height = Some(max_h);
+                guest_cfg.h264_bitrate_kbps = Some(self.profile.h264_bitrate_kbps());
                 let handshake_started = Instant::now();
                 let cdp_stream = tokio::select! {
                     res = tokio::time::timeout(
@@ -1359,7 +1377,7 @@ async fn run_session(
     proof: Option<AuthorizationProofSource>,
     remote_address: Option<SocketAddr>,
     requested_viewport: Option<(u16, u16)>,
-    _requested_dpr: Option<f32>,
+    requested_dpr: Option<f32>,
     post_approval_check: PostApprovalCheck,
     config: RbiManagerConfig,
     launcher: Arc<dyn RbiSandboxLauncher>,
@@ -1382,6 +1400,7 @@ async fn run_session(
                 &session_for_connect,
                 admitted,
                 requested_viewport,
+                requested_dpr,
                 &config,
                 &launcher,
                 &secret_backends,
@@ -1404,18 +1423,92 @@ fn mouse_button_bit(button: MouseButtonKind) -> u8 {
     }
 }
 
-fn coord_to_u16(value: f64) -> u16 {
-    if value.is_finite() {
-        value.clamp(0.0, f64::from(u16::MAX)) as u16
-    } else {
-        0
+/// Scales a logical CSS pointer coordinate into the physical recorded H.264 stream coordinate
+/// space (`(coord * stream_dim / css_dim).round()`), clamped to `[0, stream_dim]`.
+pub fn scale_pointer_coord_for_recording(coord: f64, css_dim: u16, stream_dim: u16) -> u16 {
+    if !coord.is_finite() || coord <= 0.0 || css_dim == 0 {
+        return 0;
+    }
+    let scaled = (coord * f64::from(stream_dim)) / f64::from(css_dim);
+    scaled.round().clamp(0.0, f64::from(stream_dim)) as u16
+}
+
+enum GuestResizeOutcome {
+    Resized {
+        requested: EffectiveViewport,
+        actual_stream_w: u16,
+        actual_stream_h: u16,
+    },
+    Failed {
+        requested: EffectiveViewport,
+        previous: EffectiveViewport,
+        error: String,
+    },
+}
+
+type InFlightResizeFuture = Pin<Box<dyn Future<Output = GuestResizeOutcome> + Send>>;
+
+async fn run_guest_resize_rpc(
+    connector: Arc<dyn GuestFileTransferConnector>,
+    requested: EffectiveViewport,
+    previous: EffectiveViewport,
+) -> GuestResizeOutcome {
+    let rpc = async {
+        let mut stream = connector
+            .open()
+            .await
+            .map_err(|err| format!("failed opening guest control RPC stream: {err}"))?;
+        write_frame(
+            &mut stream,
+            &GuestFileTransferRequest::ResizeDisplay {
+                width: requested.stream_width,
+                height: requested.stream_height,
+            },
+        )
+        .await
+        .map_err(|err| format!("failed sending ResizeDisplay RPC: {err}"))?;
+        let resp: Option<GuestFileTransferResponse> = read_frame(&mut stream)
+            .await
+            .map_err(|err| format!("failed reading ResizeDisplay response: {err}"))?;
+        match resp {
+            Some(GuestFileTransferResponse::DisplayResized { width, height }) => {
+                Ok((width, height))
+            }
+            Some(GuestFileTransferResponse::Error { code, message }) => {
+                Err(format!("guest rejected ResizeDisplay ({code:?}): {message}"))
+            }
+            other => Err(format!("unexpected ResizeDisplay response: {other:?}")),
+        }
+    };
+
+    match tokio::time::timeout(GUEST_RESIZE_RPC_TIMEOUT, rpc).await {
+        Ok(Ok((actual_stream_w, actual_stream_h))) => GuestResizeOutcome::Resized {
+            requested,
+            actual_stream_w,
+            actual_stream_h,
+        },
+        Ok(Err(error)) => GuestResizeOutcome::Failed {
+            requested,
+            previous,
+            error,
+        },
+        Err(_) => GuestResizeOutcome::Failed {
+            requested,
+            previous,
+            error: format!(
+                "timed out after {} ms waiting for guest ResizeDisplay RPC",
+                GUEST_RESIZE_RPC_TIMEOUT.as_millis()
+            ),
+        },
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn drive_admitted_session(
     session: &Arc<RbiSession>,
     admitted: AdmittedTarget<TargetRemoteBrowserOptions>,
     requested_viewport: Option<(u16, u16)>,
+    requested_dpr: Option<f32>,
     config: &RbiManagerConfig,
     launcher: &Arc<dyn RbiSandboxLauncher>,
     secret_backends: &Arc<SecretBackendRegistry>,
@@ -1435,14 +1528,21 @@ async fn drive_admitted_session(
     session.set_phase(LiveSessionPhase::Connecting).await;
 
     let initial_req = requested_viewport.unwrap_or((1280, 720));
-    let initial_viewport = clamp_viewport(initial_req.0, initial_req.1, &options.session_limits);
+    let initial_eff = compute_effective_viewport(
+        initial_req.0,
+        initial_req.1,
+        requested_dpr,
+        &options.session_limits,
+        config.profile,
+    );
+    let initial_stream_viewport = (initial_eff.stream_width, initial_eff.stream_height);
 
     let recorder = {
         let rec_metadata = RemoteBrowserRecordingMetadata::RemoteBrowser {
             target_name: metadata.target_name.clone(),
             target_host: sanitize_destination_host(&options.url),
-            initial_width: initial_viewport.0,
-            initial_height: initial_viewport.1,
+            initial_width: initial_eff.stream_width,
+            initial_height: initial_eff.stream_height,
         };
         match recordings
             .start::<RemoteBrowserRecorder, _>(&target_session_id, rec_metadata)
@@ -1454,7 +1554,7 @@ async fn drive_admitted_session(
                     metadata.target_id,
                     metadata.target_name.clone(),
                 );
-                rec.record_resize(initial_viewport.0, initial_viewport.1);
+                rec.record_resize(initial_eff.stream_width, initial_eff.stream_height);
                 Some(Arc::new(rec))
             }
             Ok(None) => None,
@@ -1530,7 +1630,7 @@ async fn drive_admitted_session(
             session.id().0,
             &options,
             &metadata,
-            initial_viewport,
+            initial_stream_viewport,
             resolved_auth,
             cancel.clone(),
             policy_event_sink,
@@ -1597,6 +1697,12 @@ async fn drive_admitted_session(
         rx
     });
 
+    // Always keep the guest `vsock:3131` / QUIC `0x05` control RPC connector available for
+    // `ResizeDisplay`, while keeping `SessionFileSas` and `RbiFileTransferHandle` strictly gated
+    // on `options.transfer_policy.upload || options.transfer_policy.download`.
+    let guest_rpc_connector: Option<Arc<dyn GuestFileTransferConnector>> =
+        sandbox.file_transfer_connector.take();
+
     let file_transfer_handle: Option<Arc<RbiFileTransferHandle>> = if options.transfer_policy.upload
         || options.transfer_policy.download
     {
@@ -1632,7 +1738,7 @@ async fn drive_admitted_session(
                     options.transfer_policy.clone(),
                     metadata.clone(),
                     Arc::clone(&driver),
-                    sandbox.file_transfer_connector.take(),
+                    guest_rpc_connector.clone(),
                     policy_event_sink_for_ft,
                     cancel.clone(),
                     Arc::clone(session),
@@ -1661,8 +1767,8 @@ async fn drive_admitted_session(
 
     let mut media = AdaptiveMediaController::new(
         AdaptiveMediaConfig::default(),
-        initial_viewport.0,
-        initial_viewport.1,
+        initial_eff.stream_width,
+        initial_eff.stream_height,
     )
     .with_format(config.frame_format);
 
@@ -1679,7 +1785,7 @@ async fn drive_admitted_session(
 
         driver.apply_initial_policies(&options.transfer_policy).await?;
 
-        let mut current_viewport = initial_viewport;
+        let mut current_eff = initial_eff;
         let mut page_navigated = false;
         let mut screencast_started = false;
 
@@ -1692,9 +1798,7 @@ async fn drive_admitted_session(
                 poll_attempts = 0usize,
                 "RBI primary page target attached"
             );
-            driver
-                .set_viewport(current_viewport.0, current_viewport.1)
-                .await?;
+            driver.set_effective_viewport(current_eff).await?;
             driver.navigate(&options.url).await?;
             if !h264_transport_available {
                 driver.start_screencast(media.current_params()).await?;
@@ -1705,11 +1809,11 @@ async fn drive_admitted_session(
 
         session
             .push(RbiServerMessage::ResizeAck {
-                width: current_viewport.0,
-                height: current_viewport.1,
-                stream_width: current_viewport.0,
-                stream_height: current_viewport.1,
-                effective_dpr: 1.0,
+                width: current_eff.css_width,
+                height: current_eff.css_height,
+                stream_width: current_eff.stream_width,
+                stream_height: current_eff.stream_height,
+                effective_dpr: current_eff.effective_dpr,
             })
             .await;
         session
@@ -1739,6 +1843,14 @@ async fn drive_admitted_session(
         let nav_flush_sleep = tokio::time::sleep(Duration::ZERO);
         tokio::pin!(nav_flush_sleep);
         let mut nav_flush_armed = false;
+
+        // Server-side 500ms anti-DoS resize coalescer (1-slot latest-wins + non-blocking RPC).
+        let mut last_resize_started_at: Option<tokio::time::Instant> = None;
+        let mut pending_resize: Option<EffectiveViewport> = None;
+        let resize_cooldown_sleep = tokio::time::sleep(Duration::ZERO);
+        tokio::pin!(resize_cooldown_sleep);
+        let mut resize_cooldown_armed = false;
+        let mut in_flight_resize: Option<InFlightResizeFuture> = None;
 
         // WRBI v2 H.264 media transport state (automatic WRBI v1 CDP screencast fallback).
         struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
@@ -1818,6 +1930,203 @@ async fn drive_admitted_session(
                             })
                             .await;
                         last_nav_pushed_at = Some(tokio::time::Instant::now());
+                    }
+                }
+
+                // G-SEC-03: poll the single in-flight guest `ResizeDisplay` RPC in its own
+                // non-blocking `tokio::select!` branch so 60 fps `media_rx`, CDP events, and
+                // `Ping`/`Pong` never stall during `ffmpeg` hot-reconfiguration.
+                resize_outcome = async {
+                    match in_flight_resize.as_mut() {
+                        Some(fut) => fut.await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    in_flight_resize = None;
+                    match resize_outcome {
+                        GuestResizeOutcome::Resized {
+                            requested,
+                            actual_stream_w,
+                            actual_stream_h,
+                        } => {
+                            let applied = EffectiveViewport {
+                                stream_width: actual_stream_w,
+                                stream_height: actual_stream_h,
+                                ..requested
+                            };
+                            if applied != requested
+                                && driver.primary_page_session_id().await.is_some()
+                            {
+                                driver.set_effective_viewport(applied).await?;
+                            }
+                            current_eff = applied;
+                            if let Some(rec) = &recorder {
+                                rec.record_resize(current_eff.stream_width, current_eff.stream_height);
+                            }
+                            let _ = media
+                                .set_viewport(current_eff.stream_width, current_eff.stream_height);
+                            session
+                                .push(RbiServerMessage::ResizeAck {
+                                    width: current_eff.css_width,
+                                    height: current_eff.css_height,
+                                    stream_width: current_eff.stream_width,
+                                    stream_height: current_eff.stream_height,
+                                    effective_dpr: current_eff.effective_dpr,
+                                })
+                                .await;
+                        }
+                        GuestResizeOutcome::Failed {
+                            requested,
+                            previous,
+                            error,
+                        } => {
+                            warn!(
+                                session_id = %target_session_id,
+                                requested_stream_w = requested.stream_width,
+                                requested_stream_h = requested.stream_height,
+                                previous_stream_w = previous.stream_width,
+                                previous_stream_h = previous.stream_height,
+                                %error,
+                                "Guest ResizeDisplay RPC failed; realigning CDP and viewer to previous viewport"
+                            );
+                            current_eff = previous;
+                            if driver.primary_page_session_id().await.is_some() {
+                                driver.set_effective_viewport(current_eff).await?;
+                            }
+                            session
+                                .push(RbiServerMessage::ResizeAck {
+                                    width: current_eff.css_width,
+                                    height: current_eff.css_height,
+                                    stream_width: current_eff.stream_width,
+                                    stream_height: current_eff.stream_height,
+                                    effective_dpr: current_eff.effective_dpr,
+                                })
+                                .await;
+                        }
+                    }
+
+                    if let Some(next_eff) = pending_resize {
+                        if next_eff == current_eff {
+                            pending_resize = None;
+                            resize_cooldown_armed = false;
+                        } else {
+                            let now = tokio::time::Instant::now();
+                            let elapsed_ok = last_resize_started_at.is_none_or(|prev| {
+                                now.saturating_duration_since(prev) >= MIN_SERVER_RESIZE_INTERVAL
+                            });
+                            if elapsed_ok {
+                                pending_resize = None;
+                                resize_cooldown_armed = false;
+                                last_resize_started_at = Some(now);
+                                if driver.primary_page_session_id().await.is_some() {
+                                    driver.set_effective_viewport(next_eff).await?;
+                                }
+                                let needs_guest_rpc = guest_rpc_connector.is_some()
+                                    && h264_transport_available
+                                    && (media_rx.is_some()
+                                        || viewer_h264_active
+                                        || recorder_h264_active)
+                                    && (next_eff.stream_width != current_eff.stream_width
+                                        || next_eff.stream_height != current_eff.stream_height);
+                                if needs_guest_rpc
+                                    && let Some(conn) = guest_rpc_connector.as_ref()
+                                {
+                                    in_flight_resize = Some(Box::pin(run_guest_resize_rpc(
+                                        Arc::clone(conn),
+                                        next_eff,
+                                        current_eff,
+                                    )));
+                                } else {
+                                    current_eff = next_eff;
+                                    if let Some(rec) = &recorder {
+                                        rec.record_resize(
+                                            current_eff.stream_width,
+                                            current_eff.stream_height,
+                                        );
+                                    }
+                                    let new_params = media.set_viewport(
+                                        current_eff.stream_width,
+                                        current_eff.stream_height,
+                                    );
+                                    if !viewer_h264_active
+                                        && screencast_started
+                                        && driver.primary_page_session_id().await.is_some()
+                                    {
+                                        driver.start_screencast(new_params).await?;
+                                    }
+                                    session
+                                        .push(RbiServerMessage::ResizeAck {
+                                            width: current_eff.css_width,
+                                            height: current_eff.css_height,
+                                            stream_width: current_eff.stream_width,
+                                            stream_height: current_eff.stream_height,
+                                            effective_dpr: current_eff.effective_dpr,
+                                        })
+                                        .await;
+                                }
+                            } else if let Some(prev) = last_resize_started_at {
+                                resize_cooldown_sleep
+                                    .as_mut()
+                                    .reset(prev + MIN_SERVER_RESIZE_INTERVAL);
+                                resize_cooldown_armed = true;
+                            }
+                        }
+                    }
+                }
+
+                () = &mut resize_cooldown_sleep, if resize_cooldown_armed => {
+                    resize_cooldown_armed = false;
+                    if in_flight_resize.is_none()
+                        && let Some(next_eff) = pending_resize.take()
+                        && next_eff != current_eff
+                    {
+                        last_resize_started_at = Some(tokio::time::Instant::now());
+                        if driver.primary_page_session_id().await.is_some() {
+                            driver.set_effective_viewport(next_eff).await?;
+                        }
+                        let needs_guest_rpc = guest_rpc_connector.is_some()
+                            && h264_transport_available
+                            && (media_rx.is_some()
+                                || viewer_h264_active
+                                || recorder_h264_active)
+                            && (next_eff.stream_width != current_eff.stream_width
+                                || next_eff.stream_height != current_eff.stream_height);
+                        if needs_guest_rpc
+                            && let Some(conn) = guest_rpc_connector.as_ref()
+                        {
+                            in_flight_resize = Some(Box::pin(run_guest_resize_rpc(
+                                Arc::clone(conn),
+                                next_eff,
+                                current_eff,
+                            )));
+                        } else {
+                            current_eff = next_eff;
+                            if let Some(rec) = &recorder {
+                                rec.record_resize(
+                                    current_eff.stream_width,
+                                    current_eff.stream_height,
+                                );
+                            }
+                            let new_params = media.set_viewport(
+                                current_eff.stream_width,
+                                current_eff.stream_height,
+                            );
+                            if !viewer_h264_active
+                                && screencast_started
+                                && driver.primary_page_session_id().await.is_some()
+                            {
+                                driver.start_screencast(new_params).await?;
+                            }
+                            session
+                                .push(RbiServerMessage::ResizeAck {
+                                    width: current_eff.css_width,
+                                    height: current_eff.css_height,
+                                    stream_width: current_eff.stream_width,
+                                    stream_height: current_eff.stream_height,
+                                    effective_dpr: current_eff.effective_dpr,
+                                })
+                                .await;
+                        }
                     }
                 }
 
@@ -1990,6 +2299,93 @@ async fn drive_admitted_session(
                                     }
                                 }
                             }
+                            RbiClientMessage::Resize {
+                                width,
+                                height,
+                                device_pixel_ratio,
+                            } => {
+                                let eff = compute_effective_viewport(
+                                    width,
+                                    height,
+                                    device_pixel_ratio,
+                                    &options.session_limits,
+                                    config.profile,
+                                );
+                                if in_flight_resize.is_none()
+                                    && pending_resize.is_none()
+                                    && eff == current_eff
+                                {
+                                    continue;
+                                }
+                                let now = tokio::time::Instant::now();
+                                let cooldown_ok = last_resize_started_at.is_none_or(|prev| {
+                                    now.saturating_duration_since(prev)
+                                        >= MIN_SERVER_RESIZE_INTERVAL
+                                });
+                                if in_flight_resize.is_none() && cooldown_ok {
+                                    pending_resize = None;
+                                    resize_cooldown_armed = false;
+                                    last_resize_started_at = Some(now);
+                                    if driver.primary_page_session_id().await.is_some() {
+                                        driver.set_effective_viewport(eff).await?;
+                                    }
+                                    let needs_guest_rpc = guest_rpc_connector.is_some()
+                                        && h264_transport_available
+                                        && (media_rx.is_some()
+                                            || viewer_h264_active
+                                            || recorder_h264_active)
+                                        && (eff.stream_width != current_eff.stream_width
+                                            || eff.stream_height != current_eff.stream_height);
+                                    if needs_guest_rpc
+                                        && let Some(conn) = guest_rpc_connector.as_ref()
+                                    {
+                                        in_flight_resize = Some(Box::pin(run_guest_resize_rpc(
+                                            Arc::clone(conn),
+                                            eff,
+                                            current_eff,
+                                        )));
+                                    } else {
+                                        current_eff = eff;
+                                        if let Some(rec) = &recorder {
+                                            rec.record_resize(
+                                                current_eff.stream_width,
+                                                current_eff.stream_height,
+                                            );
+                                        }
+                                        let new_params = media.set_viewport(
+                                            current_eff.stream_width,
+                                            current_eff.stream_height,
+                                        );
+                                        if !viewer_h264_active
+                                            && screencast_started
+                                            && driver.primary_page_session_id().await.is_some()
+                                        {
+                                            driver.start_screencast(new_params).await?;
+                                        }
+                                        session
+                                            .push(RbiServerMessage::ResizeAck {
+                                                width: current_eff.css_width,
+                                                height: current_eff.css_height,
+                                                stream_width: current_eff.stream_width,
+                                                stream_height: current_eff.stream_height,
+                                                effective_dpr: current_eff.effective_dpr,
+                                            })
+                                            .await;
+                                    }
+                                } else {
+                                    // 1-slot latest-wins coalescing (`O(1)`).
+                                    pending_resize = Some(eff);
+                                    if in_flight_resize.is_none()
+                                        && !resize_cooldown_armed
+                                        && let Some(prev) = last_resize_started_at
+                                    {
+                                        resize_cooldown_sleep
+                                            .as_mut()
+                                            .reset(prev + MIN_SERVER_RESIZE_INTERVAL);
+                                        resize_cooldown_armed = true;
+                                    }
+                                }
+                            }
                             other => {
                                 if let Some(rec) = &recorder {
                                     match &other {
@@ -2007,8 +2403,16 @@ async fn drive_admitted_session(
                                                 pointer_buttons_mask &= !bit;
                                             }
                                             rec.record_pointer_input(
-                                                coord_to_u16(*x),
-                                                coord_to_u16(*y),
+                                                scale_pointer_coord_for_recording(
+                                                    *x,
+                                                    current_eff.css_width,
+                                                    current_eff.stream_width,
+                                                ),
+                                                scale_pointer_coord_for_recording(
+                                                    *y,
+                                                    current_eff.css_height,
+                                                    current_eff.stream_height,
+                                                ),
                                                 pointer_buttons_mask,
                                                 *pressed,
                                             );
@@ -2037,28 +2441,7 @@ async fn drive_admitted_session(
                                     )
                                     .await?
                                 {
-                                    InputDispatchOutcome::Resized { width, height } => {
-                                        current_viewport = (width, height);
-                                        if let Some(rec) = &recorder {
-                                            rec.record_resize(width, height);
-                                        }
-                                        let new_params = media.set_viewport(width, height);
-                                        if !viewer_h264_active
-                                            && screencast_started
-                                            && driver.primary_page_session_id().await.is_some()
-                                        {
-                                            driver.start_screencast(new_params).await?;
-                                        }
-                                        session
-                                            .push(RbiServerMessage::ResizeAck {
-                                                width,
-                                                height,
-                                                stream_width: width,
-                                                stream_height: height,
-                                                effective_dpr: 1.0,
-                                            })
-                                            .await;
-                                    }
+                                    InputDispatchOutcome::Resized { .. } => {}
                                     InputDispatchOutcome::TransferBlocked(channel) => {
                                         if let Some(rec) = &recorder {
                                             rec.record_policy_event(
@@ -2252,9 +2635,7 @@ async fn drive_admitted_session(
                                     "RBI primary page target attached"
                                 );
                             }
-                            driver
-                                .set_viewport(current_viewport.0, current_viewport.1)
-                                .await?;
+                            driver.set_effective_viewport(current_eff).await?;
                             if !page_navigated {
                                 driver.navigate(&options.url).await?;
                                 page_navigated = true;
@@ -2335,7 +2716,7 @@ async fn drive_admitted_session(
                             let (w, h) = if au.width > 0 && au.height > 0 {
                                 (au.width, au.height)
                             } else {
-                                current_viewport
+                                (current_eff.stream_width, current_eff.stream_height)
                             };
 
                             // Pre-outbox media tap: record every H.264 AU independent of viewer

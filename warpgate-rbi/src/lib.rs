@@ -56,10 +56,11 @@ pub use ip_filter::{
 };
 pub use manager::{
     BrokerSandboxLauncher, DEFAULT_BROKER_SOCKET_PATH, DEFAULT_EGRESS_SOCKET_DIR,
-    DEFAULT_MAX_SESSIONS_PER_USER, DEFAULT_MAX_TOTAL_SESSIONS, RbiClientManager, RbiManagerConfig,
-    RbiSandboxInstance, RbiSandboxLauncher, SandboxLaunchTimings, TARGET_POLL_BACKOFF_SCHEDULE,
-    TARGET_POLL_INTERVAL, TARGET_POLL_MAX_ATTEMPTS, build_guest_session_config,
-    coalesce_input_batch, perform_guest_handshake_on_stream, target_poll_delay,
+    DEFAULT_MAX_SESSIONS_PER_USER, DEFAULT_MAX_TOTAL_SESSIONS, GUEST_RESIZE_RPC_TIMEOUT,
+    MIN_SERVER_RESIZE_INTERVAL, RbiClientManager, RbiManagerConfig, RbiSandboxInstance,
+    RbiSandboxLauncher, SandboxLaunchTimings, TARGET_POLL_BACKOFF_SCHEDULE, TARGET_POLL_INTERVAL,
+    TARGET_POLL_MAX_ATTEMPTS, build_guest_session_config, coalesce_input_batch,
+    perform_guest_handshake_on_stream, scale_pointer_coord_for_recording, target_poll_delay,
 };
 pub use media::{
     AdaptiveMediaConfig, AdaptiveMediaController, BoundedFrameQueue, CachedGopFrame,
@@ -68,6 +69,7 @@ pub use media::{
     EnqueueOutcome, GopShedder, InitialGopCache, MAX_CACHED_GOP_BYTES, MAX_CACHED_GOP_FRAMES,
     MAX_DEVICE_PIXEL_RATIO, MIN_DEVICE_PIXEL_RATIO, MIN_VIEWPORT_HEIGHT, MIN_VIEWPORT_WIDTH,
     MediaStats, ScreencastParams, clamp_viewport, compute_effective_viewport,
+    effective_viewport_ceiling,
 };
 pub use origin::{NormalizedOrigin, OriginAllowlist, OriginScheme, WildcardOrigin};
 pub use policy::{

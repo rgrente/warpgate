@@ -67,6 +67,19 @@ pub struct EffectiveViewport {
     pub effective_dpr: f64,
 }
 
+/// Computes the effective even-aligned physical viewport ceiling `(ceil_w, ceil_h)` bounded by
+/// `min(target.session_limits.viewport_max, profile.max_physical_viewport())` and `>= 320x240`.
+pub fn effective_viewport_ceiling(
+    limits: &RemoteBrowserSessionLimits,
+    profile: SessionProfile,
+) -> (u16, u16) {
+    let target_max = limits.viewport_max.clone().unwrap_or_default();
+    let (profile_max_w, profile_max_h) = profile.max_physical_viewport();
+    let ceil_w = (target_max.width.min(profile_max_w) & !1).max(MIN_VIEWPORT_WIDTH);
+    let ceil_h = (target_max.height.min(profile_max_h) & !1).max(MIN_VIEWPORT_HEIGHT);
+    (ceil_w, ceil_h)
+}
+
 /// Computes a deterministic [`EffectiveViewport`] bounded by `[320x240, min(viewport_max, profile_cap)]`,
 /// sanitized `devicePixelRatio` in `[1.0, 2.0]` (quantized to `0.05` increments), and even physical
 /// stream dimensions (`& !1`) required by `libx264 yuv420p`.
@@ -85,10 +98,7 @@ pub fn compute_effective_viewport(
         _ => MIN_DEVICE_PIXEL_RATIO,
     };
 
-    let target_max = limits.viewport_max.clone().unwrap_or_default();
-    let (profile_max_w, profile_max_h) = profile.max_physical_viewport();
-    let ceil_w = (target_max.width.min(profile_max_w) & !1).max(MIN_VIEWPORT_WIDTH);
-    let ceil_h = (target_max.height.min(profile_max_h) & !1).max(MIN_VIEWPORT_HEIGHT);
+    let (ceil_w, ceil_h) = effective_viewport_ceiling(limits, profile);
 
     let css_w = req_w.clamp(MIN_VIEWPORT_WIDTH, ceil_w);
     let css_h = req_h.clamp(MIN_VIEWPORT_HEIGHT, ceil_h);

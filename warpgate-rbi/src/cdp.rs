@@ -13,7 +13,7 @@ use warpgate_common::{
 
 use crate::audit::emit_transfer_blocked;
 use crate::error::RbiError;
-use crate::media::{AdaptiveMediaController, ScreencastParams, clamp_viewport};
+use crate::media::{AdaptiveMediaController, EffectiveViewport, ScreencastParams, clamp_viewport};
 use crate::policy::SessionMetadata;
 use crate::protocol::{
     FrameFormat, KeyEventType, RbiClientMessage, RbiServerMessage, TransferChannel,
@@ -823,17 +823,40 @@ impl CdpDriver {
         Ok(())
     }
 
-    /// Sets the primary Page viewport via `Emulation.setDeviceMetricsOverride`.
+    /// Sets the primary Page viewport via `Emulation.setDeviceMetricsOverride` without altering
+    /// `--kiosk` X11 window state (`0 px` browser chrome preserved).
     pub async fn set_viewport(&self, width: u16, height: u16) -> Result<(), RbiError> {
+        self.set_effective_viewport(EffectiveViewport {
+            css_width: width,
+            css_height: height,
+            stream_width: width,
+            stream_height: height,
+            effective_dpr: 1.0,
+        })
+        .await
+    }
+
+    /// Applies an [`EffectiveViewport`] (logical CSS layout viewport + uniform HiDPI
+    /// `deviceScaleFactor`/`scale`) via `Emulation.setDeviceMetricsOverride`, preserving the
+    /// chromeless X11 `--kiosk` window (zero `Browser.setWindowBounds` calls) and keeping
+    /// `dontSetVisibleSize: true` so X11 Aura never clips `(stream_width, stream_height)` down to
+    /// `(css_width, css_height)` when `effective_dpr > 1.0`.
+    pub async fn set_effective_viewport(&self, eff: EffectiveViewport) -> Result<(), RbiError> {
         let page_sid = self
             .require_page_session_id("Emulation.setDeviceMetricsOverride")
             .await?;
         self.send_command(
             "Emulation.setDeviceMetricsOverride",
             json!({
-                "width": width,
-                "height": height,
-                "deviceScaleFactor": 1,
+                "width": eff.css_width,
+                "height": eff.css_height,
+                "deviceScaleFactor": eff.effective_dpr,
+                "scale": eff.effective_dpr,
+                "screenWidth": eff.css_width,
+                "screenHeight": eff.css_height,
+                "positionX": 0,
+                "positionY": 0,
+                "dontSetVisibleSize": true,
                 "mobile": false,
             }),
             Some(&page_sid),
