@@ -64,9 +64,10 @@ pub use manager::{
 pub use media::{
     AdaptiveMediaConfig, AdaptiveMediaController, BoundedFrameQueue, CachedGopFrame,
     DEFAULT_INITIAL_QUALITY, DEFAULT_MAX_BUFFERED_FRAME_BYTES, DEFAULT_MAX_BUFFERED_FRAMES,
-    DEFAULT_MAX_EVERY_NTH_FRAME, DEFAULT_MAX_QUALITY, DEFAULT_MIN_QUALITY, EnqueueOutcome,
-    GopShedder, InitialGopCache, MAX_CACHED_GOP_BYTES, MAX_CACHED_GOP_FRAMES, MIN_VIEWPORT_HEIGHT,
-    MIN_VIEWPORT_WIDTH, MediaStats, ScreencastParams, clamp_viewport,
+    DEFAULT_MAX_EVERY_NTH_FRAME, DEFAULT_MAX_QUALITY, DEFAULT_MIN_QUALITY, EffectiveViewport,
+    EnqueueOutcome, GopShedder, InitialGopCache, MAX_CACHED_GOP_BYTES, MAX_CACHED_GOP_FRAMES,
+    MAX_DEVICE_PIXEL_RATIO, MIN_DEVICE_PIXEL_RATIO, MIN_VIEWPORT_HEIGHT, MIN_VIEWPORT_WIDTH,
+    MediaStats, ScreencastParams, clamp_viewport, compute_effective_viewport,
 };
 pub use origin::{NormalizedOrigin, OriginAllowlist, OriginScheme, WildcardOrigin};
 pub use policy::{

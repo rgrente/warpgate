@@ -184,6 +184,16 @@ pub struct GuestSessionConfig {
     /// installed in the guest image; falls back cleanly to headless CDP screencast otherwise.
     #[serde(default)]
     pub h264_capture: bool,
+    /// Hard physical framebuffer maximum width pre-allocated on `Xvfb` (clamped by `SessionProfile`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_viewport_width: Option<u16>,
+    /// Hard physical framebuffer maximum height pre-allocated on `Xvfb` (clamped by `SessionProfile`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_viewport_height: Option<u16>,
+    /// Optional `60 fps` H.264 VBV bitrate budget in kbps (`-maxrate` / `-bufsize`, `1.0 s` VBV).
+    /// Defaults to `4000` kbps guest-side when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub h264_bitrate_kbps: Option<u32>,
 }
 
 /// Acknowledgement returned to the host after writing policy and trust store files.
@@ -370,6 +380,26 @@ impl SessionProfile {
             },
         }
     }
+
+    /// Returns the hard physical framebuffer / H.264 stream resolution ceiling `(max_w, max_h)`
+    /// enforced for this Kata microVM resource profile.
+    pub const fn max_physical_viewport(self) -> (u16, u16) {
+        match self {
+            Self::Compact => (1280, 720),
+            Self::Standard => (1920, 1080),
+            Self::HighMemory => (2560, 1440),
+        }
+    }
+
+    /// Returns the `60 fps` `libx264` VBV bitrate budget in kbps (`-maxrate` / `-bufsize`, `1.0 s`
+    /// VBV) matched to this profile's CPU/memory envelope.
+    pub const fn h264_bitrate_kbps(self) -> u32 {
+        match self {
+            Self::Compact => 2000,
+            Self::Standard => 4000,
+            Self::HighMemory => 6000,
+        }
+    }
 }
 
 /// Strictly declarative request sent from Warpgate to `warpgate-rbi-broker` over UDS.
@@ -470,6 +500,10 @@ pub enum GuestFileTransferRequest {
     CleanupUpload {
         transfer_id: Uuid,
     },
+    ResizeDisplay {
+        width: u16,
+        height: u16,
+    },
 }
 
 /// Machine-readable error code returned by `warpgate-rbi-guest` for file-transfer RPCs.
@@ -482,6 +516,8 @@ pub enum GuestFileTransferErrorCode {
     NotFound,
     SymlinkRejected,
     IoError,
+    EncoderReconfigureFailed,
+    RateLimited,
 }
 
 /// Response returned by `warpgate-rbi-guest` over `vsock:3131` (or QUIC `0x05`).
@@ -497,6 +533,10 @@ pub enum GuestFileTransferResponse {
     },
     UploadCleaned {
         transfer_id: Uuid,
+    },
+    DisplayResized {
+        width: u16,
+        height: u16,
     },
     Error {
         code: GuestFileTransferErrorCode,
@@ -629,4 +669,129 @@ where
     reader.read_exact(&mut payload).await?;
     let parsed = serde_json::from_slice(&payload)?;
     Ok(Some(parsed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_profile_viewport_and_bitrate_caps_match_spec() {
+        assert_eq!(SessionProfile::Compact.max_physical_viewport(), (1280, 720));
+        assert_eq!(
+            SessionProfile::Standard.max_physical_viewport(),
+            (1920, 1080)
+        );
+        assert_eq!(
+            SessionProfile::HighMemory.max_physical_viewport(),
+            (2560, 1440)
+        );
+
+        assert_eq!(SessionProfile::Compact.h264_bitrate_kbps(), 2000);
+        assert_eq!(SessionProfile::Standard.h264_bitrate_kbps(), 4000);
+        assert_eq!(SessionProfile::HighMemory.h264_bitrate_kbps(), 6000);
+    }
+
+    #[test]
+    fn guest_session_config_optional_viewport_and_bitrate_fields_roundtrip() {
+        let session_id = Uuid::new_v4();
+        // Legacy payload without max_viewport_* or h264_bitrate_kbps parses cleanly.
+        let legacy_json = format!(
+            r#"{{"session_id":"{session_id}","target_url":"https://example.com","viewport_width":1280,"viewport_height":720,"h264_capture":true}}"#
+        );
+        let parsed: Result<GuestSessionConfig, _> = serde_json::from_str(&legacy_json);
+        assert!(parsed.is_ok());
+        if let Ok(cfg) = parsed {
+            assert_eq!(cfg.max_viewport_width, None);
+            assert_eq!(cfg.max_viewport_height, None);
+            assert_eq!(cfg.h264_bitrate_kbps, None);
+            let encoded = serde_json::to_string(&cfg).unwrap_or_default();
+            assert!(!encoded.contains("max_viewport_width"));
+            assert!(!encoded.contains("max_viewport_height"));
+            assert!(!encoded.contains("h264_bitrate_kbps"));
+        }
+
+        // Populated payload round-trips cleanly.
+        let full_json = format!(
+            r#"{{"session_id":"{session_id}","target_url":"https://example.com","viewport_width":1280,"viewport_height":720,"h264_capture":true,"max_viewport_width":1920,"max_viewport_height":1080,"h264_bitrate_kbps":4000}}"#
+        );
+        let parsed_full: Result<GuestSessionConfig, _> = serde_json::from_str(&full_json);
+        assert!(parsed_full.is_ok());
+        if let Ok(cfg) = parsed_full {
+            assert_eq!(cfg.max_viewport_width, Some(1920));
+            assert_eq!(cfg.max_viewport_height, Some(1080));
+            assert_eq!(cfg.h264_bitrate_kbps, Some(4000));
+        }
+    }
+
+    #[test]
+    fn guest_file_transfer_resize_rpc_types_roundtrip_and_deny_unknown_fields() {
+        let req = GuestFileTransferRequest::ResizeDisplay {
+            width: 1920,
+            height: 1080,
+        };
+        let req_json = serde_json::to_string(&req).unwrap_or_default();
+        assert_eq!(
+            req_json,
+            r#"{"type":"resize_display","width":1920,"height":1080}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<GuestFileTransferRequest>(&req_json).ok(),
+            Some(req)
+        );
+        assert!(
+            serde_json::from_str::<GuestFileTransferRequest>(
+                r#"{"type":"resize_display","width":1920,"height":1080,"extra":true}"#
+            )
+            .is_err()
+        );
+
+        let resp = GuestFileTransferResponse::DisplayResized {
+            width: 1920,
+            height: 1080,
+        };
+        let resp_json = serde_json::to_string(&resp).unwrap_or_default();
+        assert_eq!(
+            resp_json,
+            r#"{"type":"display_resized","width":1920,"height":1080}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<GuestFileTransferResponse>(&resp_json).ok(),
+            Some(resp)
+        );
+        assert!(
+            serde_json::from_str::<GuestFileTransferResponse>(
+                r#"{"type":"display_resized","width":1920,"height":1080,"extra":1}"#
+            )
+            .is_err()
+        );
+
+        let err_reconf = GuestFileTransferResponse::Error {
+            code: GuestFileTransferErrorCode::EncoderReconfigureFailed,
+            message: "ffmpeg failed".to_owned(),
+        };
+        let err_reconf_json = serde_json::to_string(&err_reconf).unwrap_or_default();
+        assert_eq!(
+            err_reconf_json,
+            r#"{"type":"error","code":"encoder_reconfigure_failed","message":"ffmpeg failed"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<GuestFileTransferResponse>(&err_reconf_json).ok(),
+            Some(err_reconf)
+        );
+
+        let err_rate = GuestFileTransferResponse::Error {
+            code: GuestFileTransferErrorCode::RateLimited,
+            message: "cooldown active".to_owned(),
+        };
+        let err_rate_json = serde_json::to_string(&err_rate).unwrap_or_default();
+        assert_eq!(
+            err_rate_json,
+            r#"{"type":"error","code":"rate_limited","message":"cooldown active"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<GuestFileTransferResponse>(&err_rate_json).ok(),
+            Some(err_rate)
+        );
+    }
 }

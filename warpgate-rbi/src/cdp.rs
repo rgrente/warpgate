@@ -429,7 +429,7 @@ pub enum InputDispatchOutcome {
 }
 
 /// High-level event produced by [`CdpDriver::next_event`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum CdpDriverEvent {
     Frame(RbiServerMessage),
     TransferBlocked(TransferChannel),
@@ -1085,7 +1085,7 @@ impl CdpDriver {
                     .await?;
                 Ok(InputDispatchOutcome::Dispatched)
             }
-            RbiClientMessage::Resize { width, height } => {
+            RbiClientMessage::Resize { width, height, .. } => {
                 let (clamped_w, clamped_h) = clamp_viewport(*width, *height, limits);
                 if self.primary_page_session_id().await.is_some() {
                     self.set_viewport(clamped_w, clamped_h).await?;

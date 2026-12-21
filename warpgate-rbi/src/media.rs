@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 
 use warpgate_common::RemoteBrowserSessionLimits;
+use warpgate_rbi_broker::SessionProfile;
 use warpgate_web_clients_common::Sheddable;
 
 use crate::protocol::{FrameFormat, RbiServerMessage};
@@ -9,6 +10,10 @@ use crate::protocol::{FrameFormat, RbiServerMessage};
 pub const MIN_VIEWPORT_WIDTH: u16 = 320;
 /// Minimum allowed RBI viewport height in pixels.
 pub const MIN_VIEWPORT_HEIGHT: u16 = 240;
+/// Minimum allowed client `devicePixelRatio`.
+pub const MIN_DEVICE_PIXEL_RATIO: f32 = 1.0;
+/// Maximum allowed client `devicePixelRatio`.
+pub const MAX_DEVICE_PIXEL_RATIO: f32 = 2.0;
 
 /// Default maximum buffered droppable frames per RBI session.
 pub const DEFAULT_MAX_BUFFERED_FRAMES: usize = 16;
@@ -40,6 +45,85 @@ pub fn clamp_viewport(width: u16, height: u16, limits: &RemoteBrowserSessionLimi
         (width.clamp(MIN_VIEWPORT_WIDTH, max_w) & !1).max(MIN_VIEWPORT_WIDTH),
         (height.clamp(MIN_VIEWPORT_HEIGHT, max_h) & !1).max(MIN_VIEWPORT_HEIGHT),
     )
+}
+
+/// Deterministic logical CSS and even-aligned physical stream viewport computed from a client's
+/// requested dimensions, optional `devicePixelRatio`, target `session_limits.viewport_max`, and
+/// active Kata [`SessionProfile`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EffectiveViewport {
+    /// Logical CSS layout viewport width in pixels (`Emulation.setDeviceMetricsOverride.width`
+    /// and coordinate space for CDP `Input.dispatchMouseEvent`).
+    pub css_width: u16,
+    /// Logical CSS layout viewport height in pixels.
+    pub css_height: u16,
+    /// Even-aligned physical framebuffer/stream width (`& !1`, `ffmpeg -video_size`,
+    /// and `<canvas>.width`).
+    pub stream_width: u16,
+    /// Even-aligned physical framebuffer/stream height (`& !1`).
+    pub stream_height: u16,
+    /// Uniform scale factor (`stream_width / css_width`, in `[1.0, 2.0]`) passed as
+    /// `deviceScaleFactor` to Chromium CDP.
+    pub effective_dpr: f64,
+}
+
+/// Computes a deterministic [`EffectiveViewport`] bounded by `[320x240, min(viewport_max, profile_cap)]`,
+/// sanitized `devicePixelRatio` in `[1.0, 2.0]` (quantized to `0.05` increments), and even physical
+/// stream dimensions (`& !1`) required by `libx264 yuv420p`.
+pub fn compute_effective_viewport(
+    req_w: u16,
+    req_h: u16,
+    raw_dpr: Option<f32>,
+    limits: &RemoteBrowserSessionLimits,
+    profile: SessionProfile,
+) -> EffectiveViewport {
+    let dpr = match raw_dpr {
+        Some(v) if v.is_finite() && v > MIN_DEVICE_PIXEL_RATIO => {
+            let clamped = v.clamp(MIN_DEVICE_PIXEL_RATIO, MAX_DEVICE_PIXEL_RATIO);
+            (clamped * 20.0).round() / 20.0
+        }
+        _ => MIN_DEVICE_PIXEL_RATIO,
+    };
+
+    let target_max = limits.viewport_max.clone().unwrap_or_default();
+    let (profile_max_w, profile_max_h) = profile.max_physical_viewport();
+    let ceil_w = (target_max.width.min(profile_max_w) & !1).max(MIN_VIEWPORT_WIDTH);
+    let ceil_h = (target_max.height.min(profile_max_h) & !1).max(MIN_VIEWPORT_HEIGHT);
+
+    let css_w = req_w.clamp(MIN_VIEWPORT_WIDTH, ceil_w);
+    let css_h = req_h.clamp(MIN_VIEWPORT_HEIGHT, ceil_h);
+
+    let fit_dpr = dpr
+        .min(f32::from(ceil_w) / f32::from(css_w))
+        .min(f32::from(ceil_h) / f32::from(css_h))
+        .max(MIN_DEVICE_PIXEL_RATIO);
+
+    let stream_w =
+        ((f32::from(css_w) * fit_dpr).round() as u16).clamp(MIN_VIEWPORT_WIDTH, ceil_w) & !1;
+    let stream_h =
+        ((f32::from(css_h) * fit_dpr).round() as u16).clamp(MIN_VIEWPORT_HEIGHT, ceil_h) & !1;
+
+    if (fit_dpr - MIN_DEVICE_PIXEL_RATIO).abs() < f32::EPSILON {
+        EffectiveViewport {
+            css_width: stream_w,
+            css_height: stream_h,
+            stream_width: stream_w,
+            stream_height: stream_h,
+            effective_dpr: 1.0,
+        }
+    } else {
+        let effective_dpr = (f64::from(stream_w) / f64::from(css_w)).clamp(
+            f64::from(MIN_DEVICE_PIXEL_RATIO),
+            f64::from(MAX_DEVICE_PIXEL_RATIO),
+        );
+        EffectiveViewport {
+            css_width: css_w,
+            css_height: css_h,
+            stream_width: stream_w,
+            stream_height: stream_h,
+            effective_dpr,
+        }
+    }
 }
 
 /// Result of pushing a message into [`BoundedFrameQueue`].
@@ -600,6 +684,192 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(clamp_viewport(500, 500, &tiny_odd_limits), (320, 240));
+    }
+
+    #[test]
+    fn nt_res_01_effective_viewport_clamps_to_profile_and_target_ceilings() {
+        let permissive_limits = RemoteBrowserSessionLimits {
+            viewport_max: Some(RemoteBrowserViewport {
+                width: 7680,
+                height: 4320,
+            }),
+            ..Default::default()
+        };
+
+        let profiles = [
+            (SessionProfile::Compact, 1280u16, 720u16),
+            (SessionProfile::Standard, 1920u16, 1080u16),
+            (SessionProfile::HighMemory, 2560u16, 1440u16),
+        ];
+
+        for (profile, cap_w, cap_h) in profiles {
+            for (req_w, req_h) in [(0u16, 0u16), (100, 100)] {
+                let eff =
+                    compute_effective_viewport(req_w, req_h, None, &permissive_limits, profile);
+                assert_eq!(eff.css_width, 320);
+                assert_eq!(eff.css_height, 240);
+                assert_eq!(eff.stream_width, 320);
+                assert_eq!(eff.stream_height, 240);
+                assert!((eff.effective_dpr - 1.0).abs() < f64::EPSILON);
+            }
+
+            for (req_w, req_h) in [(7680u16, 4320u16), (16384, 16384)] {
+                let eff =
+                    compute_effective_viewport(req_w, req_h, None, &permissive_limits, profile);
+                assert_eq!(eff.css_width, cap_w);
+                assert_eq!(eff.css_height, cap_h);
+                assert_eq!(eff.stream_width, cap_w);
+                assert_eq!(eff.stream_height, cap_h);
+                assert_eq!(eff.stream_width % 2, 0);
+                assert_eq!(eff.stream_height % 2, 0);
+                assert!((eff.effective_dpr - 1.0).abs() < f64::EPSILON);
+            }
+        }
+
+        // Target viewport_max tighter than HighMemory profile cap must still bind.
+        let tight_limits = RemoteBrowserSessionLimits {
+            viewport_max: Some(RemoteBrowserViewport {
+                width: 1600,
+                height: 900,
+            }),
+            ..Default::default()
+        };
+        let eff = compute_effective_viewport(
+            7680,
+            4320,
+            Some(2.0),
+            &tight_limits,
+            SessionProfile::HighMemory,
+        );
+        assert_eq!(eff.css_width, 1600);
+        assert_eq!(eff.css_height, 900);
+        assert_eq!(eff.stream_width, 1600);
+        assert_eq!(eff.stream_height, 900);
+    }
+
+    #[test]
+    fn nt_res_02_effective_viewport_enforces_even_alignment_for_yuv420p() {
+        let default_limits = RemoteBrowserSessionLimits::default();
+        let odd_req = compute_effective_viewport(
+            1365,
+            767,
+            Some(1.0),
+            &default_limits,
+            SessionProfile::Standard,
+        );
+        assert_eq!(odd_req.css_width, 1364);
+        assert_eq!(odd_req.css_height, 766);
+        assert_eq!(odd_req.stream_width, 1364);
+        assert_eq!(odd_req.stream_height, 766);
+        assert_eq!(odd_req.stream_width % 2, 0);
+        assert_eq!(odd_req.stream_height % 2, 0);
+        assert!((odd_req.effective_dpr - 1.0).abs() < f64::EPSILON);
+
+        let tiny_odd_limits = RemoteBrowserSessionLimits {
+            viewport_max: Some(RemoteBrowserViewport {
+                width: 319,
+                height: 239,
+            }),
+            ..Default::default()
+        };
+        let tiny_eff = compute_effective_viewport(
+            500,
+            500,
+            Some(2.0),
+            &tiny_odd_limits,
+            SessionProfile::Standard,
+        );
+        assert_eq!(tiny_eff.css_width, 320);
+        assert_eq!(tiny_eff.css_height, 240);
+        assert_eq!(tiny_eff.stream_width, 320);
+        assert_eq!(tiny_eff.stream_height, 240);
+        assert_eq!(tiny_eff.stream_width % 2, 0);
+        assert_eq!(tiny_eff.stream_height % 2, 0);
+        assert!((tiny_eff.effective_dpr - 1.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn nt_res_03_effective_viewport_sanitizes_dpr_and_fits_hidpi_under_profile_cap() {
+        let default_limits = RemoteBrowserSessionLimits::default();
+        let bad_dprs = [
+            None,
+            Some(f32::NAN),
+            Some(f32::INFINITY),
+            Some(f32::NEG_INFINITY),
+            Some(0.0),
+            Some(-2.0),
+            Some(0.5),
+            Some(1.0),
+        ];
+
+        for raw_dpr in bad_dprs {
+            let eff = compute_effective_viewport(
+                1280,
+                720,
+                raw_dpr,
+                &default_limits,
+                SessionProfile::Standard,
+            );
+            assert!(eff.effective_dpr.is_finite());
+            assert!((eff.effective_dpr - 1.0).abs() < f64::EPSILON);
+            assert_eq!(eff.css_width, 1280);
+            assert_eq!(eff.css_height, 720);
+            assert_eq!(eff.stream_width, 1280);
+            assert_eq!(eff.stream_height, 720);
+        }
+
+        // Extreme DPR (99.0) clamps to <= 2.0 and fits within Standard 1920x1080 cap.
+        let extreme = compute_effective_viewport(
+            640,
+            360,
+            Some(99.0),
+            &default_limits,
+            SessionProfile::Standard,
+        );
+        assert!(extreme.effective_dpr.is_finite());
+        assert!(extreme.effective_dpr <= 2.0);
+        assert_eq!(extreme.css_width, 640);
+        assert_eq!(extreme.css_height, 360);
+        assert_eq!(extreme.stream_width, 1280);
+        assert_eq!(extreme.stream_height, 720);
+        assert!((extreme.effective_dpr - 2.0).abs() < 1e-6);
+
+        // 1280x720 @ dpr=2.0 on Standard -> css=1280x720, stream=1920x1080, effective_dpr=1.5
+        let std_hidpi = compute_effective_viewport(
+            1280,
+            720,
+            Some(2.0),
+            &default_limits,
+            SessionProfile::Standard,
+        );
+        assert!(std_hidpi.effective_dpr.is_finite());
+        assert_eq!(std_hidpi.css_width, 1280);
+        assert_eq!(std_hidpi.css_height, 720);
+        assert_eq!(std_hidpi.stream_width, 1920);
+        assert_eq!(std_hidpi.stream_height, 1080);
+        assert!((std_hidpi.effective_dpr - 1.5).abs() < 1e-6);
+
+        // 1280x720 @ dpr=2.0 on HighMemory (with permissive viewport_max) -> stream=2560x1440, effective_dpr=2.0
+        let high_limits = RemoteBrowserSessionLimits {
+            viewport_max: Some(RemoteBrowserViewport {
+                width: 2560,
+                height: 1440,
+            }),
+            ..Default::default()
+        };
+        let high_hidpi = compute_effective_viewport(
+            1280,
+            720,
+            Some(2.0),
+            &high_limits,
+            SessionProfile::HighMemory,
+        );
+        assert!(high_hidpi.effective_dpr.is_finite());
+        assert_eq!(high_hidpi.css_width, 1280);
+        assert_eq!(high_hidpi.css_height, 720);
+        assert_eq!(high_hidpi.stream_width, 2560);
+        assert_eq!(high_hidpi.stream_height, 1440);
+        assert!((high_hidpi.effective_dpr - 2.0).abs() < 1e-6);
     }
 
     #[test]

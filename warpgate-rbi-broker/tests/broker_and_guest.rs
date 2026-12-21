@@ -923,6 +923,9 @@ async fn guest_single_shot_handshake_writes_policy_and_ca_with_0755_0644_and_clo
         viewport_width: Some(1600),
         viewport_height: Some(900),
         h264_capture: false,
+        max_viewport_width: None,
+        max_viewport_height: None,
+        h264_bitrate_kbps: None,
     };
 
     let sock_clone = control_sock.clone();
@@ -1064,6 +1067,9 @@ fn chromium_managed_policy_disables_encrypted_client_hello_across_configs() {
         viewport_width: Some(1280),
         viewport_height: Some(720),
         h264_capture: false,
+        max_viewport_width: None,
+        max_viewport_height: None,
+        h264_bitrate_kbps: None,
     };
     let permissive_cfg = GuestSessionConfig {
         session_id: Uuid::new_v4(),
@@ -1081,6 +1087,9 @@ fn chromium_managed_policy_disables_encrypted_client_hello_across_configs() {
         viewport_width: Some(1920),
         viewport_height: Some(1080),
         h264_capture: true,
+        max_viewport_width: None,
+        max_viewport_height: None,
+        h264_bitrate_kbps: None,
     };
 
     for cfg in [&restrictive_cfg, &permissive_cfg] {
@@ -1513,6 +1522,9 @@ async fn guest_handshake_bridges_open_control_stream_to_child_cdp_fds_3_and_4() 
         viewport_width: Some(1280),
         viewport_height: Some(720),
         h264_capture: false,
+        max_viewport_width: None,
+        max_viewport_height: None,
+        h264_bitrate_kbps: None,
     };
 
     let sock_clone = control_sock.clone();
@@ -3001,6 +3013,9 @@ async fn guest_file_transfer_stage_pull_unlink_symlink_and_traversal() {
         viewport_width: Some(1280),
         viewport_height: Some(720),
         h264_capture: false,
+        max_viewport_width: None,
+        max_viewport_height: None,
+        h264_bitrate_kbps: None,
     };
     let managed = build_chromium_managed_policy(&dl_cfg, DEFAULT_GUEST_PROXY_ADDR);
     assert_eq!(managed["DownloadRestrictions"], 0);

@@ -39,6 +39,9 @@ struct CreateWebRbiSessionBody {
     /// Initial viewport dimensions requested by the browser; clamped to `session_limits.viewport_max`.
     width: Option<u16>,
     height: Option<u16>,
+    /// Optional client `window.devicePixelRatio` (clamped server-side to `[1.0, 2.0]`).
+    #[oai(default)]
+    device_pixel_ratio: Option<f32>,
 }
 
 #[derive(Object)]
@@ -596,12 +599,13 @@ impl Api {
             session,
             body.target_id,
             |authorization, proof, post_approval_check| {
-                manager.create_session(
+                manager.create_session_with_dpr(
                     ctx.services(),
                     authorization,
                     proof,
                     remote_address,
                     body.width.zip(body.height),
+                    body.device_pixel_ratio,
                     post_approval_check,
                 )
             },

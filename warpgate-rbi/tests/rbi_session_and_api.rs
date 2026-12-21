@@ -323,6 +323,9 @@ fn sheddable_marks_only_frame_droppable() {
     let resize_ack = RbiServerMessage::ResizeAck {
         width: 1280,
         height: 720,
+        stream_width: 1280,
+        stream_height: 720,
+        effective_dpr: 1.0,
     };
     let transfer_blocked = RbiServerMessage::TransferBlocked {
         channel: TransferChannel::Download,
@@ -366,6 +369,9 @@ fn bounded_frame_queue_evicts_oldest_on_count_and_byte_limits_preserving_control
             .push(RbiServerMessage::ResizeAck {
                 width: 800,
                 height: 600,
+                stream_width: 800,
+                stream_height: 600,
+                effective_dpr: 1.0,
             })
             .dropped_frames,
         0
@@ -420,7 +426,10 @@ fn bounded_frame_queue_evicts_oldest_on_count_and_byte_limits_preserving_control
         drained[1],
         RbiServerMessage::ResizeAck {
             width: 800,
-            height: 600
+            height: 600,
+            stream_width: 800,
+            stream_height: 600,
+            ..
         }
     ));
     assert!(matches!(drained[2], RbiServerMessage::Frame { seq: 5, .. }));
@@ -2959,6 +2968,9 @@ fn server_message_to_binary_frame_encodes_wrbi_v1_header_and_rejects_non_frames(
         RbiServerMessage::ResizeAck {
             width: 1280,
             height: 720,
+            stream_width: 1280,
+            stream_height: 720,
+            effective_dpr: 1.0,
         }
         .to_binary_frame()
         .is_none()
@@ -3077,12 +3089,18 @@ fn api_encode_server_ws_message_falls_back_to_text_on_invalid_base64_frame() {
     match encode_server_ws_message(&RbiServerMessage::ResizeAck {
         width: 1024,
         height: 768,
+        stream_width: 1024,
+        stream_height: 768,
+        effective_dpr: 1.0,
     }) {
         poem::web::websocket::Message::Text(text) => {
             let parsed: Value = serde_json::from_str(&text).unwrap();
             assert_eq!(parsed["type"], "resize_ack");
             assert_eq!(parsed["width"], 1024);
             assert_eq!(parsed["height"], 768);
+            assert_eq!(parsed["stream_width"], 1024);
+            assert_eq!(parsed["stream_height"], 768);
+            assert_eq!(parsed["effective_dpr"], 1.0);
         }
         other => panic!("expected Message::Text for ResizeAck, got {other:?}"),
     }

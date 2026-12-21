@@ -3075,6 +3075,14 @@ where
             }
             write_frame(&mut stream, &Resp::UploadCleaned { transfer_id }).await?;
         }
+        Req::ResizeDisplay { .. } => {
+            send_ft_error(
+                &mut stream,
+                ErrCode::InvalidRequest,
+                "display resize not enabled on this handler",
+            )
+            .await?;
+        }
     }
 
     Ok(())

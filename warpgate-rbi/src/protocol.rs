@@ -326,6 +326,8 @@ pub enum RbiClientMessage {
     Resize {
         width: u16,
         height: u16,
+        #[serde(default)]
+        device_pixel_ratio: Option<f32>,
     },
     ClipboardPaste {
         text: String,
@@ -389,7 +391,7 @@ impl RbiClientMessage {
 }
 
 /// Messages sent from Warpgate to the browser viewer over `/api/web-rbi/sessions/:id/stream`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RbiServerMessage {
     Phase(SessionPhase),
@@ -411,8 +413,16 @@ pub enum RbiServerMessage {
         is_keyframe: bool,
     },
     ResizeAck {
+        /// Clamped logical CSS viewport width (input coordinate space).
         width: u16,
+        /// Clamped logical CSS viewport height (input coordinate space).
         height: u16,
+        /// Physical encoded video/framebuffer width (`& !1`).
+        stream_width: u16,
+        /// Physical encoded video/framebuffer height (`& !1`).
+        stream_height: u16,
+        /// Applied CDP `deviceScaleFactor`.
+        effective_dpr: f64,
     },
     TransferBlocked {
         channel: TransferChannel,
@@ -797,5 +807,61 @@ mod tests {
         assert!(!msg.is_droppable());
         assert!(msg.to_binary_frame().is_none());
         assert_eq!(msg.payload_bytes(), 0);
+    }
+
+    #[test]
+    fn nt_res_09_resize_wire_backward_compatibility_and_deny_unknown_fields() {
+        let legacy = RbiClientMessage::parse(r#"{"type":"resize","width":1280,"height":720}"#)
+            .expect("legacy resize without device_pixel_ratio must parse");
+        assert_eq!(
+            legacy,
+            RbiClientMessage::Resize {
+                width: 1280,
+                height: 720,
+                device_pixel_ratio: None,
+            }
+        );
+        assert!(legacy.is_user_activity());
+
+        let hidpi = RbiClientMessage::parse(
+            r#"{"type":"resize","width":1280,"height":720,"device_pixel_ratio":1.5}"#,
+        )
+        .expect("resize with device_pixel_ratio must parse");
+        assert_eq!(
+            hidpi,
+            RbiClientMessage::Resize {
+                width: 1280,
+                height: 720,
+                device_pixel_ratio: Some(1.5),
+            }
+        );
+
+        // Fail-closed on unknown fields.
+        assert!(
+            RbiClientMessage::parse(
+                r#"{"type":"resize","width":1280,"height":720,"raw_cdp":"Runtime.evaluate"}"#
+            )
+            .is_err()
+        );
+        assert!(
+            RbiClientMessage::parse(
+                r#"{"type":"resize","width":1280,"height":720,"device_pixel_ratio":1.5,"extra":1}"#
+            )
+            .is_err()
+        );
+
+        let ack = RbiServerMessage::ResizeAck {
+            width: 1280,
+            height: 720,
+            stream_width: 1920,
+            stream_height: 1080,
+            effective_dpr: 1.5,
+        };
+        assert_eq!(
+            ack.to_json_string(),
+            r#"{"type":"resize_ack","width":1280,"height":720,"stream_width":1920,"stream_height":1080,"effective_dpr":1.5}"#
+        );
+        assert!(!ack.is_droppable());
+        assert!(ack.to_binary_frame().is_none());
     }
 }

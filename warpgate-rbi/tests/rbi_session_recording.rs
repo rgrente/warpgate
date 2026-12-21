@@ -383,6 +383,7 @@ async fn wrbi_v2_records_all_frames_pre_outbox_even_for_wrbi_v1_or_slow_viewer_a
     session.send_input(RbiClientMessage::Resize {
         width: 1440,
         height: 900,
+        device_pixel_ratio: None,
     });
     session.send_input(RbiClientMessage::MouseButton {
         x: 320.0,

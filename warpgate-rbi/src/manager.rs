@@ -450,6 +450,9 @@ pub fn build_guest_session_config(
         viewport_width: Some(viewport.0),
         viewport_height: Some(viewport.1),
         h264_capture: false,
+        max_viewport_width: None,
+        max_viewport_height: None,
+        h264_bitrate_kbps: None,
     }
 }
 
@@ -1255,6 +1258,30 @@ impl RbiClientManager {
         viewport: Option<(u16, u16)>,
         post_approval_check: PostApprovalCheck,
     ) -> Result<UserSessionId, WarpgateError> {
+        self.create_session_with_dpr(
+            services,
+            authorization,
+            proof,
+            remote_address,
+            viewport,
+            None,
+            post_approval_check,
+        )
+        .await
+    }
+
+    /// Creates, registers, and launches an RBI session with an optional client `devicePixelRatio`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_session_with_dpr(
+        &self,
+        services: &Services,
+        authorization: TargetAuthorization,
+        proof: Option<AuthorizationProofSource>,
+        remote_address: Option<SocketAddr>,
+        viewport: Option<(u16, u16)>,
+        device_pixel_ratio: Option<f32>,
+        post_approval_check: PostApprovalCheck,
+    ) -> Result<UserSessionId, WarpgateError> {
         let authorization = authorization.narrow::<TargetRemoteBrowserOptions>()?;
         let user_id = authorization.user_info().id;
         let username = authorization.user_info().username.clone();
@@ -1310,6 +1337,7 @@ impl RbiClientManager {
                 proof,
                 remote_address,
                 viewport,
+                device_pixel_ratio,
                 post_approval_check,
                 config,
                 launcher,
@@ -1331,6 +1359,7 @@ async fn run_session(
     proof: Option<AuthorizationProofSource>,
     remote_address: Option<SocketAddr>,
     requested_viewport: Option<(u16, u16)>,
+    _requested_dpr: Option<f32>,
     post_approval_check: PostApprovalCheck,
     config: RbiManagerConfig,
     launcher: Arc<dyn RbiSandboxLauncher>,
@@ -1678,6 +1707,9 @@ async fn drive_admitted_session(
             .push(RbiServerMessage::ResizeAck {
                 width: current_viewport.0,
                 height: current_viewport.1,
+                stream_width: current_viewport.0,
+                stream_height: current_viewport.1,
+                effective_dpr: 1.0,
             })
             .await;
         session
@@ -2018,7 +2050,13 @@ async fn drive_admitted_session(
                                             driver.start_screencast(new_params).await?;
                                         }
                                         session
-                                            .push(RbiServerMessage::ResizeAck { width, height })
+                                            .push(RbiServerMessage::ResizeAck {
+                                                width,
+                                                height,
+                                                stream_width: width,
+                                                stream_height: height,
+                                                effective_dpr: 1.0,
+                                            })
                                             .await;
                                     }
                                     InputDispatchOutcome::TransferBlocked(channel) => {
