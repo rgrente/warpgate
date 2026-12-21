@@ -20,8 +20,8 @@ This change specifies **Warpgate `1.2b` (`rbi-dynamic-viewport-resize` / `MEA-12
 
 ## Target Stream & Git Lineage
 
-- **Primary implementation stream**: `rgrente/warpgate` (`origin`) `v0.32.0+` Trajectoire C convergence lineage on **`integration/v032`** (scheduled after completion of `MEA-140` Lots A–E).
-- **Guest OCI image & local preview**: `warpgate-rbi-broker/deploy/Containerfile` (pinned Debian 13 `trixie` adding `x11-xserver-utils` for `xrandr` under UID 1000 + seccomp-BPF) and `/srv/data/projects/warpgate-dev-preview/mvp`.
+- **Active feature branch (Human-Gated Step 4 of `MEA-163`)**: `rgrente/warpgate` (`origin`) dedicated branch **`feat/rbi-perf-fluidity`** (continuing from human-validated Step 3c commit `f68c413f`). **Zero push or merge onto `integration/v032` or `main` before Romain's explicit post-preview `GO`** (post-validation convergence tracked in `rbi-perf-fluidity-pipeline` `CONV-1`).
+- **Guest OCI image & minimalist preview**: `warpgate-rbi-broker/deploy/Containerfile` (pinned Debian 13 `trixie` adding `x11-xserver-utils` for `xrandr` under UID 1000 + seccomp-BPF) deployed to `/srv/data/projects/warpgate-dev-preview/rbi-minimal/` (`https://10.10.10.33:18892`, 3 lightweight containers, `--warm-pool-size 1`).
 - **Companion repositories**: `/srv/data/projects/warpgate-portal` (`master` @ `db22aef`) — zero changes required (delegates to `/@warpgate/#/web-rbi/start/:id`).
 - **Upstream & PR #3090 boundary (strictly read-only)**:
   - **Zero writes** to `warp-tech/warpgate` (`upstream`).
@@ -30,21 +30,22 @@ This change specifies **Warpgate `1.2b` (`rbi-dynamic-viewport-resize` / `MEA-12
 
 ## What Changes
 
-- **Kata `SessionProfile` Physical Resolution/Bitrate Ceilings, DPR Scaling & Even-Pixel Alignment (`warpgate-rbi`, `warpgate-rbi-broker`)**:
-  - Enforce hard physical encoded resolution and bitrate ceilings per `SessionProfile`, intersected with `target.session_limits.viewport_max`:
-    - `Compact` (`1 vCPU, 1024 MiB`): max **`1280 × 720`** (`921,600` px, `-maxrate 1500k -bufsize 3000k`),
-    - `Standard` (`2 vCPU, 1536 MiB`): max **`1920 × 1080`** (`2,073,600` px, `-maxrate 2500k -bufsize 5000k`),
-    - `HighMemory` (`2 vCPU, 3072 MiB`): max **`2560 × 1440`** (`3,686,400` px, `-maxrate 4500k -bufsize 9000k`).
+- **Kata `SessionProfile` Physical Resolution/Bitrate Ceilings (`60 fps`), DPR Scaling & Even-Pixel Alignment (`warpgate-rbi`, `warpgate-rbi-broker`)**:
+  - Enforce hard physical encoded resolution and `60 fps` `1.0 s`-VBV bitrate ceilings per `SessionProfile`, intersected with `target.session_limits.viewport_max`:
+    - `Compact` (`1 vCPU, 1024 MiB`): max **`1280 × 720`** (`921,600` px, `-maxrate 2000k -bufsize 2000k`),
+    - `Standard` (`3 vCPU, 1536 MiB`): max **`1920 × 1080`** (`2,073,600` px, `-maxrate 4000k -bufsize 4000k`),
+    - `HighMemory` (`3 vCPU, 3072 MiB`): max **`2560 × 1440`** (`3,686,400` px, `-maxrate 6000k -bufsize 6000k`).
   - Clamp optional client `device_pixel_ratio` into `[1.0, 2.0]`, scale uniformly so `(css_w * effective_dpr, css_h * effective_dpr)` never exceeds the effective physical bounding box or pixel budget, and align physical dimensions `(stream_width, stream_height)` to even integers (`& !1`, `>= 320×240`) so `libx264 yuv420p` never fails on odd browser window sizes.
 - **Server-Side Anti-DoS Rate-Limiting & Latest-Wins Coalescing (`warpgate-rbi`)**:
   - Enforce a server-side minimum resize interval (`MIN_SERVER_RESIZE_INTERVAL = 500ms`) with a bounded 1-slot latest-wins coalescer (`pending_resize: Option<EffectiveViewport>`) and no-op deduplication so malicious raw WebSocket `Resize` floods cannot fork-bomb guest `ffmpeg` / `xrandr` processes or exhaust microVM `pids.max`.
-- **Synchronized CDP Top-Level Window + Guest `Xvfb`/RANDR + Live `ffmpeg` Reconfiguration (`warpgate-rbi`, `warpgate-rbi-broker`)**:
-  - Boot `Xvfb` at `<max_stream_width>x<max_stream_height>x24 +extension RANDR -nolisten tcp -noreset` (`~7.9 MiB` on `Standard`, `~14.1 MiB` on `HighMemory`), ensuring `x11grab` at `+0,0` can never hit X11 `BadMatch` out-of-bounds errors.
+- **Synchronized Chromeless `--kiosk` X11 + Guest `Xvfb`/RANDR + Live `60 fps` FLV `ffmpeg` Reconfiguration + Single-Navigation `about:blank` & Warm Pool (`warpgate-rbi`, `warpgate-rbi-broker`)**:
+  - Boot `Xvfb` at `<max_stream_width>x<max_stream_height>x24 +extension RANDR -nolisten tcp -noreset` (`~7.9 MiB` on `Standard`, `~14.1 MiB` on `HighMemory`), ensuring `x11grab` at `+0,0` can never hit X11 `BadMatch` out-of-bounds errors, and launch Chromium in X11 chromeless `--kiosk` mode (`--window-position=0,0 --window-size=<max_stream_width>,<max_stream_height>`) initially pointing at `"about:blank"` so `CdpDriver` attaches policies, `CURSOR_OBSERVER_SCRIPT`, and initial `EffectiveViewport` before executing a single `Page.navigate(&options.url)` (eliminating double initial navigation while keeping strict `http://`/`https://` validation on `GuestSessionConfig.target_url`).
+  - Enable `--warm-pool-size 1` (`--max-sessions 3`) on `rbi-minimal` (`warpgate-rbi-broker`) so 1 secret-free pre-booted Kata microVM stands ready ahead of the single-shot `GuestSessionConfig` handshake.
   - Keep the existing `VMADDR_CID_HOST`-verified guest RPC listener (`vsock:3131` / remote QUIC `0x05`) active for all sessions (while keeping `/run/warpgate-rbi-guest/sas` creation and `StageUpload`/`PullDownload`/`CleanupUpload` strictly gated on `transfer_policy.upload || transfer_policy.download`) and add a declarative `ResizeDisplay { width, height }` RPC.
-  - On resize: update Chromium's X11 window bounds (`Browser.getWindowForTarget` + `Browser.setWindowBounds` at `(0, 0, stream_width, stream_height)`) and CSS metrics (`Emulation.setDeviceMetricsOverride` with `width: css_w, height: css_h, deviceScaleFactor: effective_dpr`), then instruct `warpgate-rbi-guest` to serialize stopping the old `ffmpeg` child (`SIGTERM` → reap), run best-effort privilege-dropped/seccomp-filtered `xrandr` update, and spawn a fresh `ffmpeg` H.264 encoder writing an immediate `[SPS][PPS][IDR]` keyframe AU onto the **existing persistent `vsock:3130` / QUIC `0x04` media stream**.
+  - On resize: update CDP viewport/HiDPI rasterization (`Emulation.setDeviceMetricsOverride` with `width: css_w, height: css_h, deviceScaleFactor: effective_dpr, scale: effective_dpr`, **preserving X11 `--kiosk` fullscreen state with `0 px` browser chrome and never transitioning a `--kiosk` window to `windowState: "normal"`**), then instruct `warpgate-rbi-guest` to serialize stopping the old `ffmpeg` child (`SIGTERM` → reap), run best-effort privilege-dropped/seccomp-filtered `xrandr` update, and spawn a fresh `60 fps` `-flush_packets 1 -f flv pipe:1` `ffmpeg` H.264 encoder read by `FlvH264AuReader` (with session-monotonic `timestamp_ms`) writing an immediate `[SPS][PPS][IDR]` keyframe AU onto the **existing persistent `vsock:3130` / QUIC `0x04` media stream**.
   - **Fail-safe recovery**: if `xrandr` is absent or refuses a mode, capture continues seamlessly on the pre-allocated `<max_w>x<max_h>` `Xvfb` root screen; if the new `ffmpeg` fails to start, the guest rolls back to the prior working resolution (and if H.264 capture becomes unavailable, `warpgate-rbi` falls back automatically to WRBI v1 CDP `Page.startScreencast` without dropping the user's session).
-- **HiDPI-Accurate `WebRbi.svelte` Viewer & Recording Timeline Consistency (`warpgate-web`, `warpgate-core`)**:
-  - Observe both `ResizeObserver` and `devicePixelRatio` changes (`250ms` client debounce) in `WebRbi.svelte`, pass optional `device_pixel_ratio` on `POST /@warpgate/api/web-rbi/sessions` and `RbiClientMessage::Resize`, enrich `RbiServerMessage::ResizeAck` with `stream_width`, `stream_height`, and `effective_dpr` so `<canvas>` renders sharp physical pixels while `canvasCoords()` dispatches exact `1:1` CSS layout coordinates to CDP, and scale `RemoteBrowserRecorder` `PointerInput` coordinates to match recorded physical video frames.
+- **Flicker-Free HiDPI-Accurate `WebRbi.svelte` Viewer & Recording Timeline Consistency (`warpgate-web`, `warpgate-core`)**:
+  - Observe both `ResizeObserver` and `devicePixelRatio` changes (`250ms` client debounce) in `WebRbi.svelte`, pass optional `device_pixel_ratio` on `POST /@warpgate/api/web-rbi/sessions` and `RbiClientMessage::Resize`, enrich `RbiServerMessage::ResizeAck` with `stream_width`, `stream_height`, and `effective_dpr` so `<canvas>` updates its physical backing size atomically on the first decoded frame of the new resolution (`0` black-flash clear) while `canvasCoords()` dispatches exact `1:1` CSS layout coordinates to CDP, and scale `RemoteBrowserRecorder` `PointerInput` coordinates to match recorded physical video frames.
 
 ## Capabilities
 

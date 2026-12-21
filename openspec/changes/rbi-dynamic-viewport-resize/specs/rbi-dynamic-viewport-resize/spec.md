@@ -18,12 +18,12 @@ Warpgate SHALL enforce server-side rate-limiting and single-slot coalescing on i
 - **WHEN** a client sends a rapid burst of WebSocket `Resize` messages within the server cooldown window (`500ms`) or sends duplicate dimensions matching the active viewport
 - **THEN** `warpgate-rbi` SHALL ignore no-op duplicates, coalesce intermediate sizes in a single latest-wins slot without unbounded queuing, and trigger at most one trailing guest display/encoder reconfiguration after the cooldown elapses
 
-### Requirement: Live guest `Xvfb`/RANDR, CDP window, and WRBI v2 H.264 encoder reconfiguration with fail-safe rollback
-When WRBI v2 H.264 capture is active, `warpgate-rbi` and `warpgate-rbi-guest` SHALL synchronize Chromium's top-level X11 window bounds, CDP CSS device metrics, pre-allocated `Xvfb`/RANDR screen state, and a hot-reconfigured privilege-dropped/seccomp-filtered `ffmpeg` H.264 encoder over the persistent `vsock:3130` (or remote QUIC `0x04`) media stream, while preserving strict SAS isolation and failing safe on encoder errors.
+### Requirement: Live guest `Xvfb`/RANDR, chromeless X11 `--kiosk` CDP viewport, and WRBI v2 `60 fps` H.264 encoder reconfiguration with fail-safe rollback
+When WRBI v2 H.264 capture is active, `warpgate-rbi` and `warpgate-rbi-guest` SHALL launch X11 Chromium in chromeless `--kiosk` mode on `"about:blank"`, synchronize CDP CSS/HiDPI metrics and pre-allocated `Xvfb`/RANDR state, and hot-reconfigure a `60 fps` FLV `ffmpeg` encoder over persistent `vsock:3130` with strict SAS isolation and fail-safe rollback.
 
-#### Scenario: Mid-session window resize reconfigures H.264 stream and WebCodecs decoder live
+#### Scenario: Mid-session window resize reconfigures `60 fps` H.264 stream and WebCodecs decoder live without browser chrome or black flash
 - **WHEN** an active WRBI v2 RBI session receives a debounced resize to new physical dimensions within the pre-allocated `<max_width>x<max_height>` `Xvfb` ceiling
-- **THEN** Warpgate SHALL update Chromium's X11 window bounds and CDP `Emulation.setDeviceMetricsOverride`, `warpgate-rbi-guest` SHALL cleanly terminate and reap the prior `ffmpeg` child (`0` zombie processes) and spawn a privilege-dropped (`UID/GID 1000`), seccomp-filtered (`AF_VSOCK` denied) `ffmpeg` at the new resolution on the existing `vsock:3130` stream emitting an immediate `[SPS][PPS][IDR]` keyframe, and `WebRbi.svelte` SHALL reconfigure `VideoDecoder` live without dropping the session
+- **THEN** Warpgate SHALL update CDP `Emulation.setDeviceMetricsOverride` without exiting `--kiosk` chromeless mode (`0 px` browser tabs/omnibox), `warpgate-rbi-guest` SHALL cleanly terminate and reap the prior `ffmpeg` child (`0` zombie processes) and spawn a privilege-dropped (`UID/GID 1000`), seccomp-filtered (`AF_VSOCK` denied) `60 fps` FLV `ffmpeg` at the new resolution on the existing `vsock:3130` stream emitting an immediate `[SPS][PPS][IDR]` keyframe with session-monotonic `timestamp_ms`, and `WebRbi.svelte` SHALL reconfigure `VideoDecoder` and update `<canvas>` backing pixels atomically on frame paint without dropping the session
 
 #### Scenario: Disabled file transfers remain fail-closed while `vsock:3131` serves `ResizeDisplay`
 - **WHEN** a `RemoteBrowser` session runs with `transfer_policy.upload == false` and `transfer_policy.download == false`
