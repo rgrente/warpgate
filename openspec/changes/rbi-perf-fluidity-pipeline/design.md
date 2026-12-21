@@ -1,24 +1,26 @@
 # Technical Design: End-to-End RBI Low-Latency & Fluidity Pipeline (`rbi-perf-fluidity-pipeline`)
 
-## 1. End-to-End Latency Architecture (Vague P0 Target: `~42–58 ms` @ `30 fps`)
+## 1. End-to-End Latency Architecture (Vague P0 Target: `~28–45 ms` @ `60 fps`, Instant `t = 0` Cold-Boot H.264)
 
 ```
 WebRbi.svelte (Input + VSync Decode + ?rbi_debug=1 HUD)
   │  Click/Key: 0 ms | Move/Wheel (deltaMode-normalized): 0–16.7 ms rAF
+  │  Re-announces media_capabilities on ws.onOpen AND phase === 'connected'
   ▼  WSS (ListenEndpoint TCP_NODELAY = true)
-warpgate-rbi (drive_admitted_session)
-  │  • input_rx coalescer (latest MouseMove + summed Wheel per wake)
+warpgate-rbi (RbiSession pre-bound input_tx/input_rx -> drive_admitted_session)
+  │  • Pre-allocated input_tx in RbiSession::new() -> 0 dropped MediaCapabilities during 3.3 s Kata cold boot!
+  │  • input_rx prioritized & coalesced (latest MouseMove + summed Wheel per wake)
   │  • Pong { ts, h264_active, outbox_queued } for RTT & mode verification
-  │  • Initial GOP ring buffer (<= 64 AUs / <= 2 MiB) -> instant t=0 H.264 with Recorder
-  │  • CursorChanged isolated from GopShedder (0 false 2s GOP freezes)
+  │  • Initial GOP ring buffer (<= 128 AUs / <= 4 MiB) -> instant t=0 H.264 with Recorder
+  │  • CursorChanged isolated from GopShedder (0 false GOP freezes)
   ▼  vsock:3127 (CDP) / vsock:3130 (Media GuestMediaAuFrame, 12B + Annex-B)
-warpgate-rbi-guest (Kata microVM, UID/GID 1000 + seccomp-BPF denying AF_VSOCK)
+warpgate-rbi-guest (Kata microVM, 3.0 vCPU Standard quota, UID/GID 1000 + seccomp-BPF denying AF_VSOCK)
   │  • Even-aligned viewport (width & !1, height & !1, >= 320x240)
   │  • Xvfb :99 <W>x<H>x24 -nolisten tcp -noreset
-  │  • ffmpeg -f x11grab -draw_mouse 0 -framerate 30 -i :99
+  │  • ffmpeg -f x11grab -draw_mouse 0 -framerate 60 -i :99
   │    -c:v libx264 -profile:v baseline -preset ultrafast -tune zerolatency
   │    -threads 2 (sliced_threads=1 -> 0-frame encoder buffer!)
-  │    -pix_fmt yuv420p -crf 25 -maxrate 2500k -bufsize 3000k -g 60
+  │    -pix_fmt yuv420p -crf 25 -maxrate 4000k -bufsize 4000k -g 60
   │    -fflags +nobuffer -flags +low_delay -flush_packets 1 -f flv pipe:1
   └─► FlvH264AuReader (exact u24 Tag DataSize -> 0.0 ms lookahead retention,
       AVCDecoderConfigurationRecord SPS/PPS injection on every IDR AU)
@@ -124,7 +126,36 @@ warpgate-rbi-guest (Kata microVM, UID/GID 1000 + seccomp-BPF denying AF_VSOCK)
   - Sends `ping` every `2000 ms` with `Math.round(performance.now() * 1000)` to measure exact `wsRttMs` and authoritative `serverH264Active`.
   - Measures `decodeMs` (`t_decoder_output - t_ws_rx`), `fps` (sliding window over painted frames), and **`inputToPhotonMs` (`p50` / `p95`)** from `mousedown` / `keydown` / `wheel` (`performance.now()`) to the next canvas paint of an H.264 AU with `byteLength > 250` (non-skip visual delta) or WRBI v1 frame.
   - Renders a compact, non-interactive (`pointer-events: none`) top-left monospace pill:
-    `WRBI v2 H.264 1920×1080 @ 30.0 fps | RTT 1.3 ms | Decode 1.7 ms (q=0) | Input→Photon p50 46 ms / p95 63 ms | Drops 0`.
+    `WRBI v2 H.264 1920×1080 @ 60.0 fps | RTT 1.3 ms | Decode 1.7 ms (q=0) | Input→Photon p50 32 ms / p95 48 ms | Drops 0`.
+
+---
+
+## 4b. Step 3b (`Lot P0-4`) — Cold-Boot `MediaCapabilities` Race Fix + True `60 fps` WRBI v2 H.264 Pipeline
+
+### 4b.1 Root Cause Diagnosed on `GATE-3` Live Logs (`rbi-minimal`)
+- On every normal cold session launch (`POST /@warpgate/api/web-rbi/sessions` followed ~20 ms later by `GET .../stream`), `WebRbi.svelte` (`ws.onOpen`) sent `{ "type": "media_capabilities", "h264_webcodecs": true }` while `drive_admitted_session` (`warpgate-rbi/src/manager.rs`) was still awaiting `launcher.launch_cancellable_with_policy_sink(...)` (`~3.3 s` Kata microVM boot) **prior** to calling `session.bind_input(input_tx)`.
+- Because `RbiSession::input_tx` (`OnceLock`) was still empty, `RbiSession::send_input` silently dropped `MediaCapabilities`, leaving `client_h264_webcodecs == false` for the entire normal session and falling back to `45 Mbps` WRBI v1 CDP JPEG (`h264_active = false`). Only when reloading the URL with `?rbi_debug=1` on an already-booted session did `MediaCapabilities` arrive after `bind_input`, activating WRBI v2 H.264.
+
+### 4b.2 Pre-Allocated `RbiSession` Input Queue & `phase: 'connected'` Re-Announcement
+- **`warpgate-rbi/src/session.rs` (`RbiSession::new`)**:
+  - Pre-allocate `mpsc::channel::<RbiClientMessage>(INPUT_CHANNEL_CAPACITY)` immediately inside `RbiSession::new(...)` (`input_tx: std::sync::RwLock<mpsc::Sender<RbiClientMessage>>`, `input_rx: std::sync::Mutex<Option<mpsc::Receiver<RbiClientMessage>>>`).
+  - Expose `pub fn take_input_rx(&self) -> Option<mpsc::Receiver<RbiClientMessage>>` for `drive_admitted_session` while preserving `pub fn bind_input(&self, input_tx: mpsc::Sender<RbiClientMessage>)` (replacing `*self.input_tx.write()` and clearing `self.input_rx`) for existing unit-test callers.
+- **`warpgate-rbi/src/manager.rs` (`drive_admitted_session`)**:
+  - Consume `session.take_input_rx()` so all client messages sent during `Connecting` / Kata VM cold boot (`MediaCapabilities`, initial `Resize`) remain queued in FIFO order.
+  - Place `maybe_input = input_rx.recv()` **ahead** of `screencast_grace_sleep` in `tokio::select! { biased; ... }`, and use an extended negotiated H.264 startup grace (`SCREENCAST_H264_NEGOTIATED_GRACE = 1500 ms` when `client_h264_webcodecs && media_rx.is_some()`, keeping `SCREENCAST_FALLBACK_GRACE = 400 ms` when `!client_h264_webcodecs`) so cold-boot H.264 sessions never trigger a spurious WRBI v1 `Page.startScreencast`.
+  - When a viewer reconnects and sends `MediaCapabilities { h264_webcodecs: true }` while `viewer_h264_active` is already `true`, invoke `gop_shedder.request_keyframe()` so stale mid-GOP P-frames are not sent ahead of the next `1.0 s` IDR keyframe.
+- **`warpgate-web/src/gateway/WebRbi.svelte` (defense-in-depth)**:
+  - Track `h264ProbeResolved` and re-send `{ type: 'media_capabilities', h264_webcodecs: h264WebCodecsSupported }` upon receiving `phase === 'connected'` (100% idempotent on the server).
+
+### 4b.3 True `60 fps` Guest Capture (`16.67 ms` VSync Match) & Buffer/vCPU Calibration
+- **`warpgate-rbi-broker/src/guest.rs`**:
+  - Update `DEFAULT_H264_FRAMERATE` from `30` to **`60`** (`16.67 ms` frame interval, `1:1` match with `60 Hz` displays and `1:2` divisor of `120 Hz` displays).
+  - Update `build_ffmpeg_x11grab_args`: set `-maxrate 4000k -bufsize 4000k` (preserving crisp `CRF 25` text during `1080p60` scrolling; dynamic SPS parser in `WebRbi.svelte` automatically negotiates H.264 Level `4.2` `avc1.42c02a`) and set GOP `-g` to `1.0 s` at `>= 60 fps` (`if fps >= 60 { u16::from(fps) } else { u16::from(fps).saturating_mul(2) }`, keeping `-g 60` = `1.0 s` max recovery latency).
+- **`warpgate-rbi-broker/src/protocol.rs`, `warpgate-common/src/config/mod.rs`, `deploy/kata-configuration.toml` & `rbi-minimal/rbi/kata-clh.toml`**:
+  - Raise `SessionProfile::Standard` and `SessionProfile::HighMemory` cgroup v2 CPU quota from `200_000` (`2.0` vCPUs) to **`300_000` (`3.0` vCPUs)** (`default_vcpus = 3` in Kata config) so simultaneous Chromium 60 Hz Viz rendering and `ffmpeg`/`libx264 -threads 2` `1080p60` encoding never hit CFS period throttling (`nr_throttled = 0`).
+- **60 fps buffer alignment (`warpgate-rbi/src/media.rs` & `WebRbi.svelte`)**:
+  - Align `DEFAULT_MAX_BUFFERED_FRAMES` from `8` to **`16`** (`267 ms` burst tolerance @ `60 fps`, matching `warpgate_common::DEFAULT_RBI_MAX_BUFFERED_FRAMES = 16`), `MAX_CACHED_GOP_FRAMES` from `64` to **`128`**, and `MAX_CACHED_GOP_BYTES` from `2 MiB` to **`4 MiB`**.
+  - In `WebRbi.svelte`, raise `MAX_DECODE_QUEUE_SIZE` from `8` to **`16`** and `paintTimestamps` sliding window cap from `240` to **`360`**.
 
 ---
 
