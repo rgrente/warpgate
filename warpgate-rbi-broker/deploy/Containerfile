@@ -60,6 +60,7 @@ RUN apt-get update \
         fonts-liberation \
         fonts-noto-color-emoji \
         libnss3 \
+        x11-xserver-utils \
         xvfb \
     && apt-get purge -y --auto-remove \
     && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* /tmp/* /var/tmp/*

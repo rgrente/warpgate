@@ -3039,6 +3039,7 @@ async fn guest_file_transfer_stage_pull_unlink_symlink_and_traversal() {
         allow_download: true,
         max_file_size_bytes: 1024,
         chromium_gid: nix::unistd::Gid::effective().as_raw(),
+        resize_controller: None,
     };
 
     // 1. StageUpload writes flat sanitized basename with mode 0444.
@@ -3272,6 +3273,7 @@ async fn remote_quic_0x05_file_transfer_tunnel_bridges_host_initiated_rpcs() {
         allow_download: true,
         max_file_size_bytes: 1024,
         chromium_gid: nix::unistd::Gid::effective().as_raw(),
+        resize_controller: None,
     };
     let ft_task = tokio::spawn(async move {
         let _ = serve_file_transfer_uds(&ft_uds, ft_cfg, shutdown_rx).await;

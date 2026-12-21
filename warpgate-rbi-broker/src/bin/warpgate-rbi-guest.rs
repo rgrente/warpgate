@@ -20,25 +20,23 @@ mod linux_main {
     use std::time::Duration;
 
     use clap::Parser;
-    use tokio::io::AsyncReadExt;
     use tracing_subscriber::EnvFilter;
     use warpgate_rbi_broker::{
         AsyncByteStream, CdpBridgeOutcome, ChromiumLaunchConfig, DEFAULT_CA_CERT_PATH,
         DEFAULT_CHROMIUM_GID, DEFAULT_CHROMIUM_UID, DEFAULT_GUEST_PROXY_ADDR,
-        DEFAULT_GUEST_SAS_DIR, DEFAULT_POLICY_DIR, EgressDialer, GuestFileTransferConfig,
-        GuestFsPaths, H264CaptureConfig, LoopbackProxyForwarder, MIN_GUEST_VIEWPORT_HEIGHT,
-        MIN_GUEST_VIEWPORT_WIDTH, UdsEgressDialer, VsockEgressDialer, accept_host_media_vsock,
-        accept_single_shot_handshake_uds_with_stream,
-        accept_single_shot_handshake_vsock_with_stream, align_even_dimension,
-        bridge_stream_to_cdp_pipe, build_chromium_launch_spec, build_ffmpeg_command,
-        build_xvfb_command, cleanup_guest_sas_dirs, is_h264_capture_available,
-        prepare_guest_sas_dirs, serve_file_transfer_uds, serve_file_transfer_vsock,
-        serve_flv_h264_stream, terminate_child_gracefully,
+        DEFAULT_GUEST_SAS_DIR, DEFAULT_H264_BITRATE_KBPS, DEFAULT_POLICY_DIR,
+        DisplayResizeCommand, EgressDialer, GuestDisplayResizeHandle, GuestFileTransferConfig,
+        GuestFsPaths, H264CaptureConfig, LoopbackProxyForwarder, UdsEgressDialer,
+        VsockEgressDialer, accept_host_media_vsock, accept_single_shot_handshake_uds_with_stream,
+        accept_single_shot_handshake_vsock_with_stream, bridge_stream_to_cdp_pipe,
+        build_chromium_launch_spec, build_xvfb_command, cleanup_guest_sas_dirs,
+        is_h264_capture_available, prepare_guest_sas_dirs, resolve_guest_viewport_bounds,
+        run_live_flv_media_loop, serve_file_transfer_uds, serve_file_transfer_vsock,
+        terminate_child_gracefully,
     };
 
     const CHILD_TERMINATE_GRACE: Duration = Duration::from_secs(2);
     const BRIDGE_DRAIN_AFTER_CHILD_EXIT: Duration = Duration::from_millis(200);
-    const FFMPEG_STDERR_MAX_BYTES: u64 = 4096;
 
     #[derive(Debug, Parser)]
     #[command(
@@ -216,16 +214,15 @@ mod linux_main {
             "Guest loopback HTTP/CONNECT forwarder listening"
         );
 
-        // 3. Optionally start Xvfb (UID 1000 + seccomp-BPF blocking AF_VSOCK) when H.264 mode is
-        //    requested AND both Xvfb + ffmpeg are installed; otherwise fall back cleanly to headless
-        //    CDP screencast (`--headless=new`).
-        let viewport_w = align_even_dimension(
-            session_cfg.viewport_width.unwrap_or(1920),
-            MIN_GUEST_VIEWPORT_WIDTH,
-        );
-        let viewport_h = align_even_dimension(
-            session_cfg.viewport_height.unwrap_or(1080),
-            MIN_GUEST_VIEWPORT_HEIGHT,
+        // 3. Optionally start Xvfb (UID 1000 + seccomp-BPF blocking AF_VSOCK) sized to the
+        //    pre-allocated max screen (<max_w>x<max_h>x24 +extension RANDR) when H.264 mode is
+        //    requested AND both Xvfb + ffmpeg are installed; otherwise fall back cleanly to
+        //    headless CDP screencast (`--headless=new`).
+        let ((viewport_w, viewport_h), (max_w, max_h)) = resolve_guest_viewport_bounds(
+            session_cfg.viewport_width,
+            session_cfg.viewport_height,
+            session_cfg.max_viewport_width,
+            session_cfg.max_viewport_height,
         );
         let h264_requested = cli.enable_h264 || session_cfg.h264_capture;
         let mut xvfb_child: Option<tokio::process::Child> = None;
@@ -233,6 +230,11 @@ mod linux_main {
 
         if h264_requested && is_h264_capture_available(&cli.xvfb_binary, &cli.ffmpeg_binary) {
             let mut cap_cfg = H264CaptureConfig::new(viewport_w, viewport_h);
+            cap_cfg.max_width = max_w;
+            cap_cfg.max_height = max_h;
+            cap_cfg.bitrate_kbps = session_cfg
+                .h264_bitrate_kbps
+                .unwrap_or(DEFAULT_H264_BITRATE_KBPS);
             cap_cfg.xvfb_binary = cli.xvfb_binary.clone();
             cap_cfg.ffmpeg_binary = cli.ffmpeg_binary.clone();
             cap_cfg.uid = cli.chromium_uid;
@@ -249,6 +251,9 @@ mod linux_main {
                             display = %cap_cfg.display,
                             width = cap_cfg.width,
                             height = cap_cfg.height,
+                            max_width = cap_cfg.max_width,
+                            max_height = cap_cfg.max_height,
+                            bitrate_kbps = cap_cfg.bitrate_kbps,
                             "Xvfb display ready for optional WRBI v2 H.264 capture"
                         );
                         xvfb_child = Some(proc);
@@ -275,14 +280,21 @@ mod linux_main {
         }
 
         // 4. Build hardened Chromium launch command dropping privileges to UID/GID 1000.
-        let mut launch_cfg = ChromiumLaunchConfig::hardened(session_cfg.target_url);
+        //    Launch on `"about:blank"` so CDP attaches and sets initial viewport metrics before
+        //    performing a single navigation to `session_cfg.target_url`.
+        let mut launch_cfg = ChromiumLaunchConfig::hardened("about:blank");
         launch_cfg.chromium_binary = cli.chromium_binary;
         launch_cfg.user_data_dir = cli.user_data_dir;
         launch_cfg.proxy_addr = proxy_handle.local_addr();
         launch_cfg.uid = cli.chromium_uid;
         launch_cfg.gid = cli.chromium_gid;
-        launch_cfg.viewport_width = viewport_w;
-        launch_cfg.viewport_height = viewport_h;
+        if h264_capture_cfg.is_some() {
+            launch_cfg.viewport_width = max_w;
+            launch_cfg.viewport_height = max_h;
+        } else {
+            launch_cfg.viewport_width = viewport_w;
+            launch_cfg.viewport_height = viewport_h;
+        }
         launch_cfg.x11_display = h264_capture_cfg.as_ref().map(|c| c.display.clone());
 
         let launch_spec = match build_chromium_launch_spec(&launch_cfg) {
@@ -310,56 +322,64 @@ mod linux_main {
         };
 
         let (media_shutdown_tx, media_shutdown_rx) = tokio::sync::watch::channel(false);
-        let media_task = h264_capture_cfg.map(|cap_cfg| {
+        let (resize_handle, media_task) = if let Some(cap_cfg) = h264_capture_cfg {
+            let (handle, resize_rx) =
+                GuestDisplayResizeHandle::new(cap_cfg.max_width, cap_cfg.max_height);
             let media_socket = cli.media_socket.clone();
-            tokio::spawn(async move {
-                run_media_server(media_socket, cap_cfg, media_shutdown_rx).await;
-            })
-        });
+            let task = tokio::spawn(async move {
+                run_media_server(media_socket, cap_cfg, resize_rx, media_shutdown_rx).await;
+            });
+            (Some(handle), Some(task))
+        } else {
+            (None, None)
+        };
 
         let sas_enabled =
             session_cfg.transfer_policy.upload || session_cfg.transfer_policy.download;
-        let ft_shutdown_rx = media_shutdown_tx.subscribe();
-        let file_transfer_task = if sas_enabled {
-            if let Err(err) = prepare_guest_sas_dirs(&cli.sas_dir, cli.chromium_gid) {
-                tracing::error!(error = %err, "Failed to prepare guest file-transfer staging directories");
-                let _ = media_shutdown_tx.send(true);
-                let _ = terminate_child_gracefully(&mut spawned.child, CHILD_TERMINATE_GRACE).await;
-                if let Some(mut xvfb) = xvfb_child {
-                    let _ = terminate_child_gracefully(&mut xvfb, CHILD_TERMINATE_GRACE).await;
-                }
-                proxy_handle.shutdown().await;
-                return ExitCode::FAILURE;
+        if sas_enabled
+            && let Err(err) = prepare_guest_sas_dirs(&cli.sas_dir, cli.chromium_gid)
+        {
+            tracing::error!(error = %err, "Failed to prepare guest file-transfer staging directories");
+            let _ = media_shutdown_tx.send(true);
+            let _ = terminate_child_gracefully(&mut spawned.child, CHILD_TERMINATE_GRACE).await;
+            if let Some(mut xvfb) = xvfb_child {
+                let _ = terminate_child_gracefully(&mut xvfb, CHILD_TERMINATE_GRACE).await;
             }
-            let ft_cfg = GuestFileTransferConfig::from_session(
-                cli.sas_dir.clone(),
-                &session_cfg.transfer_policy,
-                cli.chromium_gid,
-            );
-            let ft_socket = cli.file_transfer_socket.clone();
-            Some(tokio::spawn(async move {
-                let res = if let Some(raw_port) = ft_socket.strip_prefix("vsock:") {
-                    match raw_port.parse::<u32>() {
-                        Ok(port) => serve_file_transfer_vsock(port, ft_cfg, ft_shutdown_rx).await,
-                        Err(err) => Err(warpgate_rbi_broker::BrokerError::GuestConfig(format!(
-                            "invalid vsock file-transfer port '{raw_port}': {err}"
-                        ))),
-                    }
-                } else {
-                    serve_file_transfer_uds(
-                        PathBuf::from(&ft_socket).as_path(),
-                        ft_cfg,
-                        ft_shutdown_rx,
-                    )
-                    .await
-                };
-                if let Err(err) = res {
-                    tracing::warn!(error = %err, "Guest file-transfer RPC server exited with error");
+            proxy_handle.shutdown().await;
+            return ExitCode::FAILURE;
+        }
+
+        // Always start the VMADDR_CID_HOST-verified vsock:3131 (or UDS) RPC server so
+        // `ResizeDisplay` is reachable even when `upload == false && download == false`,
+        // while keeping SAS directories absent and file-transfer RPCs fail-closed (`PolicyDisabled`).
+        let ft_shutdown_rx = media_shutdown_tx.subscribe();
+        let ft_cfg = GuestFileTransferConfig::from_session(
+            cli.sas_dir.clone(),
+            &session_cfg.transfer_policy,
+            cli.chromium_gid,
+        )
+        .with_resize_controller(resize_handle);
+        let ft_socket = cli.file_transfer_socket.clone();
+        let file_transfer_task = Some(tokio::spawn(async move {
+            let res = if let Some(raw_port) = ft_socket.strip_prefix("vsock:") {
+                match raw_port.parse::<u32>() {
+                    Ok(port) => serve_file_transfer_vsock(port, ft_cfg, ft_shutdown_rx).await,
+                    Err(err) => Err(warpgate_rbi_broker::BrokerError::GuestConfig(format!(
+                        "invalid vsock file-transfer port '{raw_port}': {err}"
+                    ))),
                 }
-            }))
-        } else {
-            None
-        };
+            } else {
+                serve_file_transfer_uds(
+                    PathBuf::from(&ft_socket).as_path(),
+                    ft_cfg,
+                    ft_shutdown_rx,
+                )
+                .await
+            };
+            if let Err(err) = res {
+                tracing::warn!(error = %err, "Guest RPC server (vsock:3131) exited with error");
+            }
+        }));
 
         let mut child = spawned.child;
         let to_chromium = spawned.to_chromium;
@@ -492,6 +512,7 @@ mod linux_main {
     async fn run_media_server(
         media_socket: String,
         cap_cfg: H264CaptureConfig,
+        resize_rx: tokio::sync::mpsc::Receiver<DisplayResizeCommand>,
         mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
     ) {
         let stream_res: Result<Box<dyn AsyncByteStream>, warpgate_rbi_broker::BrokerError> = tokio::select! {
@@ -530,80 +551,10 @@ mod linux_main {
             }
         };
 
-        let ffmpeg_cmd = match build_ffmpeg_command(&cap_cfg) {
-            Ok(cmd) => cmd,
-            Err(err) => {
-                tracing::warn!(error = %err, "Failed to build ffmpeg capture command");
-                return;
-            }
-        };
-        let mut ffmpeg_child = match tokio::process::Command::from(ffmpeg_cmd)
-            .kill_on_drop(true)
-            .spawn()
+        if let Err(err) =
+            run_live_flv_media_loop(media_stream, cap_cfg, resize_rx, shutdown_rx).await
         {
-            Ok(child) => child,
-            Err(err) => {
-                tracing::warn!(error = %err, "Failed to spawn ffmpeg libx264 capture process");
-                return;
-            }
-        };
-        let Some(stdout) = ffmpeg_child.stdout.take() else {
-            let _ = terminate_child_gracefully(&mut ffmpeg_child, CHILD_TERMINATE_GRACE).await;
-            return;
-        };
-        let stderr_task = ffmpeg_child.stderr.take().map(|stderr| {
-            tokio::spawn(async move {
-                let mut captured = Vec::new();
-                let _ = stderr
-                    .take(FFMPEG_STDERR_MAX_BYTES)
-                    .read_to_end(&mut captured)
-                    .await;
-                captured
-            })
-        });
-
-        let mut ended_before_shutdown = false;
-        let mut stream_err: Option<warpgate_rbi_broker::BrokerError> = None;
-
-        tokio::select! {
-            res = serve_flv_h264_stream(stdout, media_stream, cap_cfg.width, cap_cfg.height) => {
-                ended_before_shutdown = true;
-                if let Err(err) = res {
-                    tracing::debug!(error = %err, "Guest FLV H.264 media stream ended with error");
-                    stream_err = Some(err);
-                }
-            }
-            _ = shutdown_rx.changed() => {}
-        }
-
-        let exit_status =
-            terminate_child_gracefully(&mut ffmpeg_child, CHILD_TERMINATE_GRACE).await;
-        let stderr_bytes = if let Some(mut handle) = stderr_task {
-            match tokio::time::timeout(Duration::from_millis(500), &mut handle).await {
-                Ok(Ok(bytes)) => bytes,
-                _ => {
-                    handle.abort();
-                    Vec::new()
-                }
-            }
-        } else {
-            Vec::new()
-        };
-
-        if ended_before_shutdown {
-            let exit_failed = match &exit_status {
-                Ok(status) => !status.success(),
-                Err(_) => true,
-            };
-            if exit_failed || stream_err.is_some() || !stderr_bytes.is_empty() {
-                let stderr_text = String::from_utf8_lossy(&stderr_bytes);
-                tracing::warn!(
-                    status = ?exit_status.ok(),
-                    error = ?stream_err,
-                    stderr = %stderr_text.trim(),
-                    "Guest ffmpeg capture exited unexpectedly"
-                );
-            }
+            tracing::debug!(error = %err, "Guest live FLV H.264 media loop ended with error");
         }
     }
 

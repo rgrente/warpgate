@@ -332,6 +332,7 @@ async fn e2e_upload_download_sha256_recording_early_cancel_icap_and_revocation()
         allow_download: true,
         max_file_size_bytes: 1024,
         chromium_gid: egid,
+        resize_controller: None,
     };
     let ft_sock_clone = ft_sock.clone();
     tokio::spawn(async move {

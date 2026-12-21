@@ -79,9 +79,25 @@ pub const DEFAULT_H264_FRAMERATE: u8 = 60;
 pub const MIN_GUEST_VIEWPORT_WIDTH: u16 = 320;
 /// Minimum even viewport height supported by guest H.264 (`yuv420p`) capture.
 pub const MIN_GUEST_VIEWPORT_HEIGHT: u16 = 240;
+/// Maximum even physical viewport width supported by guest `Xvfb` / H.264 capture (`HighMemory` QHD).
+pub const MAX_GUEST_VIEWPORT_WIDTH: u16 = 2560;
+/// Maximum even physical viewport height supported by guest `Xvfb` / H.264 capture (`HighMemory` QHD).
+pub const MAX_GUEST_VIEWPORT_HEIGHT: u16 = 1440;
+/// Default `60 fps` H.264 VBV bitrate budget in kbps (`-maxrate` / `-bufsize`).
+pub const DEFAULT_H264_BITRATE_KBPS: u32 = 4000;
+/// Minimum interval enforced guest-side between display/encoder reconfigurations (anti-DoS floor).
+pub const GUEST_RESIZE_MIN_INTERVAL: Duration = Duration::from_millis(400);
+/// Graceful termination window (`SIGTERM` -> `SIGKILL` + `wait()`) for `ffmpeg` / `xrandr` children.
+pub const GUEST_FFMPEG_TERMINATE_GRACE: Duration = Duration::from_millis(500);
+/// Strict timeout enforced on best-effort `xrandr --fb` invocations before reaping.
+pub const GUEST_XRANDR_TIMEOUT: Duration = Duration::from_secs(2);
+/// Maximum time to wait for a newly spawned `ffmpeg` process to emit its first H.264 Access Unit.
+pub const GUEST_FIRST_AU_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// Maximum extra FLV header bytes beyond the standard 9-byte header.
 const MAX_FLV_EXTRA_HEADER_BYTES: usize = 1024;
+/// Maximum bytes captured from `ffmpeg` `stderr` for diagnostics on unexpected exit.
+const FFMPEG_STDERR_MAX_BYTES: u64 = 4096;
 
 /// Aligns a pixel dimension down to an even integer (`& !1`), clamped to at least `min_even`
 /// (aligned to an even integer), so `Xvfb`, Chromium, and `ffmpeg -pix_fmt yuv420p` always agree
@@ -92,6 +108,66 @@ pub const fn align_even_dimension(dim: u16, min_even: u16) -> u16 {
     if aligned < floor { floor } else { aligned }
 }
 
+/// Computes initial `(viewport_w, viewport_h)` and pre-allocated Xvfb ceiling `(max_w, max_h)`
+/// safely without ever calling `Ord::clamp(min, max)` with `min > max` (`G-SEC-02`).
+///
+/// Both pairs are even-aligned (`& !1`) and bounded within
+/// `[MIN_GUEST_VIEWPORT_WIDTH x MIN_GUEST_VIEWPORT_HEIGHT, MAX_GUEST_VIEWPORT_WIDTH x MAX_GUEST_VIEWPORT_HEIGHT]`,
+/// with `max_w >= viewport_w` and `max_h >= viewport_h`.
+pub const fn resolve_guest_viewport_bounds(
+    viewport_width: Option<u16>,
+    viewport_height: Option<u16>,
+    max_viewport_width: Option<u16>,
+    max_viewport_height: Option<u16>,
+) -> ((u16, u16), (u16, u16)) {
+    let raw_w = match viewport_width {
+        Some(w) => w,
+        None => 1920,
+    };
+    let raw_h = match viewport_height {
+        Some(h) => h,
+        None => 1080,
+    };
+    let vp_w = if raw_w < MIN_GUEST_VIEWPORT_WIDTH {
+        MIN_GUEST_VIEWPORT_WIDTH
+    } else if raw_w > MAX_GUEST_VIEWPORT_WIDTH {
+        MAX_GUEST_VIEWPORT_WIDTH
+    } else {
+        raw_w
+    } & !1;
+    let vp_h = if raw_h < MIN_GUEST_VIEWPORT_HEIGHT {
+        MIN_GUEST_VIEWPORT_HEIGHT
+    } else if raw_h > MAX_GUEST_VIEWPORT_HEIGHT {
+        MAX_GUEST_VIEWPORT_HEIGHT
+    } else {
+        raw_h
+    } & !1;
+
+    let raw_max_w = match max_viewport_width {
+        Some(w) => w,
+        None => vp_w,
+    };
+    let max_w_floor = if raw_max_w < vp_w { vp_w } else { raw_max_w };
+    let max_w = if max_w_floor > MAX_GUEST_VIEWPORT_WIDTH {
+        MAX_GUEST_VIEWPORT_WIDTH
+    } else {
+        max_w_floor
+    } & !1;
+
+    let raw_max_h = match max_viewport_height {
+        Some(h) => h,
+        None => vp_h,
+    };
+    let max_h_floor = if raw_max_h < vp_h { vp_h } else { raw_max_h };
+    let max_h = if max_h_floor > MAX_GUEST_VIEWPORT_HEIGHT {
+        MAX_GUEST_VIEWPORT_HEIGHT
+    } else {
+        max_h_floor
+    } & !1;
+
+    ((vp_w, vp_h), (max_w, max_h))
+}
+
 /// Permission mode for `sas/in` directory.
 pub const GUEST_SAS_IN_DIR_MODE: u32 = 0o755;
 /// Permission mode for `sas/out` directory (`root:chromium`).
@@ -100,8 +176,9 @@ pub const GUEST_SAS_OUT_DIR_MODE: u32 = 0o770;
 pub const GUEST_SAS_UPLOAD_FILE_MODE: u32 = 0o444;
 /// Hard upper cap enforced by the guest supervisor when no explicit `max_file_size_bytes` is set (256 MiB).
 pub const GUEST_DEFAULT_MAX_FILE_SIZE_BYTES: u64 = 256 * 1024 * 1024;
-/// Maximum concurrent host-initiated file-transfer RPC connections handled by `warpgate-rbi-guest`.
-pub const GUEST_FILE_TRANSFER_MAX_CONNS: usize = 4;
+/// Maximum concurrent host-initiated RPC connections (`vsock:3131`) handled by `warpgate-rbi-guest`
+/// (aligned with `broker.rs` `Semaphore::new(8)`, `G-SEC-03`).
+pub const GUEST_FILE_TRANSFER_MAX_CONNS: usize = 8;
 
 /// Filesystem paths where the guest supervisor writes managed Chromium policy and trust store
 /// files (UID-0-only tmpfs in production, tempdir in tests).
@@ -1115,7 +1192,12 @@ pub fn build_chromium_launch_spec(
         ));
     }
     validate_loopback_proxy_addr(cfg.proxy_addr)?;
-    validate_target_url(&cfg.target_url)?;
+    // `GuestSessionConfig.target_url` is strictly validated as `http://`/`https://` by
+    // `validate_target_url` during the handshake. Only Chromium's initial CLI startup URL
+    // permits the exact sentinel `"about:blank"` so CDP attaches before the first navigation.
+    if cfg.target_url != "about:blank" {
+        validate_target_url(&cfg.target_url)?;
+    }
 
     if cfg.viewport_width == 0 || cfg.viewport_height == 0 {
         return Err(BrokerError::GuestConfig(
@@ -1396,9 +1478,16 @@ const fn is_au_boundary_nal(nal_header: u8) -> bool {
 pub struct H264CaptureConfig {
     pub xvfb_binary: PathBuf,
     pub ffmpeg_binary: PathBuf,
+    pub xrandr_binary: PathBuf,
     pub display: String,
     pub width: u16,
     pub height: u16,
+    /// Pre-allocated `Xvfb` backing framebuffer ceiling width (`>= width`, even-aligned).
+    pub max_width: u16,
+    /// Pre-allocated `Xvfb` backing framebuffer ceiling height (`>= height`, even-aligned).
+    pub max_height: u16,
+    /// `60 fps` H.264 VBV bitrate budget in kbps (`-maxrate` / `-bufsize`, default `4000`).
+    pub bitrate_kbps: u32,
     pub framerate: u8,
     pub uid: u32,
     pub gid: u32,
@@ -1406,12 +1495,18 @@ pub struct H264CaptureConfig {
 
 impl H264CaptureConfig {
     pub fn new(width: u16, height: u16) -> Self {
+        let aligned_w = align_even_dimension(width, MIN_GUEST_VIEWPORT_WIDTH);
+        let aligned_h = align_even_dimension(height, MIN_GUEST_VIEWPORT_HEIGHT);
         Self {
             xvfb_binary: PathBuf::from("Xvfb"),
             ffmpeg_binary: PathBuf::from("ffmpeg"),
+            xrandr_binary: PathBuf::from("xrandr"),
             display: DEFAULT_XVFB_DISPLAY.to_owned(),
-            width: align_even_dimension(width, MIN_GUEST_VIEWPORT_WIDTH),
-            height: align_even_dimension(height, MIN_GUEST_VIEWPORT_HEIGHT),
+            width: aligned_w,
+            height: aligned_h,
+            max_width: aligned_w,
+            max_height: aligned_h,
+            bitrate_kbps: DEFAULT_H264_BITRATE_KBPS,
             framerate: DEFAULT_H264_FRAMERATE,
             uid: DEFAULT_CHROMIUM_UID,
             gid: DEFAULT_CHROMIUM_GID,
@@ -1444,14 +1539,17 @@ pub fn is_h264_capture_available(xvfb_binary: &Path, ffmpeg_binary: &Path) -> bo
     find_binary_in_path(xvfb_binary).is_some() && find_binary_in_path(ffmpeg_binary).is_some()
 }
 
-/// Builds a privilege-dropped, seccomp-hardened `Xvfb` command (UID/GID 1000, `AF_VSOCK` blocked).
+/// Builds a privilege-dropped, seccomp-hardened `Xvfb` command (UID/GID 1000, `AF_VSOCK` blocked)
+/// sized to the pre-allocated maximum screen `<max_w>x<max_h>x24` with `+extension RANDR`.
 pub fn build_xvfb_command(cfg: &H264CaptureConfig) -> Result<StdCommand, BrokerError> {
     if cfg.uid == 0 || cfg.gid == 0 {
         return Err(BrokerError::GuestConfig(
             "Xvfb MUST drop privileges to a non-root UID and GID".to_owned(),
         ));
     }
-    if cfg.width == 0 || cfg.height == 0 {
+    let screen_w = cfg.max_width.max(cfg.width);
+    let screen_h = cfg.max_height.max(cfg.height);
+    if screen_w == 0 || screen_h == 0 {
         return Err(BrokerError::GuestConfig(
             "Xvfb viewport dimensions must be non-zero".to_owned(),
         ));
@@ -1463,7 +1561,9 @@ pub fn build_xvfb_command(cfg: &H264CaptureConfig) -> Result<StdCommand, BrokerE
         cfg.display.as_str(),
         "-screen",
         "0",
-        &format!("{}x{}x24", cfg.width, cfg.height),
+        &format!("{screen_w}x{screen_h}x24"),
+        "+extension",
+        "RANDR",
         "-nolisten",
         "tcp",
         "-noreset",
@@ -1476,7 +1576,51 @@ pub fn build_xvfb_command(cfg: &H264CaptureConfig) -> Result<StdCommand, BrokerE
     cmd.stderr(Stdio::null());
     #[allow(unsafe_code)]
     unsafe {
-        cmd.pre_exec(|| install_chromium_seccomp_filter());
+        cmd.pre_exec(install_chromium_seccomp_filter);
+    }
+    Ok(cmd)
+}
+
+/// Builds a privilege-dropped, seccomp-hardened `xrandr -display <display> --fb <w>x<h>` command
+/// (UID/GID 1000, `groups(&[])`, `AF_VSOCK` blocked, `Stdio::null()`).
+pub fn build_xrandr_command(
+    cfg: &H264CaptureConfig,
+    width: u16,
+    height: u16,
+) -> Result<StdCommand, BrokerError> {
+    if cfg.uid == 0 || cfg.gid == 0 {
+        return Err(BrokerError::GuestConfig(
+            "xrandr MUST drop privileges to a non-root UID and GID".to_owned(),
+        ));
+    }
+    if width == 0 || height == 0 {
+        return Err(BrokerError::GuestConfig(
+            "xrandr framebuffer dimensions must be non-zero".to_owned(),
+        ));
+    }
+    if width % 2 != 0 || height % 2 != 0 {
+        return Err(BrokerError::GuestConfig(format!(
+            "xrandr framebuffer dimensions must be even, got {width}x{height}"
+        )));
+    }
+    validate_x11_display(&cfg.display)?;
+
+    let mut cmd = StdCommand::new(&cfg.xrandr_binary);
+    cmd.args([
+        "-display",
+        cfg.display.as_str(),
+        "--fb",
+        &format!("{width}x{height}"),
+    ]);
+    cmd.uid(cfg.uid);
+    cmd.gid(cfg.gid);
+    cmd.groups(&[]);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::null());
+    cmd.stderr(Stdio::null());
+    #[allow(unsafe_code)]
+    unsafe {
+        cmd.pre_exec(install_chromium_seccomp_filter);
     }
     Ok(cmd)
 }
@@ -1501,6 +1645,12 @@ pub fn build_ffmpeg_x11grab_args(cfg: &H264CaptureConfig) -> Result<Vec<String>,
     } else {
         u16::from(fps).saturating_mul(2)
     };
+    let bitrate_kbps = if cfg.bitrate_kbps == 0 {
+        DEFAULT_H264_BITRATE_KBPS
+    } else {
+        cfg.bitrate_kbps
+    };
+    let vbv_rate = format!("{bitrate_kbps}k");
     Ok(vec![
         "-hide_banner".to_owned(),
         "-loglevel".to_owned(),
@@ -1518,7 +1668,7 @@ pub fn build_ffmpeg_x11grab_args(cfg: &H264CaptureConfig) -> Result<Vec<String>,
         "-video_size".to_owned(),
         format!("{}x{}", cfg.width, cfg.height),
         "-i".to_owned(),
-        cfg.display.clone(),
+        format!("{}+0,0", cfg.display),
         "-c:v".to_owned(),
         "libx264".to_owned(),
         "-profile:v".to_owned(),
@@ -1534,9 +1684,9 @@ pub fn build_ffmpeg_x11grab_args(cfg: &H264CaptureConfig) -> Result<Vec<String>,
         "-crf".to_owned(),
         "25".to_owned(),
         "-maxrate".to_owned(),
-        "4000k".to_owned(),
+        vbv_rate.clone(),
         "-bufsize".to_owned(),
-        "4000k".to_owned(),
+        vbv_rate,
         "-g".to_owned(),
         gop.to_string(),
         "-flush_packets".to_owned(),
@@ -1566,7 +1716,7 @@ pub fn build_ffmpeg_command(cfg: &H264CaptureConfig) -> Result<StdCommand, Broke
     cmd.stderr(Stdio::piped());
     #[allow(unsafe_code)]
     unsafe {
-        cmd.pre_exec(|| install_chromium_seccomp_filter());
+        cmd.pre_exec(install_chromium_seccomp_filter);
     }
     Ok(cmd)
 }
@@ -2598,9 +2748,1148 @@ mod tests {
             "unexpected error: {err}"
         );
     }
+
+    /// NT-RES-05 + G-SEC-01 + G-SEC-03: With upload=false & download=false, SAS directories remain
+    /// absent and StageUpload / PullDownload / CleanupUpload ALL fail closed with PolicyDisabled,
+    /// while ResizeDisplay is accepted on the always-on vsock:3131 RPC handler.
+    #[tokio::test]
+    async fn nt_res_05_sas_disabled_fails_closed_while_resize_display_succeeds() {
+        use crate::protocol::{
+            GuestFileTransferErrorCode as ErrCode, GuestFileTransferRequest as Req,
+            GuestFileTransferResponse as Resp,
+        };
+
+        assert_eq!(GUEST_FILE_TRANSFER_MAX_CONNS, 8);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sas_dir = tmp.path().join("sas-must-not-exist");
+        let (resize_handle, mut resize_rx) =
+            GuestDisplayResizeHandle::with_min_interval(1920, 1080, Duration::ZERO);
+
+        let responder = tokio::spawn(async move {
+            if let Some(cmd) = resize_rx.recv().await {
+                let _ = cmd.reply.send(Ok(DisplayResizeOutcome {
+                    width: cmd.width,
+                    height: cmd.height,
+                    reconfigured: true,
+                }));
+            }
+        });
+
+        let policy = GuestTransferPolicy {
+            upload: false,
+            download: false,
+            ..Default::default()
+        };
+        let ft_cfg = GuestFileTransferConfig::from_session(sas_dir.clone(), &policy, 1000)
+            .with_resize_controller(Some(resize_handle));
+
+        let send_rpc = |req: Req, cfg: GuestFileTransferConfig| async move {
+            let (mut client, server) = tokio::io::duplex(4096);
+            let srv = tokio::spawn(async move {
+                handle_file_transfer_stream(server, &cfg).await.unwrap();
+            });
+            write_frame(&mut client, &req).await.unwrap();
+            let resp: Resp = read_frame(&mut client).await.unwrap().unwrap();
+            srv.await.unwrap();
+            resp
+        };
+
+        // StageUpload -> PolicyDisabled
+        let stage_resp = send_rpc(
+            Req::StageUpload {
+                transfer_id: uuid::Uuid::new_v4(),
+                filename: "report.pdf".to_owned(),
+                size_bytes: 128,
+            },
+            ft_cfg.clone(),
+        )
+        .await;
+        assert!(matches!(
+            stage_resp,
+            Resp::Error {
+                code: ErrCode::PolicyDisabled,
+                ..
+            }
+        ));
+
+        // PullDownload -> PolicyDisabled
+        let pull_resp = send_rpc(
+            Req::PullDownload {
+                guid: "dl-1234".to_owned(),
+                max_bytes: 1024,
+            },
+            ft_cfg.clone(),
+        )
+        .await;
+        assert!(matches!(
+            pull_resp,
+            Resp::Error {
+                code: ErrCode::PolicyDisabled,
+                ..
+            }
+        ));
+
+        // CleanupUpload -> PolicyDisabled (G-SEC-01)
+        let cleanup_resp = send_rpc(
+            Req::CleanupUpload {
+                transfer_id: uuid::Uuid::new_v4(),
+            },
+            ft_cfg.clone(),
+        )
+        .await;
+        assert!(matches!(
+            cleanup_resp,
+            Resp::Error {
+                code: ErrCode::PolicyDisabled,
+                ..
+            }
+        ));
+
+        // SAS directories must NOT have been created.
+        assert!(!sas_dir.join(GUEST_SAS_IN_SUBDIR).exists());
+        assert!(!sas_dir.join(GUEST_SAS_OUT_SUBDIR).exists());
+
+        // ResizeDisplay -> DisplayResized
+        let resize_resp = send_rpc(
+            Req::ResizeDisplay {
+                width: 1600,
+                height: 900,
+            },
+            ft_cfg,
+        )
+        .await;
+        assert_eq!(
+            resize_resp,
+            Resp::DisplayResized {
+                width: 1600,
+                height: 900,
+            }
+        );
+
+        responder.await.unwrap();
+    }
+
+    /// NT-RES-06 + G-SEC-02 + G-SEC-04: Reject odd / out-of-range dimensions without touching
+    /// ffmpeg, enforce safe non-panicking viewport clamping, and enforce 400ms / try_lock rate limit.
+    #[tokio::test]
+    async fn nt_res_06_bounds_clamping_invalid_resize_and_rate_limiting() {
+        use crate::protocol::{
+            GuestFileTransferErrorCode as ErrCode, GuestFileTransferRequest as Req,
+            GuestFileTransferResponse as Resp,
+        };
+
+        // G-SEC-02: Oversized viewport_width=7680 with smaller max_viewport_width=1280 must never panic.
+        assert_eq!(
+            resolve_guest_viewport_bounds(Some(7680), Some(4320), Some(1280), Some(720)),
+            ((2560, 1440), (2560, 1440))
+        );
+        // Undersized viewport clamps up to 320x240 while preserving larger max ceiling.
+        assert_eq!(
+            resolve_guest_viewport_bounds(Some(100), Some(100), Some(1920), Some(1080)),
+            ((320, 240), (1920, 1080))
+        );
+        // Odd dimensions align down to even.
+        assert_eq!(
+            resolve_guest_viewport_bounds(Some(1365), Some(767), Some(1921), Some(1081)),
+            ((1364, 766), (1920, 1080))
+        );
+        // Defaults when None.
+        assert_eq!(
+            resolve_guest_viewport_bounds(None, None, None, None),
+            ((1920, 1080), (1920, 1080))
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (resize_handle, mut resize_rx) =
+            GuestDisplayResizeHandle::with_min_interval(1920, 1080, Duration::from_millis(400));
+        let ft_cfg = GuestFileTransferConfig::from_session(
+            tmp.path().to_path_buf(),
+            &GuestTransferPolicy::default(),
+            1000,
+        )
+        .with_resize_controller(Some(resize_handle.clone()));
+
+        // Invalid requests: odd, below 320x240, above max_viewport.
+        for (w, h) in [
+            (0, 0),
+            (318, 240),
+            (320, 238),
+            (1365, 768),
+            (1280, 767),
+            (1922, 1080),
+            (1920, 1082),
+        ] {
+            let (mut client, server) = tokio::io::duplex(4096);
+            let cfg_clone = ft_cfg.clone();
+            let srv = tokio::spawn(async move {
+                handle_file_transfer_stream(server, &cfg_clone)
+                    .await
+                    .unwrap();
+            });
+            write_frame(
+                &mut client,
+                &Req::ResizeDisplay {
+                    width: w,
+                    height: h,
+                },
+            )
+            .await
+            .unwrap();
+            let resp: Resp = read_frame(&mut client).await.unwrap().unwrap();
+            srv.await.unwrap();
+            assert!(
+                matches!(
+                    resp,
+                    Resp::Error {
+                        code: ErrCode::InvalidRequest,
+                        ..
+                    }
+                ),
+                "expected InvalidRequest for {w}x{h}, got {resp:?}"
+            );
+        }
+        // None of the invalid requests should have reached the media loop.
+        assert!(resize_rx.try_recv().is_err());
+
+        // G-SEC-04: Concurrent request while one hot-swap is in flight -> immediate RateLimited via try_lock.
+        let h1 = resize_handle.clone();
+        let in_flight = tokio::spawn(async move { h1.request_resize(1280, 720).await });
+        let first_cmd = tokio::time::timeout(Duration::from_secs(2), resize_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let concurrent_err = resize_handle.request_resize(1600, 900).await.unwrap_err();
+        assert_eq!(concurrent_err.0, ErrCode::RateLimited);
+
+        let _ = first_cmd.reply.send(Ok(DisplayResizeOutcome {
+            width: 1280,
+            height: 720,
+            reconfigured: true,
+        }));
+        assert_eq!(in_flight.await.unwrap().unwrap(), (1280, 720));
+
+        // Immediate follow-up within 400ms -> RateLimited.
+        let burst_err = resize_handle.request_resize(1600, 900).await.unwrap_err();
+        assert_eq!(burst_err.0, ErrCode::RateLimited);
+    }
+
+    /// NT-RES-07: Persistent `vsock:3130` FLV hot-swap across resolutions with monotonic
+    /// `timestamp_ms`, zero-zombie child termination, idempotent no-op, and automatic rollback
+    /// to `(prev_w, prev_h)` when the new `ffmpeg` fails to emit an AU.
+    #[tokio::test]
+    async fn nt_res_07_live_flv_hotswap_monotonic_timestamp_and_rollback() {
+        use crate::protocol::GuestFileTransferErrorCode as ErrCode;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let flv_fixture_path = tmp.path().join("sample.flv");
+        let sps = [0x67, 0x42, 0xC0, 0x1F];
+        let pps = [0x68, 0xCE, 0x3C, 0x80];
+        let idr = [0x65, 0x88, 0x84, 0x21];
+        let mut flv_bytes = make_flv_header();
+        flv_bytes.extend_from_slice(&make_avc_seq_header_tag(&sps, &pps));
+        flv_bytes.extend_from_slice(&make_avc_nalu_tag(true, &[&idr]));
+        fs::write(&flv_fixture_path, &flv_bytes).unwrap();
+
+        // Mock ffmpeg script:
+        // - Fails immediately (exit 1) when asked for 1600x900 (simulating encoder failure).
+        // - Otherwise writes the valid FLV fixture to stdout and sleeps until SIGTERM.
+        let mock_ffmpeg = tmp.path().join("mock-ffmpeg.sh");
+        let script = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"1600x900\" ]; then\n\
+               echo 'simulated ffmpeg failure' >&2\n\
+               exit 1\n\
+             fi\n\
+             cat '{}'\n\
+             exec sleep 30\n",
+            flv_fixture_path.display()
+        );
+        fs::write(&mock_ffmpeg, script).unwrap();
+        fs::set_permissions(&mock_ffmpeg, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (media_tx, mut media_rx) = tokio::io::duplex(64 * 1024);
+        let (resize_handle, resize_rx) =
+            GuestDisplayResizeHandle::with_min_interval(1920, 1080, Duration::ZERO);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let mut cap_cfg = H264CaptureConfig::new(960, 600);
+        cap_cfg.max_width = 1920;
+        cap_cfg.max_height = 1080;
+        cap_cfg.ffmpeg_binary = mock_ffmpeg.clone();
+        cap_cfg.xrandr_binary = tmp.path().join("nonexistent-xrandr");
+
+        let media_task = tokio::spawn(async move {
+            run_live_flv_media_loop_with_spawners(
+                media_tx,
+                cap_cfg,
+                resize_rx,
+                shutdown_rx,
+                Duration::from_millis(200),
+                Duration::from_millis(1500),
+                |cfg| {
+                    let mut cmd = StdCommand::new(&cfg.ffmpeg_binary);
+                    cmd.arg(format!("{}x{}", cfg.width, cfg.height));
+                    cmd.stdin(Stdio::null());
+                    cmd.stdout(Stdio::piped());
+                    cmd.stderr(Stdio::piped());
+                    Ok(cmd)
+                },
+                build_xrandr_command,
+            )
+            .await
+        });
+
+        // 1. Initial AU at 960x600.
+        let f1 = tokio::time::timeout(Duration::from_secs(3), read_media_au_frame(&mut media_rx))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!((f1.width, f1.height), (960, 600));
+        assert!(f1.annex_b.starts_with(&[0, 0, 0, 1, 0x67]));
+
+        // 2. Idempotent no-op resize to 960x600 succeeds immediately.
+        assert_eq!(
+            resize_handle.request_resize(960, 600).await.unwrap(),
+            (960, 600)
+        );
+
+        // Sleep briefly so monotonic timestamp strictly advances.
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        // 3. Hot-swap to 1280x720 on the SAME open media_stream.
+        assert_eq!(
+            resize_handle.request_resize(1280, 720).await.unwrap(),
+            (1280, 720)
+        );
+        let f2 = tokio::time::timeout(Duration::from_secs(3), read_media_au_frame(&mut media_rx))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!((f2.width, f2.height), (1280, 720));
+        assert!(
+            f2.timestamp_ms >= f1.timestamp_ms && f2.timestamp_ms > 0,
+            "timestamp_ms must remain monotonic across hot-swap: f1={} f2={}",
+            f1.timestamp_ms,
+            f2.timestamp_ms
+        );
+
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        // 4. Failing hot-swap to 1600x900 returns EncoderReconfigureFailed AND rolls back to 1280x720.
+        let err = resize_handle.request_resize(1600, 900).await.unwrap_err();
+        assert_eq!(err.0, ErrCode::EncoderReconfigureFailed);
+
+        let f3 = tokio::time::timeout(Duration::from_secs(3), read_media_au_frame(&mut media_rx))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!((f3.width, f3.height), (1280, 720));
+        assert!(
+            f3.timestamp_ms >= f2.timestamp_ms,
+            "timestamp_ms must remain monotonic after rollback: f2={} f3={}",
+            f2.timestamp_ms,
+            f3.timestamp_ms
+        );
+
+        let _ = shutdown_tx.send(true);
+        let frames_written = media_task.await.unwrap().unwrap();
+        assert!(frames_written >= 3);
+    }
+
+    /// NT-RES-08 + G-SEC-04: Xvfb/ffmpeg/xrandr command builders enforce non-root UID/GID, valid
+    /// DISPLAY, `+extension RANDR`, `:99+0,0`, custom VBV bitrate, and xrandr timeout reaping (0 zombies).
+    #[tokio::test]
+    async fn nt_res_08_command_hardening_and_xrandr_timeout_zero_zombie() {
+        let mut cfg = H264CaptureConfig::new(960, 600);
+        cfg.max_width = 2560;
+        cfg.max_height = 1440;
+        cfg.bitrate_kbps = 6000;
+
+        // Xvfb uses max_width x max_height + RANDR extension.
+        let xvfb_cmd = build_xvfb_command(&cfg).unwrap();
+        let xvfb_args: Vec<String> = xvfb_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(xvfb_args.iter().any(|a| a == "2560x1440x24"));
+        assert!(xvfb_args.windows(2).any(|w| w == ["+extension", "RANDR"]));
+        assert!(xvfb_args.windows(2).any(|w| w == ["-nolisten", "tcp"]));
+
+        // ffmpeg uses `:99+0,0` and configurable VBV bitrate.
+        let ff_args = build_ffmpeg_x11grab_args(&cfg).unwrap();
+        assert!(ff_args.windows(2).any(|w| w == ["-i", ":99+0,0"]));
+        assert!(ff_args.windows(2).any(|w| w == ["-maxrate", "6000k"]));
+        assert!(ff_args.windows(2).any(|w| w == ["-bufsize", "6000k"]));
+
+        // xrandr builder checks args and rejects uid=0, gid=0, odd dims, and bad DISPLAY.
+        let xr_cmd = build_xrandr_command(&cfg, 1600, 900).unwrap();
+        let xr_args: Vec<String> = xr_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(xr_args, vec!["-display", ":99", "--fb", "1600x900"]);
+
+        assert!(build_xrandr_command(&cfg, 1601, 900).is_err());
+        assert!(build_xrandr_command(&cfg, 0, 900).is_err());
+
+        let mut root_uid = cfg.clone();
+        root_uid.uid = 0;
+        assert!(build_xrandr_command(&root_uid, 1600, 900).is_err());
+        assert!(build_ffmpeg_command(&root_uid).is_err());
+
+        let mut root_gid = cfg.clone();
+        root_gid.gid = 0;
+        assert!(build_xrandr_command(&root_gid, 1600, 900).is_err());
+        assert!(build_ffmpeg_command(&root_gid).is_err());
+
+        let mut bad_display = cfg.clone();
+        bad_display.display = "tcp/evil:99".to_owned();
+        assert!(build_xrandr_command(&bad_display, 1600, 900).is_err());
+        assert!(build_ffmpeg_command(&bad_display).is_err());
+
+        // G-SEC-04: Hanging xrandr is explicitly reaped on timeout (0 zombies).
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_file = tmp.path().join("xrandr.pid");
+        let hang_xrandr = tmp.path().join("hang-xrandr.sh");
+        fs::write(
+            &hang_xrandr,
+            format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 30\n", pid_file.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&hang_xrandr, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut xr_cfg = cfg;
+        xr_cfg.xrandr_binary = hang_xrandr.clone();
+        run_xrandr_best_effort_with_builder(
+            &xr_cfg,
+            1280,
+            720,
+            Duration::from_millis(120),
+            |c, _, _| {
+                let mut cmd = StdCommand::new(&c.xrandr_binary);
+                cmd.stdin(Stdio::null());
+                cmd.stdout(Stdio::null());
+                cmd.stderr(Stdio::null());
+                Ok(cmd)
+            },
+        )
+        .await;
+
+        if let Ok(pid_str) = fs::read_to_string(&pid_file)
+            && let Ok(pid) = pid_str.trim().parse::<u32>()
+        {
+            let proc_stat = PathBuf::from(format!("/proc/{pid}/stat"));
+            assert!(
+                !proc_stat.exists(),
+                "timed-out xrandr PID {pid} must be terminated and reaped (0 zombies)"
+            );
+        }
+    }
+
+    /// NT-RES-11: `"about:blank"` URL boundary — `validate_target_url` / `apply_guest_session_files`
+    /// reject `"about:blank"` and non-http(s) schemes fail-closed, while `build_chromium_launch_spec`
+    /// allows exact `"about:blank"` (and valid http/https) and rejects all other schemes/variants.
+    #[test]
+    fn nt_res_11_about_blank_url_validation_boundary() {
+        // Handshake `validate_target_url` rejects about:blank and all dangerous schemes.
+        for rejected in [
+            "about:blank",
+            "about:blank#x",
+            "about:srcdoc",
+            "file:///etc/passwd",
+            "chrome://version",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                validate_target_url(rejected).is_err(),
+                "validate_target_url must reject {rejected:?}"
+            );
+        }
+
+        // `apply_guest_session_files` must also reject `"about:blank"` in GuestSessionConfig.
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = GuestFsPaths {
+            policy_dir: tmp.path().join("policy"),
+            ca_cert_path: tmp.path().join("ca.pem"),
+        };
+        let bad_session = GuestSessionConfig {
+            session_id: uuid::Uuid::new_v4(),
+            target_url: "about:blank".to_owned(),
+            transfer_policy: GuestTransferPolicy::default(),
+            custom_ca_pem: None,
+            viewport_width: Some(1280),
+            viewport_height: Some(720),
+            h264_capture: true,
+            max_viewport_width: Some(1920),
+            max_viewport_height: Some(1080),
+            h264_bitrate_kbps: Some(4000),
+        };
+        assert!(apply_guest_session_files(&bad_session, &paths, DEFAULT_GUEST_PROXY_ADDR).is_err());
+
+        // `build_chromium_launch_spec` accepts exact `"about:blank"` and valid https://.
+        let blank_cfg = ChromiumLaunchConfig::hardened("about:blank");
+        let blank_spec = build_chromium_launch_spec(&blank_cfg).unwrap();
+        assert_eq!(blank_spec.args.last().map(String::as_str), Some("about:blank"));
+
+        let https_cfg = ChromiumLaunchConfig::hardened("https://app.internal/");
+        assert!(build_chromium_launch_spec(&https_cfg).is_ok());
+
+        // `build_chromium_launch_spec` rejects all non-exact about:* and dangerous schemes.
+        for rejected in [
+            "about:blank#x",
+            "about:srcdoc",
+            " about:blank",
+            "about:blank ",
+            "file:///etc/passwd",
+            "chrome://version",
+            "javascript:alert(1)",
+        ] {
+            let cfg = ChromiumLaunchConfig::hardened(rejected);
+            assert!(
+                build_chromium_launch_spec(&cfg).is_err(),
+                "build_chromium_launch_spec must reject {rejected:?}"
+            );
+        }
+    }
 }
 
-/// Runtime parameters governing the guest-side `/run/warpgate-rbi-guest/sas/{in,out}` handler.
+/// Outcome returned by the live guest media controller after handling a `ResizeDisplay` request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisplayResizeOutcome {
+    pub width: u16,
+    pub height: u16,
+    /// `true` when an actual `ffmpeg` hot-swap was executed; `false` on an idempotent no-op.
+    pub reconfigured: bool,
+}
+
+/// Command sent from a `vsock:3131` `ResizeDisplay` RPC handler to the live guest media loop.
+#[derive(Debug)]
+pub struct DisplayResizeCommand {
+    pub width: u16,
+    pub height: u16,
+    pub reply: tokio::sync::oneshot::Sender<
+        Result<DisplayResizeOutcome, (crate::protocol::GuestFileTransferErrorCode, String)>,
+    >,
+}
+
+/// Cloneable handle shared with `vsock:3131` RPC workers to validate, rate-limit, serialize
+/// (`try_lock`, `G-SEC-04`), and forward `ResizeDisplay` requests to the live `ffmpeg` media loop.
+#[derive(Debug, Clone)]
+pub struct GuestDisplayResizeHandle {
+    max_width: u16,
+    max_height: u16,
+    min_interval: Duration,
+    resize_lock: Arc<tokio::sync::Mutex<Option<Instant>>>,
+    cmd_tx: tokio::sync::mpsc::Sender<DisplayResizeCommand>,
+}
+
+impl GuestDisplayResizeHandle {
+    /// Creates a `(handle, receiver)` pair bounded to `[MIN_GUEST_VIEWPORT_WIDTH x MIN_GUEST_VIEWPORT_HEIGHT, max_w x max_h]`
+    /// with the default `400 ms` guest anti-DoS floor.
+    pub fn new(
+        max_width: u16,
+        max_height: u16,
+    ) -> (Self, tokio::sync::mpsc::Receiver<DisplayResizeCommand>) {
+        Self::with_min_interval(max_width, max_height, GUEST_RESIZE_MIN_INTERVAL)
+    }
+
+    /// Creates a `(handle, receiver)` pair with a custom minimum interval (useful in tests).
+    pub fn with_min_interval(
+        max_width: u16,
+        max_height: u16,
+        min_interval: Duration,
+    ) -> (Self, tokio::sync::mpsc::Receiver<DisplayResizeCommand>) {
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::channel(4);
+        (
+            Self {
+                max_width,
+                max_height,
+                min_interval,
+                resize_lock: Arc::new(tokio::sync::Mutex::new(None)),
+                cmd_tx,
+            },
+            cmd_rx,
+        )
+    }
+
+    /// Validates dimensions, enforces the non-blocking `try_lock` concurrency guard and
+    /// `min_interval` anti-DoS floor, and awaits the live media loop's hot-swap result.
+    pub async fn request_resize(
+        &self,
+        width: u16,
+        height: u16,
+    ) -> Result<(u16, u16), (crate::protocol::GuestFileTransferErrorCode, String)> {
+        use crate::protocol::GuestFileTransferErrorCode as ErrCode;
+
+        if width < MIN_GUEST_VIEWPORT_WIDTH || height < MIN_GUEST_VIEWPORT_HEIGHT {
+            return Err((
+                ErrCode::InvalidRequest,
+                format!(
+                    "resize dimensions {width}x{height} below minimum {MIN_GUEST_VIEWPORT_WIDTH}x{MIN_GUEST_VIEWPORT_HEIGHT}"
+                ),
+            ));
+        }
+        if width % 2 != 0 || height % 2 != 0 {
+            return Err((
+                ErrCode::InvalidRequest,
+                format!("resize dimensions {width}x{height} must be even for yuv420p"),
+            ));
+        }
+        if width > self.max_width || height > self.max_height {
+            return Err((
+                ErrCode::InvalidRequest,
+                format!(
+                    "resize dimensions {width}x{height} exceed pre-allocated Xvfb ceiling {}x{}",
+                    self.max_width, self.max_height
+                ),
+            ));
+        }
+
+        let Ok(mut last_resize_guard) = self.resize_lock.try_lock() else {
+            return Err((
+                ErrCode::RateLimited,
+                "display resize already in progress".to_owned(),
+            ));
+        };
+
+        if let Some(last) = *last_resize_guard
+            && last.elapsed() < self.min_interval
+        {
+            return Err((
+                ErrCode::RateLimited,
+                "display resize rate limit exceeded".to_owned(),
+            ));
+        }
+
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        if self
+            .cmd_tx
+            .send(DisplayResizeCommand {
+                width,
+                height,
+                reply: reply_tx,
+            })
+            .await
+            .is_err()
+        {
+            return Err((
+                ErrCode::EncoderReconfigureFailed,
+                "live media pipeline is not active".to_owned(),
+            ));
+        }
+
+        let outcome = match reply_rx.await {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(err)) => {
+                *last_resize_guard = Some(Instant::now());
+                return Err(err);
+            }
+            Err(_) => {
+                *last_resize_guard = Some(Instant::now());
+                return Err((
+                    ErrCode::EncoderReconfigureFailed,
+                    "live media pipeline closed during reconfigure".to_owned(),
+                ));
+            }
+        };
+
+        if outcome.reconfigured {
+            *last_resize_guard = Some(Instant::now());
+        }
+        Ok((outcome.width, outcome.height))
+    }
+}
+
+/// Runs best-effort `xrandr -display <display> --fb <width>x<height>` with privilege drop,
+/// seccomp-BPF, and strict timeout + explicit reaping (`G-SEC-04`, `0` zombie processes).
+/// Any missing binary, non-zero exit, or timeout is logged and non-fatal on pre-allocated `Xvfb`.
+pub async fn run_xrandr_best_effort(
+    cfg: &H264CaptureConfig,
+    width: u16,
+    height: u16,
+    timeout: Duration,
+) {
+    run_xrandr_best_effort_with_builder(cfg, width, height, timeout, build_xrandr_command).await;
+}
+
+/// Testable variant of [`run_xrandr_best_effort`] accepting a custom command builder.
+pub async fn run_xrandr_best_effort_with_builder<F>(
+    cfg: &H264CaptureConfig,
+    width: u16,
+    height: u16,
+    timeout: Duration,
+    build_cmd: F,
+) where
+    F: FnOnce(&H264CaptureConfig, u16, u16) -> Result<StdCommand, BrokerError>,
+{
+    if find_binary_in_path(&cfg.xrandr_binary).is_none() {
+        tracing::debug!(
+            binary = %cfg.xrandr_binary.display(),
+            "xrandr not found in PATH; skipping best-effort RANDR framebuffer resize"
+        );
+        return;
+    }
+    let cmd = match build_cmd(cfg, width, height) {
+        Ok(cmd) => cmd,
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "Failed to build xrandr command; continuing without RANDR resize"
+            );
+            return;
+        }
+    };
+    let mut child = match tokio::process::Command::from(cmd)
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) => {
+            tracing::debug!(
+                error = %err,
+                "Failed to spawn xrandr; continuing without RANDR resize"
+            );
+            return;
+        }
+    };
+
+    match tokio::time::timeout(timeout, child.wait()).await {
+        Ok(Ok(status)) => {
+            if !status.success() {
+                tracing::debug!(
+                    status = %status,
+                    width,
+                    height,
+                    "xrandr exited non-zero (non-fatal on pre-allocated Xvfb)"
+                );
+            }
+        }
+        Ok(Err(err)) => {
+            tracing::debug!(error = %err, "Error waiting for xrandr; reaping child");
+            let _ = terminate_child_gracefully(&mut child, GUEST_FFMPEG_TERMINATE_GRACE).await;
+        }
+        Err(_) => {
+            tracing::warn!(
+                timeout_ms = timeout.as_millis(),
+                width,
+                height,
+                "xrandr timed out; terminating and reaping child"
+            );
+            let _ = terminate_child_gracefully(&mut child, GUEST_FFMPEG_TERMINATE_GRACE).await;
+        }
+    }
+}
+
+struct ActiveFfmpeg {
+    child: tokio::process::Child,
+    au_rx: tokio::sync::mpsc::Receiver<Result<Option<Vec<u8>>, BrokerError>>,
+    reader_task: JoinHandle<()>,
+    stderr_task: Option<JoinHandle<Vec<u8>>>,
+    width: u16,
+    height: u16,
+}
+
+struct SpawnedRawFfmpeg {
+    child: tokio::process::Child,
+    reader: FlvH264AuReader<tokio::process::ChildStdout>,
+    stderr_task: Option<JoinHandle<Vec<u8>>>,
+    width: u16,
+    height: u16,
+}
+
+impl SpawnedRawFfmpeg {
+    fn into_active(self) -> ActiveFfmpeg {
+        let (au_tx, au_rx) = tokio::sync::mpsc::channel(4);
+        let mut reader = self.reader;
+        let reader_task = tokio::spawn(async move {
+            loop {
+                match reader.next_au().await {
+                    Ok(Some(au)) => {
+                        if au_tx.send(Ok(Some(au))).await.is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = au_tx.send(Ok(None)).await;
+                        break;
+                    }
+                    Err(err) => {
+                        let _ = au_tx.send(Err(err)).await;
+                        break;
+                    }
+                }
+            }
+        });
+        ActiveFfmpeg {
+            child: self.child,
+            au_rx,
+            reader_task,
+            stderr_task: self.stderr_task,
+            width: self.width,
+            height: self.height,
+        }
+    }
+
+    async fn stop(mut self, grace: Duration) -> (std::io::Result<ExitStatus>, Vec<u8>) {
+        drop(self.reader);
+        let status = terminate_child_gracefully(&mut self.child, grace).await;
+        let stderr_bytes = collect_stderr_task(self.stderr_task).await;
+        (status, stderr_bytes)
+    }
+}
+
+impl ActiveFfmpeg {
+    async fn stop(mut self, grace: Duration) -> (std::io::Result<ExitStatus>, Vec<u8>) {
+        self.reader_task.abort();
+        let _ = self.reader_task.await;
+        drop(self.au_rx);
+        let status = terminate_child_gracefully(&mut self.child, grace).await;
+        let stderr_bytes = collect_stderr_task(self.stderr_task).await;
+        (status, stderr_bytes)
+    }
+}
+
+async fn collect_stderr_task(stderr_task: Option<JoinHandle<Vec<u8>>>) -> Vec<u8> {
+    if let Some(mut handle) = stderr_task {
+        if let Ok(Ok(bytes)) = tokio::time::timeout(Duration::from_millis(500), &mut handle).await {
+            bytes
+        } else {
+            handle.abort();
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    }
+}
+
+fn spawn_raw_ffmpeg<F>(
+    base_cfg: &H264CaptureConfig,
+    width: u16,
+    height: u16,
+    ffmpeg_builder: &mut F,
+) -> Result<SpawnedRawFfmpeg, BrokerError>
+where
+    F: FnMut(&H264CaptureConfig) -> Result<StdCommand, BrokerError>,
+{
+    let mut cfg = base_cfg.clone();
+    cfg.width = width;
+    cfg.height = height;
+    let cmd = ffmpeg_builder(&cfg)?;
+    let mut child = tokio::process::Command::from(cmd)
+        .kill_on_drop(true)
+        .spawn()?;
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.start_kill();
+        return Err(BrokerError::GuestConfig(
+            "spawned ffmpeg child missing piped stdout".to_owned(),
+        ));
+    };
+    let stderr_task = child.stderr.take().map(|stderr| {
+        tokio::spawn(async move {
+            let mut captured = Vec::new();
+            let _ = stderr
+                .take(FFMPEG_STDERR_MAX_BYTES)
+                .read_to_end(&mut captured)
+                .await;
+            captured
+        })
+    });
+    Ok(SpawnedRawFfmpeg {
+        child,
+        reader: FlvH264AuReader::new(stdout),
+        stderr_task,
+        width,
+        height,
+    })
+}
+
+fn next_monotonic_timestamp_ms(session_started: Instant, last_ts_ms: &mut u32) -> u32 {
+    let elapsed_ms = u32::try_from(session_started.elapsed().as_millis()).unwrap_or(u32::MAX);
+    let ts = elapsed_ms.max(*last_ts_ms);
+    *last_ts_ms = ts;
+    ts
+}
+
+/// Runs the persistent `vsock:3130` live FLV H.264 media loop supporting hot-swap `ResizeDisplay`
+/// reconfigurations without closing `media_stream`, with session-monotonic `timestamp_ms`,
+/// best-effort hardened `xrandr`, zero-zombie `ffmpeg` lifecycle, and automatic rollback to
+/// `(prev_w, prev_h)` on reconfiguration failure (`NT-RES-07`).
+pub async fn run_live_flv_media_loop<W>(
+    media_stream: W,
+    initial_cfg: H264CaptureConfig,
+    resize_rx: tokio::sync::mpsc::Receiver<DisplayResizeCommand>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Result<u64, BrokerError>
+where
+    W: AsyncWrite + Unpin,
+{
+    run_live_flv_media_loop_with_spawners(
+        media_stream,
+        initial_cfg,
+        resize_rx,
+        shutdown_rx,
+        GUEST_XRANDR_TIMEOUT,
+        GUEST_FIRST_AU_TIMEOUT,
+        build_ffmpeg_command,
+        build_xrandr_command,
+    )
+    .await
+}
+
+/// Testable variant of [`run_live_flv_media_loop`] with injectable `ffmpeg`/`xrandr` command
+/// builders and timeouts.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_live_flv_media_loop_with_spawners<W, Ff, Xr>(
+    mut media_stream: W,
+    initial_cfg: H264CaptureConfig,
+    mut resize_rx: tokio::sync::mpsc::Receiver<DisplayResizeCommand>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    xrandr_timeout: Duration,
+    first_au_timeout: Duration,
+    mut ffmpeg_builder: Ff,
+    mut xrandr_builder: Xr,
+) -> Result<u64, BrokerError>
+where
+    W: AsyncWrite + Unpin,
+    Ff: FnMut(&H264CaptureConfig) -> Result<StdCommand, BrokerError>,
+    Xr: FnMut(&H264CaptureConfig, u16, u16) -> Result<StdCommand, BrokerError>,
+{
+    use crate::protocol::GuestFileTransferErrorCode as ErrCode;
+
+    let session_started = Instant::now();
+    let mut last_ts_ms: u32 = 0;
+    let mut frames_written: u64 = 0;
+
+    let mut active = spawn_raw_ffmpeg(
+        &initial_cfg,
+        initial_cfg.width,
+        initial_cfg.height,
+        &mut ffmpeg_builder,
+    )?
+    .into_active();
+
+    let mut resize_rx_open = true;
+    let mut ended_before_shutdown = false;
+    let mut stream_err: Option<BrokerError> = None;
+
+    loop {
+        tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            maybe_cmd = resize_rx.recv(), if resize_rx_open => {
+                let Some(cmd) = maybe_cmd else {
+                    resize_rx_open = false;
+                    continue;
+                };
+
+                // 1. Idempotent no-op when dimensions are unchanged and ffmpeg is alive.
+                if cmd.width == active.width
+                    && cmd.height == active.height
+                    && matches!(active.child.try_wait(), Ok(None))
+                {
+                    let _ = cmd.reply.send(Ok(DisplayResizeOutcome {
+                        width: active.width,
+                        height: active.height,
+                        reconfigured: false,
+                    }));
+                    continue;
+                }
+
+                let (prev_w, prev_h) = (active.width, active.height);
+
+                // 2. Gracefully terminate & reap old ffmpeg (0 zombies, <= 1 live ffmpeg).
+                let _ = active.stop(GUEST_FFMPEG_TERMINATE_GRACE).await;
+
+                // 3. Best-effort hardened xrandr --fb (non-fatal on pre-allocated Xvfb).
+                run_xrandr_best_effort_with_builder(
+                    &initial_cfg,
+                    cmd.width,
+                    cmd.height,
+                    xrandr_timeout,
+                    &mut xrandr_builder,
+                )
+                .await;
+
+                // 4. Spawn new ffmpeg and wait for its first [SPS][PPS][IDR] AU within timeout.
+                let attempt: Result<(SpawnedRawFfmpeg, Vec<u8>), String> = async {
+                    let mut next = spawn_raw_ffmpeg(
+                        &initial_cfg,
+                        cmd.width,
+                        cmd.height,
+                        &mut ffmpeg_builder,
+                    )
+                    .map_err(|err| {
+                        format!(
+                            "failed to spawn ffmpeg at {}x{}: {err}",
+                            cmd.width, cmd.height
+                        )
+                    })?;
+                    match tokio::time::timeout(first_au_timeout, next.reader.next_au()).await {
+                        Ok(Ok(Some(first_au))) => Ok((next, first_au)),
+                        Ok(Ok(None)) => {
+                            let _ = next.stop(GUEST_FFMPEG_TERMINATE_GRACE).await;
+                            Err(format!(
+                                "ffmpeg exited before emitting first AU at {}x{}",
+                                cmd.width, cmd.height
+                            ))
+                        }
+                        Ok(Err(err)) => {
+                            let _ = next.stop(GUEST_FFMPEG_TERMINATE_GRACE).await;
+                            Err(format!(
+                                "ffmpeg FLV read error at {}x{}: {err}",
+                                cmd.width, cmd.height
+                            ))
+                        }
+                        Err(_) => {
+                            let _ = next.stop(GUEST_FFMPEG_TERMINATE_GRACE).await;
+                            Err(format!(
+                                "timed out waiting for first AU at {}x{}",
+                                cmd.width, cmd.height
+                            ))
+                        }
+                    }
+                }
+                .await;
+
+                match attempt {
+                    Ok((next_raw, first_au)) => {
+                        let ts = next_monotonic_timestamp_ms(session_started, &mut last_ts_ms);
+                        let frame = GuestMediaAuFrame {
+                            width: cmd.width,
+                            height: cmd.height,
+                            timestamp_ms: ts,
+                            annex_b: first_au,
+                        };
+                        if let Err(err) = write_media_au_frame(&mut media_stream, &frame).await {
+                            let _ = next_raw.stop(GUEST_FFMPEG_TERMINATE_GRACE).await;
+                            let _ = cmd.reply.send(Err((
+                                ErrCode::EncoderReconfigureFailed,
+                                format!("failed writing first AU after resize: {err}"),
+                            )));
+                            if let BrokerError::Io(ref io_err) = err
+                                && is_benign_close(io_err)
+                            {
+                                return Ok(frames_written);
+                            }
+                            return Err(err);
+                        }
+                        let _ = media_stream.flush().await;
+                        frames_written = frames_written.saturating_add(1);
+                        active = next_raw.into_active();
+                        let _ = cmd.reply.send(Ok(DisplayResizeOutcome {
+                            width: cmd.width,
+                            height: cmd.height,
+                            reconfigured: true,
+                        }));
+                    }
+                    Err(err_msg) => {
+                        // 5. Automatic fail-safe rollback to (prev_w, prev_h).
+                        tracing::warn!(
+                            error = %err_msg,
+                            requested_w = cmd.width,
+                            requested_h = cmd.height,
+                            prev_w,
+                            prev_h,
+                            "Guest ffmpeg reconfigure failed; rolling back to previous dimensions"
+                        );
+                        run_xrandr_best_effort_with_builder(
+                            &initial_cfg,
+                            prev_w,
+                            prev_h,
+                            xrandr_timeout,
+                            &mut xrandr_builder,
+                        )
+                        .await;
+
+                        match spawn_raw_ffmpeg(&initial_cfg, prev_w, prev_h, &mut ffmpeg_builder) {
+                            Ok(rolled_back) => {
+                                active = rolled_back.into_active();
+                                let _ = cmd
+                                    .reply
+                                    .send(Err((ErrCode::EncoderReconfigureFailed, err_msg)));
+                            }
+                            Err(rb_err) => {
+                                let _ = cmd.reply.send(Err((
+                                    ErrCode::EncoderReconfigureFailed,
+                                    format!("{err_msg}; rollback also failed: {rb_err}"),
+                                )));
+                                return Err(rb_err);
+                            }
+                        }
+                    }
+                }
+            }
+            maybe_au = active.au_rx.recv() => {
+                match maybe_au {
+                    Some(Ok(Some(annex_b))) => {
+                        let ts = next_monotonic_timestamp_ms(session_started, &mut last_ts_ms);
+                        let frame = GuestMediaAuFrame {
+                            width: active.width,
+                            height: active.height,
+                            timestamp_ms: ts,
+                            annex_b,
+                        };
+                        if let Err(err) = write_media_au_frame(&mut media_stream, &frame).await {
+                            let _ = active.stop(GUEST_FFMPEG_TERMINATE_GRACE).await;
+                            if let BrokerError::Io(ref io_err) = err
+                                && is_benign_close(io_err)
+                            {
+                                return Ok(frames_written);
+                            }
+                            return Err(err);
+                        }
+                        frames_written = frames_written.saturating_add(1);
+                    }
+                    Some(Ok(None)) | None => {
+                        ended_before_shutdown = true;
+                        break;
+                    }
+                    Some(Err(err)) => {
+                        ended_before_shutdown = true;
+                        stream_err = Some(err);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let (exit_status, stderr_bytes) = active.stop(GUEST_FFMPEG_TERMINATE_GRACE).await;
+    let _ = media_stream.flush().await;
+
+    if ended_before_shutdown {
+        let exit_failed = match &exit_status {
+            Ok(status) => !status.success(),
+            Err(_) => true,
+        };
+        if exit_failed || stream_err.is_some() || !stderr_bytes.is_empty() {
+            let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+            tracing::warn!(
+                status = ?exit_status.ok(),
+                error = ?stream_err,
+                stderr = %stderr_text.trim(),
+                "Guest ffmpeg capture exited unexpectedly"
+            );
+        }
+    }
+
+    if let Some(err) = stream_err {
+        return Err(err);
+    }
+    Ok(frames_written)
+}
+
+/// Runtime parameters governing the guest-side `vsock:3131` RPC handler (SAS file transfers +
+/// optional live display resize controller).
 #[derive(Debug, Clone)]
 pub struct GuestFileTransferConfig {
     pub sas_dir: PathBuf,
@@ -2608,6 +3897,8 @@ pub struct GuestFileTransferConfig {
     pub allow_download: bool,
     pub max_file_size_bytes: u64,
     pub chromium_gid: u32,
+    /// Optional live display resize controller (present when H.264 capture is active).
+    pub resize_controller: Option<GuestDisplayResizeHandle>,
 }
 
 impl GuestFileTransferConfig {
@@ -2621,7 +3912,15 @@ impl GuestFileTransferConfig {
                 .unwrap_or(GUEST_DEFAULT_MAX_FILE_SIZE_BYTES)
                 .clamp(1, GUEST_DEFAULT_MAX_FILE_SIZE_BYTES),
             chromium_gid,
+            resize_controller: None,
         }
+    }
+
+    /// Attaches a live display resize controller for handling `Req::ResizeDisplay`.
+    #[must_use]
+    pub fn with_resize_controller(mut self, controller: Option<GuestDisplayResizeHandle>) -> Self {
+        self.resize_controller = controller;
+        self
     }
 }
 
@@ -3062,6 +4361,10 @@ where
             stream.flush().await?;
         }
         Req::CleanupUpload { transfer_id } => {
+            if !cfg.allow_upload {
+                send_ft_error(&mut stream, ErrCode::PolicyDisabled, "upload disabled").await?;
+                return Ok(());
+            }
             let dir_path = cfg
                 .sas_dir
                 .join(GUEST_SAS_IN_SUBDIR)
@@ -3075,13 +4378,31 @@ where
             }
             write_frame(&mut stream, &Resp::UploadCleaned { transfer_id }).await?;
         }
-        Req::ResizeDisplay { .. } => {
-            send_ft_error(
-                &mut stream,
-                ErrCode::InvalidRequest,
-                "display resize not enabled on this handler",
-            )
-            .await?;
+        Req::ResizeDisplay { width, height } => {
+            let Some(ref controller) = cfg.resize_controller else {
+                send_ft_error(
+                    &mut stream,
+                    ErrCode::InvalidRequest,
+                    "display resize not enabled on this handler",
+                )
+                .await?;
+                return Ok(());
+            };
+            match controller.request_resize(width, height).await {
+                Ok((applied_w, applied_h)) => {
+                    write_frame(
+                        &mut stream,
+                        &Resp::DisplayResized {
+                            width: applied_w,
+                            height: applied_h,
+                        },
+                    )
+                    .await?;
+                }
+                Err((code, message)) => {
+                    send_ft_error(&mut stream, code, message).await?;
+                }
+            }
         }
     }
 
