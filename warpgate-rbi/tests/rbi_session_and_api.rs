@@ -5080,3 +5080,83 @@ async fn manager_broker_transports_fails_closed_and_remote_client_drop_closes_co
 
     server_handle.shutdown().await;
 }
+
+#[tokio::test]
+async fn manager_responds_to_ping_with_pong_and_ignores_keepalive_without_ts() {
+    let (_dir, services) = make_test_services().await;
+    let launcher = Arc::new(MockSandboxLauncher::new(Some("page-ping-1")));
+    let manager = RbiClientManager::with_launcher(RbiManagerConfig::default(), launcher.clone());
+
+    let user_id = UserId(Uuid::new_v4());
+    let auth_user = make_full_user(user_id, "ping-user");
+    let target = make_rbi_target("ping-app", "https://corp.internal/start");
+
+    let sid = manager
+        .create_session(
+            &services,
+            make_rbi_auth(user_id, "ping-user", target),
+            None,
+            None,
+            Some((1280, 720)),
+            allow_post_approval_check(),
+        )
+        .await
+        .unwrap();
+
+    let mut peer = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(p) = launcher.take_peer(sid.0).await {
+                return p;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    for _ in 0..12 {
+        let _ = recv_cdp_cmd(&mut peer).await;
+    }
+
+    let session = manager.lookup_user_session(sid, &auth_user).await.unwrap();
+    let _ = session.drain_buffer().await;
+
+    // 1. Keepalive ping without `ts` must not emit a Pong.
+    session.send_input(RbiClientMessage::Ping { ts: None });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let after_keepalive = session.drain_buffer().await;
+    assert!(
+        !after_keepalive
+            .iter()
+            .any(|m| matches!(m, RbiServerMessage::Pong { .. })),
+        "keepalive Ping without ts must not emit Pong, got {after_keepalive:?}"
+    );
+
+    // 2. Ping with `ts: Some(...)` emits Pong carrying exact ts, h264_active, and outbox_queued.
+    session.send_input(RbiClientMessage::Ping {
+        ts: Some(42_424_242),
+    });
+    let pong = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            for msg in session.drain_buffer().await {
+                if let RbiServerMessage::Pong {
+                    ts,
+                    h264_active,
+                    outbox_queued,
+                } = msg
+                {
+                    return (ts, h264_active, outbox_queued);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expected Pong response for Ping with ts");
+
+    assert_eq!(pong.0, 42_424_242);
+    assert!(!pong.1);
+    assert_eq!(pong.2, 0);
+
+    manager.remove_session(sid).await;
+}

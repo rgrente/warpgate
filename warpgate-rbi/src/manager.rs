@@ -1946,6 +1946,20 @@ async fn drive_admitted_session(
                             RbiClientMessage::RequestKeyframe => {
                                 gop_shedder.request_keyframe();
                             }
+                            RbiClientMessage::Ping { ts } => {
+                                if let Some(ts) = ts {
+                                    let stats = session.outbox_stats().await;
+                                    let outbox_queued = u16::try_from(stats.queued_droppable)
+                                        .unwrap_or(u16::MAX);
+                                    session
+                                        .push(RbiServerMessage::Pong {
+                                            ts,
+                                            h264_active: viewer_h264_active,
+                                            outbox_queued,
+                                        })
+                                        .await;
+                                }
+                            }
                             RbiClientMessage::CancelFileChooser { request_id } => {
                                 if let Some(ft) = &file_transfer_handle {
                                     ft.cancel_file_chooser(request_id).await;

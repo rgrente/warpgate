@@ -79,6 +79,12 @@
               upload: boolean
               download: boolean
           }
+        | {
+              type: 'pong'
+              ts: number
+              h264_active: boolean
+              outbox_queued: number
+          }
         | { type: 'error'; message: string }
 
     interface FileChooserRequest {
@@ -170,6 +176,13 @@
     let pingTimer: ReturnType<typeof setInterval> | null = null
     const MAX_CONSECUTIVE_DECODER_ERRORS = 3
     const MAX_DECODE_QUEUE_SIZE = 8
+    const FALLBACK_AVC_CODEC = 'avc1.42E01F'
+    const MAX_DECODE_SUBMIT_QUEUE = 64
+    const MAX_INPUT_TO_PHOTON_SAMPLES = 60
+    const INPUT_PROBE_EXPIRY_MS = 2000
+    const rbiDebugEnabled =
+        typeof window !== 'undefined' &&
+        new URLSearchParams(window.location.search).get('rbi_debug') === '1'
     let hasConnectedOnce = false
     let h264WebCodecsSupported = false
     let h264FallbackTriggered = false
@@ -177,7 +190,26 @@
     let videoDecoder: VideoDecoder | null = null
     let decoderWidth = 0
     let decoderHeight = 0
+    let decoderCodec = ''
     let awaitingH264Keyframe = true
+    let pendingVideoFrame: VideoFrame | null = null
+    let pendingVideoFrameDelta = false
+    let clientSupersededDrops = 0
+    const decodeSubmitQueue: { submittedAt: number; isVisualDelta: boolean }[] =
+        []
+    const paintTimestamps: number[] = []
+    const inputToPhotonSamples: number[] = []
+    let pendingInputProbeTs: number | null = null
+    let lastDecodeMs = 0
+    let wsRttMs: number | null = null
+    let serverH264Active: boolean | null = null
+    let serverOutboxQueued: number | null = null
+    let hudTransport: 'h264' | 'v1' | 'none' = 'none'
+    let hudWidth = 0
+    let hudHeight = 0
+    let lastHudUpdateAt = 0
+    let hudTimer: ReturnType<typeof setInterval> | null = null
+    let debugHudText = $state('')
 
     const connected = $derived(
         phase?.phase === 'connected' && ws?.state === SocketState.Connected,
@@ -376,14 +408,163 @@
     }
 
     function viewportSize(): { width: number; height: number } | null {
-        const width = Math.floor(viewportArea?.clientWidth ?? window.innerWidth)
-        const height = Math.floor(
+        const rawW = Math.floor(viewportArea?.clientWidth ?? window.innerWidth)
+        const rawH = Math.floor(
             viewportArea?.clientHeight ?? window.innerHeight,
         )
-        if (width < 1 || height < 1) {
+        if (rawW < 1 || rawH < 1) {
             return null
         }
-        return { width, height }
+        return {
+            width: Math.max(320, rawW & ~1),
+            height: Math.max(240, rawH & ~1),
+        }
+    }
+
+    function hex2(byte: number): string {
+        return (byte & 0xff).toString(16).padStart(2, '0')
+    }
+
+    function extractAvcCodecFromAnnexB(annexB: Uint8Array): string {
+        let i = 0
+        const len = annexB.length
+        while (i + 3 < len) {
+            let nalStart = -1
+            if (annexB[i] === 0 && annexB[i + 1] === 0 && annexB[i + 2] === 1) {
+                nalStart = i + 3
+            } else if (
+                i + 4 < len &&
+                annexB[i] === 0 &&
+                annexB[i + 1] === 0 &&
+                annexB[i + 2] === 0 &&
+                annexB[i + 3] === 1
+            ) {
+                nalStart = i + 4
+            }
+            if (nalStart >= 0) {
+                if (nalStart + 3 < len) {
+                    const nalHeader = annexB[nalStart] ?? 0
+                    if ((nalHeader & 0x80) === 0 && (nalHeader & 0x1f) === 7) {
+                        const profileIdc = annexB[nalStart + 1] ?? 0
+                        const constraintFlags = annexB[nalStart + 2] ?? 0
+                        const levelIdc = annexB[nalStart + 3] ?? 0
+                        return `avc1.${hex2(profileIdc)}${hex2(constraintFlags)}${hex2(levelIdc)}`
+                    }
+                }
+                i = nalStart
+            } else {
+                i += 1
+            }
+        }
+        return FALLBACK_AVC_CODEC
+    }
+
+    function quantileMs(samples: number[], q: number): number | null {
+        if (samples.length === 0) {
+            return null
+        }
+        const sorted = [...samples].sort((a, b) => a - b)
+        const idx = Math.min(
+            sorted.length - 1,
+            Math.max(0, Math.floor((sorted.length - 1) * q)),
+        )
+        return sorted[idx] ?? null
+    }
+
+    function computeHudFps(now: number): number {
+        const cutoff = now - 2000
+        while (
+            paintTimestamps.length > 0 &&
+            (paintTimestamps[0] ?? 0) < cutoff
+        ) {
+            paintTimestamps.shift()
+        }
+        if (paintTimestamps.length < 2) {
+            return 0
+        }
+        const first = paintTimestamps[0] ?? now
+        const last = paintTimestamps[paintTimestamps.length - 1] ?? now
+        const spanSec = (last - first) / 1000
+        if (spanSec <= 0 || now - last > 1500) {
+            return 0
+        }
+        return (paintTimestamps.length - 1) / spanSec
+    }
+
+    function refreshDebugHud(force = false) {
+        if (!rbiDebugEnabled) {
+            return
+        }
+        const now = performance.now()
+        if (!force && now - lastHudUpdateAt < 200) {
+            return
+        }
+        lastHudUpdateAt = now
+        const fps = computeHudFps(now)
+        const isH264 =
+            hudTransport === 'h264' ||
+            (hudTransport === 'none' && serverH264Active === true)
+        const modeLabel = isH264
+            ? `WRBI v2 H.264 ${hudWidth || viewportWidth}×${hudHeight || viewportHeight} (${decoderCodec || FALLBACK_AVC_CODEC})`
+            : hudTransport === 'v1'
+              ? `WRBI v1 ${hudWidth || viewportWidth}×${hudHeight || viewportHeight}`
+              : `WRBI init ${viewportWidth}×${viewportHeight}`
+        const rttLabel = wsRttMs !== null ? `${wsRttMs.toFixed(1)} ms` : '—'
+        const qDepth = videoDecoder?.decodeQueueSize ?? 0
+        const outboxSuffix =
+            serverOutboxQueued !== null ? `, srv_q=${serverOutboxQueued}` : ''
+        const p50 = quantileMs(inputToPhotonSamples, 0.5)
+        const p95 = quantileMs(inputToPhotonSamples, 0.95)
+        const i2pLabel =
+            p50 !== null && p95 !== null
+                ? `p50 ${Math.round(p50)} ms / p95 ${Math.round(p95)} ms`
+                : 'p50 — / p95 —'
+        debugHudText = `${modeLabel} @ ${fps.toFixed(1)} fps | RTT ${rttLabel} | Decode ${lastDecodeMs.toFixed(1)} ms (q=${qDepth}${outboxSuffix}) | Input→Photon ${i2pLabel} | Drops ${clientSupersededDrops}`
+    }
+
+    function recordInputProbe() {
+        if (!rbiDebugEnabled) {
+            return
+        }
+        const now = performance.now()
+        if (
+            pendingInputProbeTs === null ||
+            now - pendingInputProbeTs > INPUT_PROBE_EXPIRY_MS
+        ) {
+            pendingInputProbeTs = now
+        }
+    }
+
+    function recordPaintedFrame(
+        transport: 'h264' | 'v1',
+        width: number,
+        height: number,
+        isVisualDelta: boolean,
+    ) {
+        if (!rbiDebugEnabled) {
+            return
+        }
+        const now = performance.now()
+        hudTransport = transport
+        hudWidth = width
+        hudHeight = height
+        paintTimestamps.push(now)
+        if (paintTimestamps.length > 240) {
+            paintTimestamps.shift()
+        }
+        if (pendingInputProbeTs !== null) {
+            const elapsed = now - pendingInputProbeTs
+            if (elapsed > INPUT_PROBE_EXPIRY_MS) {
+                pendingInputProbeTs = null
+            } else if (isVisualDelta) {
+                inputToPhotonSamples.push(Math.max(0, elapsed))
+                if (inputToPhotonSamples.length > MAX_INPUT_TO_PHOTON_SAMPLES) {
+                    inputToPhotonSamples.shift()
+                }
+                pendingInputProbeTs = null
+            }
+        }
+        refreshDebugHud()
     }
 
     interface ViewportSize {
@@ -421,6 +602,16 @@
     }
 
     function closeVideoDecoder() {
+        if (pendingVideoFrame !== null) {
+            try {
+                pendingVideoFrame.close()
+            } catch {
+                // ignore frame close errors
+            }
+            pendingVideoFrame = null
+            pendingVideoFrameDelta = false
+        }
+        decodeSubmitQueue.length = 0
         if (videoDecoder) {
             try {
                 if (videoDecoder.state !== 'closed') {
@@ -433,6 +624,7 @@
         }
         decoderWidth = 0
         decoderHeight = 0
+        decoderCodec = ''
         awaitingH264Keyframe = true
     }
 
@@ -487,32 +679,27 @@
                 videoDecoder = new VideoDecoder({
                     output: (frame: VideoFrame) => {
                         consecutiveDecoderErrors = 0
-                        try {
-                            if (canvas && ctx) {
-                                const w =
-                                    frame.displayWidth ||
-                                    frame.codedWidth ||
-                                    viewportWidth
-                                const h =
-                                    frame.displayHeight ||
-                                    frame.codedHeight ||
-                                    viewportHeight
-                                if (canvas.width !== w || canvas.height !== h) {
-                                    canvas.width = w
-                                    canvas.height = h
-                                }
-                                ctx.drawImage(
-                                    frame,
-                                    0,
-                                    0,
-                                    canvas.width,
-                                    canvas.height,
-                                )
-                                painted = true
-                            }
-                        } finally {
-                            frame.close()
+                        const meta = decodeSubmitQueue.shift()
+                        if (meta) {
+                            lastDecodeMs = Math.max(
+                                0,
+                                performance.now() - meta.submittedAt,
+                            )
                         }
+                        const isDelta = meta?.isVisualDelta ?? true
+                        if (pendingVideoFrame !== null) {
+                            try {
+                                pendingVideoFrame.close()
+                            } catch {
+                                // ignore frame close errors
+                            }
+                            clientSupersededDrops += 1
+                            pendingVideoFrameDelta =
+                                pendingVideoFrameDelta || isDelta
+                        } else {
+                            pendingVideoFrameDelta = isDelta
+                        }
+                        pendingVideoFrame = frame
                     },
                     error: () => {
                         handleVideoDecoderError()
@@ -520,23 +707,43 @@
                 })
                 decoderWidth = 0
                 decoderHeight = 0
+                decoderCodec = ''
             }
 
+            const nextCodec = isKeyframe
+                ? extractAvcCodecFromAnnexB(annexB)
+                : decoderCodec || FALLBACK_AVC_CODEC
             const needsConfigure =
                 videoDecoder.state !== 'configured' ||
                 decoderWidth !== width ||
-                decoderHeight !== height
+                decoderHeight !== height ||
+                (isKeyframe && decoderCodec !== nextCodec)
             if (needsConfigure) {
                 if (!isKeyframe) {
                     requestKeyframe()
                     return
                 }
-                videoDecoder.configure({
-                    codec: 'avc1.42E01F',
-                    codedWidth: width,
-                    codedHeight: height,
-                    optimizeForLatency: true,
-                })
+                try {
+                    videoDecoder.configure({
+                        codec: nextCodec,
+                        codedWidth: width,
+                        codedHeight: height,
+                        optimizeForLatency: true,
+                    })
+                    decoderCodec = nextCodec
+                } catch (configErr) {
+                    if (nextCodec !== FALLBACK_AVC_CODEC) {
+                        videoDecoder.configure({
+                            codec: FALLBACK_AVC_CODEC,
+                            codedWidth: width,
+                            codedHeight: height,
+                            optimizeForLatency: true,
+                        })
+                        decoderCodec = FALLBACK_AVC_CODEC
+                    } else {
+                        throw configErr
+                    }
+                }
                 decoderWidth = width
                 decoderHeight = height
             }
@@ -552,6 +759,14 @@
             if (isKeyframe) {
                 awaitingH264Keyframe = false
             }
+
+            if (decodeSubmitQueue.length >= MAX_DECODE_SUBMIT_QUEUE) {
+                decodeSubmitQueue.shift()
+            }
+            decodeSubmitQueue.push({
+                submittedAt: performance.now(),
+                isVisualDelta: annexB.byteLength > 250,
+            })
 
             const chunk = new EncodedVideoChunk({
                 type: isKeyframe ? 'key' : 'delta',
@@ -575,13 +790,37 @@
                 if (pingTimer) {
                     clearInterval(pingTimer)
                 }
-                pingTimer = setInterval(() => {
+                if (rbiDebugEnabled) {
                     if (ws?.state === SocketState.Connected) {
                         ws.send(
-                            JSON.stringify({ type: 'ping', ts: Date.now() }),
+                            JSON.stringify({
+                                type: 'ping',
+                                ts: Math.round(performance.now() * 1000),
+                            }),
                         )
                     }
-                }, 25000)
+                    pingTimer = setInterval(() => {
+                        if (ws?.state === SocketState.Connected) {
+                            ws.send(
+                                JSON.stringify({
+                                    type: 'ping',
+                                    ts: Math.round(performance.now() * 1000),
+                                }),
+                            )
+                        }
+                    }, 2000)
+                } else {
+                    pingTimer = setInterval(() => {
+                        if (ws?.state === SocketState.Connected) {
+                            ws.send(
+                                JSON.stringify({
+                                    type: 'ping',
+                                    ts: Date.now(),
+                                }),
+                            )
+                        }
+                    }, 25000)
+                }
 
                 const isReconnect = hasConnectedOnce
                 hasConnectedOnce = true
@@ -789,6 +1028,17 @@
                 transferUploadEnabled = msg.upload === true
                 transferDownloadEnabled = msg.download === true
                 break
+            case 'pong':
+                if (rbiDebugEnabled) {
+                    wsRttMs = Math.max(
+                        0,
+                        (performance.now() * 1000 - msg.ts) / 1000,
+                    )
+                    serverH264Active = msg.h264_active
+                    serverOutboxQueued = msg.outbox_queued
+                    refreshDebugHud(true)
+                }
+                break
             case 'error':
                 showErrorToast(msg.message)
                 break
@@ -821,6 +1071,7 @@
                     }
                     ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
                     painted = true
+                    recordPaintedFrame('v1', frame.width, frame.height, true)
                 } finally {
                     bitmap.close()
                 }
@@ -845,6 +1096,7 @@
                 }
                 ctx.drawImage(img, 0, 0, canvas.width, canvas.height)
                 painted = true
+                recordPaintedFrame('v1', frame.width, frame.height, true)
             }
         } catch {
             // Skip corrupted frame and wait for the next live frame
@@ -854,7 +1106,31 @@
     }
 
     function tick() {
-        if (latestFrame && !renderingFrame) {
+        if (pendingVideoFrame !== null) {
+            const frame = pendingVideoFrame
+            const isVisualDelta = pendingVideoFrameDelta
+            pendingVideoFrame = null
+            pendingVideoFrameDelta = false
+            try {
+                if (canvas && ctx) {
+                    const w =
+                        frame.displayWidth || frame.codedWidth || viewportWidth
+                    const h =
+                        frame.displayHeight ||
+                        frame.codedHeight ||
+                        viewportHeight
+                    if (canvas.width !== w || canvas.height !== h) {
+                        canvas.width = w
+                        canvas.height = h
+                    }
+                    ctx.drawImage(frame, 0, 0, canvas.width, canvas.height)
+                    painted = true
+                    recordPaintedFrame('h264', w, h, isVisualDelta)
+                }
+            } finally {
+                frame.close()
+            }
+        } else if (latestFrame && !renderingFrame) {
             void paintLatestFrame()
         }
         if (pendingPointer) {
@@ -926,6 +1202,7 @@
         }
         if (pressed) {
             canvas?.focus()
+            recordInputProbe()
         }
         e.preventDefault()
         const { x, y } = canvasCoords(e)
@@ -946,20 +1223,35 @@
             return
         }
         e.preventDefault()
+        recordInputProbe()
         const { x, y } = canvasCoords(e)
         const modifiers = cdpModifiers(e)
+        const scaleX =
+            e.deltaMode === 1
+                ? 36
+                : e.deltaMode === 2
+                  ? viewportWidth || 1280
+                  : 1
+        const scaleY =
+            e.deltaMode === 1
+                ? 36
+                : e.deltaMode === 2
+                  ? viewportHeight || 720
+                  : 1
+        const deltaX = e.deltaX * scaleX
+        const deltaY = e.deltaY * scaleY
         if (pendingWheel) {
             pendingWheel.x = x
             pendingWheel.y = y
-            pendingWheel.delta_x += e.deltaX
-            pendingWheel.delta_y += e.deltaY
+            pendingWheel.delta_x += deltaX
+            pendingWheel.delta_y += deltaY
             pendingWheel.modifiers = modifiers
         } else {
             pendingWheel = {
                 x,
                 y,
-                delta_x: e.deltaX,
-                delta_y: e.deltaY,
+                delta_x: deltaX,
+                delta_y: deltaY,
                 modifiers,
             }
         }
@@ -1041,6 +1333,9 @@
             }
         }
         e.preventDefault()
+        if (down) {
+            recordInputProbe()
+        }
         const text =
             down && e.key.length === 1 && !e.ctrlKey && !e.metaKey
                 ? e.key
@@ -1130,6 +1425,10 @@
             resizeObserver.observe(viewportArea)
         }
         rafHandle = requestAnimationFrame(tick)
+        if (rbiDebugEnabled) {
+            refreshDebugHud(true)
+            hudTimer = setInterval(() => refreshDebugHud(true), 500)
+        }
         try {
             if (!sessionId && params.targetId) {
                 opening = true
@@ -1177,6 +1476,9 @@
         }
         if (pingTimer !== null) {
             clearInterval(pingTimer)
+        }
+        if (hudTimer !== null) {
+            clearInterval(hudTimer)
         }
         if (toastTimer !== null) {
             clearTimeout(toastTimer)
@@ -1517,6 +1819,9 @@
         bind:this={viewportArea}
         class="viewport-area flex-grow-1 d-flex align-items-center justify-content-center position-relative"
     >
+        {#if rbiDebugEnabled && debugHudText}
+            <div class="rbi-debug-hud" aria-hidden="true">{debugHudText}</div>
+        {/if}
         {#if isClosedOrRevoked}
             <div class="closed-overlay text-center p-4">
                 <h5 class="mb-2">Remote browser session ended</h5>
@@ -1657,6 +1962,25 @@
 
     .viewport-area {
         overflow: auto;
+    }
+
+    .rbi-debug-hud {
+        position: absolute;
+        top: 8px;
+        left: 8px;
+        z-index: 20;
+        pointer-events: none;
+        user-select: none;
+        font-family:
+            ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 11px;
+        line-height: 1.3;
+        padding: 4px 8px;
+        border-radius: 4px;
+        background: rgba(0, 0, 0, 0.72);
+        color: #e6f4ea;
+        border: 1px solid rgba(255, 255, 255, 0.16);
+        white-space: nowrap;
     }
 
     .closed-overlay {

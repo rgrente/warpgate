@@ -39,18 +39,19 @@ pub const CURSOR_BINDING_NAME: &str = "__warpgateCursor";
 pub const CURSOR_EXECUTION_WORLD_NAME: &str = "warpgate_rbi_cursor";
 
 /// Small passive mousemove/mouseover/scroll script injected via `Page.addScriptToEvaluateOnNewDocument`
-/// to report computed CSS cursor changes (throttled and only on change) via
-/// `window.__warpgateCursor(cursor)`.
+/// to report computed CSS cursor changes (coalesced via `requestAnimationFrame` and only on change)
+/// via `window.__warpgateCursor(cursor)`.
 const CURSOR_OBSERVER_SCRIPT: &str = r#"(() => {
   const key = Symbol.for('__warpgateCursorObserver');
   if (window[key]) return;
   window[key] = true;
   const POINTER_SELECTOR = 'a[href], area[href], button, [role="button"], [role="link"], [role="menuitem"], [role="tab"], [role="option"], summary, select, label[for], input[type="button"], input[type="submit"], input[type="reset"], input[type="checkbox"], input[type="radio"], input[type="file"]';
   let last = '';
-  let lastRun = 0;
-  let lastScrollRun = 0;
   let lastX = -1;
   let lastY = -1;
+  let pendingTarget = null;
+  let needsPointHit = false;
+  let rafScheduled = false;
   const inspect = (target) => {
     const fn = window.__warpgateCursor;
     if (typeof fn !== 'function') return;
@@ -86,32 +87,51 @@ const CURSOR_OBSERVER_SCRIPT: &str = r#"(() => {
       try { fn(cur); } catch (_) {}
     }
   };
+  const flush = () => {
+    rafScheduled = false;
+    if (needsPointHit) {
+      needsPointHit = false;
+      pendingTarget = null;
+      if (lastX < 0 || lastY < 0 || typeof document.elementFromPoint !== 'function') return;
+      try {
+        let hit = document.elementFromPoint(lastX, lastY);
+        while (hit && hit.shadowRoot && typeof hit.shadowRoot.elementFromPoint === 'function') {
+          const inner = hit.shadowRoot.elementFromPoint(lastX, lastY);
+          if (!inner || inner === hit) break;
+          hit = inner;
+        }
+        inspect(hit);
+      } catch (_) {}
+      return;
+    }
+    if (pendingTarget) {
+      const target = pendingTarget;
+      pendingTarget = null;
+      inspect(target);
+    }
+  };
+  const schedule = () => {
+    if (rafScheduled) return;
+    rafScheduled = true;
+    if (typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(flush);
+    } else {
+      setTimeout(flush, 16);
+    }
+  };
   const report = (e) => {
     if (typeof e.clientX === 'number' && typeof e.clientY === 'number') {
       lastX = e.clientX;
       lastY = e.clientY;
     }
-    const now = Date.now();
-    if (e.type === 'mousemove' && now - lastRun < 50) return;
-    lastRun = now;
-    const target = (typeof e.composedPath === 'function' && e.composedPath()[0]) || e.target;
-    inspect(target);
+    pendingTarget = (typeof e.composedPath === 'function' && e.composedPath()[0]) || e.target;
+    needsPointHit = false;
+    schedule();
   };
   const onScroll = () => {
     if (lastX < 0 || lastY < 0) return;
-    const now = Date.now();
-    if (now - lastScrollRun < 80) return;
-    lastScrollRun = now;
-    if (typeof document.elementFromPoint !== 'function') return;
-    try {
-      let hit = document.elementFromPoint(lastX, lastY);
-      while (hit && hit.shadowRoot && typeof hit.shadowRoot.elementFromPoint === 'function') {
-        const inner = hit.shadowRoot.elementFromPoint(lastX, lastY);
-        if (!inner || inner === hit) break;
-        hit = inner;
-      }
-      inspect(hit);
-    } catch (_) {}
+    needsPointHit = true;
+    schedule();
   };
   window.addEventListener('mousemove', report, { passive: true, capture: true });
   window.addEventListener('mouseover', report, { passive: true, capture: true });
@@ -1779,4 +1799,78 @@ fn blocked_key_shortcut(
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
+
+    use super::*;
+
+    struct RecordingCdpTransport {
+        sent: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl CdpTransport for RecordingCdpTransport {
+        async fn send(&self, message: String) -> Result<(), RbiError> {
+            self.sent.lock().await.push(message);
+            Ok(())
+        }
+
+        async fn recv(&self) -> Result<Option<String>, RbiError> {
+            Ok(None)
+        }
+
+        async fn close(&self) -> Result<(), RbiError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn cursor_observer_injects_in_isolated_world_with_raf_throttling() {
+        let transport = Arc::new(RecordingCdpTransport {
+            sent: Mutex::new(Vec::new()),
+        });
+        let driver = CdpDriver::new(transport.clone());
+        let policy = RemoteBrowserTransferPolicy::default();
+
+        driver
+            .apply_child_target_policies("child-sid-1", &policy)
+            .await
+            .expect("apply_child_target_policies should succeed");
+
+        let sent = transport.sent.lock().await;
+        let parsed: Vec<Value> = sent
+            .iter()
+            .map(|raw| serde_json::from_str(raw).expect("valid CDP JSON"))
+            .collect();
+
+        let binding = parsed
+            .iter()
+            .find(|v| v["method"] == "Runtime.addBinding")
+            .expect("Runtime.addBinding command");
+        assert_eq!(binding["params"]["name"], CURSOR_BINDING_NAME);
+        assert_eq!(
+            binding["params"]["executionContextName"],
+            CURSOR_EXECUTION_WORLD_NAME
+        );
+
+        let script_cmd = parsed
+            .iter()
+            .find(|v| v["method"] == "Page.addScriptToEvaluateOnNewDocument")
+            .expect("Page.addScriptToEvaluateOnNewDocument command");
+        assert_eq!(
+            script_cmd["params"]["worldName"],
+            CURSOR_EXECUTION_WORLD_NAME
+        );
+        let source = script_cmd["params"]["source"]
+            .as_str()
+            .expect("script source string");
+        assert!(source.contains("requestAnimationFrame"));
+        assert!(source.contains("rafScheduled"));
+        assert!(source.contains("setTimeout(flush, 16)"));
+        assert!(source.contains("document.elementFromPoint"));
+    }
 }

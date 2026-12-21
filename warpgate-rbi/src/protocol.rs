@@ -448,6 +448,11 @@ pub enum RbiServerMessage {
         upload: bool,
         download: bool,
     },
+    Pong {
+        ts: u64,
+        h264_active: bool,
+        outbox_queued: u16,
+    },
     Error {
         message: String,
     },
@@ -492,7 +497,8 @@ impl RbiServerMessage {
             Self::FileChooserRequested { .. }
             | Self::DownloadReady { .. }
             | Self::FileTransferError { .. }
-            | Self::TransferCapabilities { .. } => 0,
+            | Self::TransferCapabilities { .. }
+            | Self::Pong { .. } => 0,
             Self::Error { message } => message.len(),
             Self::Phase(_) | Self::ResizeAck { .. } | Self::TransferBlocked { .. } => 0,
         }
@@ -771,6 +777,22 @@ mod tests {
         assert_eq!(
             msg.to_json_string(),
             r#"{"type":"transfer_capabilities","upload":true,"download":false}"#
+        );
+        assert!(!msg.is_droppable());
+        assert!(msg.to_binary_frame().is_none());
+        assert_eq!(msg.payload_bytes(), 0);
+    }
+
+    #[test]
+    fn server_message_pong_serializes_and_is_non_droppable() {
+        let msg = RbiServerMessage::Pong {
+            ts: 123_456_789,
+            h264_active: true,
+            outbox_queued: 3,
+        };
+        assert_eq!(
+            msg.to_json_string(),
+            r#"{"type":"pong","ts":123456789,"h264_active":true,"outbox_queued":3}"#
         );
         assert!(!msg.is_droppable());
         assert!(msg.to_binary_frame().is_none());
