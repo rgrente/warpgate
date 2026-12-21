@@ -337,10 +337,10 @@ impl TryFrom<u8> for RemoteStreamKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum SessionProfile {
-    /// Standard isolated Chromium sandbox (2 vCPU, 1536 MiB RAM, 512 PIDs).
+    /// Standard isolated Chromium sandbox (3 vCPU, 1536 MiB RAM, 512 PIDs).
     #[default]
     Standard,
-    /// Higher-memory profile for heavy web applications (2 vCPU, 3072 MiB RAM, 768 PIDs).
+    /// Higher-memory profile for heavy web applications (3 vCPU, 3072 MiB RAM, 768 PIDs).
     HighMemory,
     /// Minimal resource profile for lightweight targets (1 vCPU, 1024 MiB RAM, 256 PIDs).
     Compact,
@@ -351,13 +351,13 @@ impl SessionProfile {
     pub const fn default_cgroup_limits(self) -> CgroupLimits {
         match self {
             Self::Standard => CgroupLimits {
-                cpu_quota_us: 200_000,
+                cpu_quota_us: 300_000,
                 cpu_period_us: 100_000,
                 memory_max_bytes: 1536 * 1024 * 1024,
                 pids_max: 512,
             },
             Self::HighMemory => CgroupLimits {
-                cpu_quota_us: 200_000,
+                cpu_quota_us: 300_000,
                 cpu_period_us: 100_000,
                 memory_max_bytes: 3072 * 1024 * 1024,
                 pids_max: 768,

@@ -72,8 +72,8 @@ pub const DEFAULT_CDP_BRIDGE_DRAIN_TIMEOUT: Duration = Duration::from_millis(500
 /// Default X11 display identifier used by `Xvfb` when H.264 capture is enabled.
 pub const DEFAULT_XVFB_DISPLAY: &str = ":99";
 
-/// Default capture framerate for `ffmpeg -f x11grab` (`30 fps` = exact divisor of 60/120 Hz).
-pub const DEFAULT_H264_FRAMERATE: u8 = 30;
+/// Default capture framerate for `ffmpeg -f x11grab` (`60 fps` = `1:1` VSync 60 Hz / `1:2` 120 Hz).
+pub const DEFAULT_H264_FRAMERATE: u8 = 60;
 
 /// Minimum even viewport width supported by guest H.264 (`yuv420p`) capture.
 pub const MIN_GUEST_VIEWPORT_WIDTH: u16 = 320;
@@ -1486,7 +1486,11 @@ pub fn build_ffmpeg_x11grab_args(cfg: &H264CaptureConfig) -> Result<Vec<String>,
     }
     validate_x11_display(&cfg.display)?;
     let fps = cfg.framerate.max(1);
-    let gop = u16::from(fps).saturating_mul(2);
+    let gop = if fps >= 60 {
+        u16::from(fps)
+    } else {
+        u16::from(fps).saturating_mul(2)
+    };
     Ok(vec![
         "-hide_banner".to_owned(),
         "-loglevel".to_owned(),
@@ -1520,9 +1524,9 @@ pub fn build_ffmpeg_x11grab_args(cfg: &H264CaptureConfig) -> Result<Vec<String>,
         "-crf".to_owned(),
         "25".to_owned(),
         "-maxrate".to_owned(),
-        "2500k".to_owned(),
+        "4000k".to_owned(),
         "-bufsize".to_owned(),
-        "3000k".to_owned(),
+        "4000k".to_owned(),
         "-g".to_owned(),
         gop.to_string(),
         "-flush_packets".to_owned(),
@@ -2310,7 +2314,7 @@ mod tests {
     #[test]
     fn h264_capture_command_builders_enforce_flags_and_non_root_uid() {
         let cfg = H264CaptureConfig::new(1280, 720);
-        assert_eq!(cfg.framerate, 30);
+        assert_eq!(cfg.framerate, 60);
         let args = build_ffmpeg_x11grab_args(&cfg).unwrap();
         for required in [
             "-fflags",
@@ -2322,7 +2326,7 @@ mod tests {
             "-draw_mouse",
             "0",
             "-framerate",
-            "30",
+            "60",
             "libx264",
             "-preset",
             "ultrafast",
@@ -2335,9 +2339,9 @@ mod tests {
             "-crf",
             "25",
             "-maxrate",
-            "2500k",
+            "4000k",
             "-bufsize",
-            "3000k",
+            "4000k",
             "-g",
             "60",
             "-flush_packets",

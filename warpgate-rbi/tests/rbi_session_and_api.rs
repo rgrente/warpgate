@@ -5160,3 +5160,183 @@ async fn manager_responds_to_ping_with_pong_and_ignores_keepalive_without_ts() {
 
     manager.remove_session(sid).await;
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn manager_preserves_cold_boot_media_capabilities_during_sandbox_launch() {
+    use std::path::PathBuf;
+
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::UnixListener;
+    use warpgate_rbi_broker::{GuestMediaAuFrame, write_media_au_frame};
+
+    struct DelayedMediaMockSandboxLauncher {
+        inner: MockSandboxLauncher,
+        media_uds_path: PathBuf,
+        launch_delay: Duration,
+    }
+
+    #[async_trait::async_trait]
+    impl RbiSandboxLauncher for DelayedMediaMockSandboxLauncher {
+        async fn launch(
+            &self,
+            session_id: Uuid,
+            options: &TargetRemoteBrowserOptions,
+            metadata: &SessionMetadata,
+            viewport: (u16, u16),
+            resolved_auth: warpgate_rbi::ResolvedEgressAuth,
+        ) -> Result<RbiSandboxInstance, RbiError> {
+            tokio::time::sleep(self.launch_delay).await;
+            let inst = self
+                .inner
+                .launch(session_id, options, metadata, viewport, resolved_auth)
+                .await?;
+            Ok(inst.with_media_uds_path(Some(self.media_uds_path.clone())))
+        }
+    }
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let media_sock = tmp.path().join("guest-media-cold-boot.sock");
+    let media_listener = UnixListener::bind(&media_sock).unwrap();
+
+    let (_dir, services) = make_test_services().await;
+    let launcher = Arc::new(DelayedMediaMockSandboxLauncher {
+        inner: MockSandboxLauncher::new(Some("page-cold-boot-1")),
+        media_uds_path: media_sock.clone(),
+        launch_delay: Duration::from_millis(150),
+    });
+    let manager = RbiClientManager::with_launcher(RbiManagerConfig::default(), launcher.clone());
+
+    let user_id = UserId(Uuid::new_v4());
+    let auth_user = make_full_user(user_id, "cold-boot-user");
+    let target = make_rbi_target("cold-boot-app", "https://corp.internal/cold-boot");
+
+    let sid = manager
+        .create_session(
+            &services,
+            make_rbi_auth(user_id, "cold-boot-user", target),
+            None,
+            None,
+            Some((1280, 720)),
+            allow_post_approval_check(),
+        )
+        .await
+        .unwrap();
+
+    // Simulate a real browser WebSocket attaching and sending MediaCapabilities at t = +10 ms,
+    // while `launch(...)` is still blocked for 150 ms.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let session = manager.lookup_user_session(sid, &auth_user).await.unwrap();
+    assert!(
+        launcher.inner.take_peer(sid.0).await.is_none(),
+        "sandbox must still be launching when MediaCapabilities is sent"
+    );
+    session.send_input(RbiClientMessage::MediaCapabilities {
+        h264_webcodecs: true,
+    });
+
+    let keyframe = vec![
+        0, 0, 0, 1, 0x67, 0x42, 0xC0, 0x2A, // SPS (Baseline L4.2)
+        0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80, // PPS
+        0, 0, 0, 1, 0x65, 0x88, 0x84, // IDR
+    ];
+    let guest_media_task = tokio::spawn(async move {
+        let (mut stream, _) = media_listener.accept().await.unwrap();
+        write_media_au_frame(
+            &mut stream,
+            &GuestMediaAuFrame {
+                width: 1280,
+                height: 720,
+                timestamp_ms: 16,
+                annex_b: keyframe,
+            },
+        )
+        .await
+        .unwrap();
+        stream.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    });
+
+    let mut peer = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(p) = launcher.inner.take_peer(sid.0).await {
+                return p;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Drain initial CDP commands and assert Page.startScreencast is NEVER called.
+    let mut cdp_methods = Vec::new();
+    while let Ok(cmd) = tokio::time::timeout(Duration::from_millis(100), recv_cdp_cmd(&mut peer)).await {
+        if let Some(method) = cmd["method"].as_str() {
+            cdp_methods.push(method.to_owned());
+        }
+    }
+    assert!(
+        !cdp_methods.iter().any(|m| m == "Page.startScreencast"),
+        "cold-boot H.264 session must not call Page.startScreencast, saw: {cdp_methods:?}"
+    );
+
+    // Wait for first WRBI v2 H.264 IDR frame.
+    let mut saw_h264_keyframe = false;
+    let mut saw_v1_frame = false;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !saw_h264_keyframe {
+            for msg in session.drain_buffer().await {
+                match msg {
+                    RbiServerMessage::H264Frame {
+                        is_keyframe: true,
+                        width: 1280,
+                        height: 720,
+                        ..
+                    } => {
+                        saw_h264_keyframe = true;
+                    }
+                    RbiServerMessage::Frame { .. } => {
+                        saw_v1_frame = true;
+                    }
+                    _ => {}
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expected WRBI v2 H264Frame keyframe after cold-boot MediaCapabilities");
+    assert!(!saw_v1_frame, "must not deliver any WRBI v1 JPEG frame");
+
+    // Verify Pong confirms h264_active == true.
+    session.send_input(RbiClientMessage::Ping { ts: Some(98765) });
+    let h264_active = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            for msg in session.drain_buffer().await {
+                if let RbiServerMessage::Pong {
+                    ts: 98765,
+                    h264_active,
+                    ..
+                } = msg
+                {
+                    return h264_active;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expected Pong confirming h264_active");
+    assert!(h264_active);
+
+    // Confirm no delayed Page.startScreencast arrived even after activation.
+    while let Ok(cmd) = tokio::time::timeout(Duration::from_millis(50), recv_cdp_cmd(&mut peer)).await {
+        assert_ne!(
+            cmd["method"], "Page.startScreencast",
+            "unexpected Page.startScreencast after H.264 activation"
+        );
+    }
+
+    guest_media_task.abort();
+    manager.remove_session(sid).await;
+}

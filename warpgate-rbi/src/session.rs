@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock};
 use std::time::{Duration, Instant as StdInstant};
 
 use async_trait::async_trait;
@@ -807,7 +807,8 @@ impl RbiFileTransferHandle {
 /// Live RBI session held in [`crate::RbiClientManager`], wrapping `WebSession<RbiServerMessage>`.
 pub struct RbiSession {
     core: WebSession<RbiServerMessage>,
-    input_tx: OnceLock<mpsc::Sender<RbiClientMessage>>,
+    input_tx: StdRwLock<mpsc::Sender<RbiClientMessage>>,
+    input_rx: StdMutex<Option<mpsc::Receiver<RbiClientMessage>>>,
     file_transfer: Mutex<Option<Arc<RbiFileTransferHandle>>>,
     sas_session_dir: OnceLock<PathBuf>,
     activity_tx: watch::Sender<Instant>,
@@ -833,6 +834,7 @@ impl RbiSession {
         let frame_cap = max_buffered_frames.max(1);
         let byte_cap = max_buffered_frame_bytes.max(1);
         let (activity_tx, _rx) = watch::channel(Instant::now());
+        let (input_tx, input_rx) = mpsc::channel(INPUT_CHANNEL_CAPACITY);
         Self {
             core: WebSession::new_with_byte_cap(
                 id,
@@ -845,7 +847,8 @@ impl RbiSession {
                 frame_cap,
                 Some(byte_cap),
             ),
-            input_tx: OnceLock::new(),
+            input_tx: StdRwLock::new(input_tx),
+            input_rx: StdMutex::new(Some(input_rx)),
             file_transfer: Mutex::new(None),
             sas_session_dir: OnceLock::new(),
             activity_tx,
@@ -877,9 +880,27 @@ impl RbiSession {
         )
     }
 
-    /// Binds the inbound client-input channel consumed by the CDP driver task.
+    /// Takes the pre-allocated inbound client-input receiver for consumption by the CDP driver
+    /// task, preserving any messages (such as `MediaCapabilities`) queued while the sandbox was
+    /// booting.
+    pub fn take_input_rx(&self) -> Option<mpsc::Receiver<RbiClientMessage>> {
+        self.input_rx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    /// Replaces the inbound client-input sender (used by tests or custom driver bindings) and
+    /// clears any untaken pre-allocated receiver.
     pub fn bind_input(&self, input_tx: mpsc::Sender<RbiClientMessage>) {
-        let _ = self.input_tx.set(input_tx);
+        *self
+            .input_tx
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = input_tx;
+        *self
+            .input_rx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// Binds the session's controlled file-transfer coordinator.
@@ -923,10 +944,13 @@ impl RbiSession {
         if msg.is_user_activity() {
             self.record_activity();
         }
-        if let Some(tx) = self.input_tx.get() {
-            // Non-blocking try_send prevents a stalled backend from blocking the WS read loop.
-            let _ = tx.try_send(msg);
-        }
+        let tx = self
+            .input_tx
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        // Non-blocking try_send prevents a stalled backend from blocking the WS read loop.
+        let _ = tx.try_send(msg);
     }
 
     /// Pushes a droppable frame into the bounded drop-oldest outbox, returning the number of frames

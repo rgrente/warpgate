@@ -1228,10 +1228,10 @@ const fn _default_rbi_max_buffered_frame_bytes() -> usize {
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Hash, Default, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum RbiSessionProfileConfig {
-    /// Standard isolated Chromium sandbox (2 vCPU, 1536 MiB RAM, 512 PIDs).
+    /// Standard isolated Chromium sandbox (3 vCPU, 1536 MiB RAM, 512 PIDs).
     #[default]
     Standard,
-    /// Higher-memory profile for heavy web applications (2 vCPU, 3072 MiB RAM, 768 PIDs).
+    /// Higher-memory profile for heavy web applications (3 vCPU, 3072 MiB RAM, 768 PIDs).
     HighMemory,
     /// Minimal resource profile for lightweight targets (1 vCPU, 1024 MiB RAM, 256 PIDs).
     Compact,

@@ -369,7 +369,7 @@ fn cgroup_v2_manager_writes_limits_kills_and_cleans_up() {
 
     assert_eq!(
         fs::read_to_string(dir.join("cpu.max")).unwrap(),
-        "200000 100000"
+        "300000 100000"
     );
     assert_eq!(
         fs::read_to_string(dir.join("memory.max")).unwrap(),
@@ -494,13 +494,13 @@ fn ctr_kata_runtime_builds_hardened_args_and_parses_containers() {
         (
             SessionProfile::Standard,
             (1536u64 * 1024 * 1024).to_string(),
-            "200000",
+            "300000",
             "100000",
         ),
         (
             SessionProfile::HighMemory,
             (3072u64 * 1024 * 1024).to_string(),
-            "200000",
+            "300000",
             "100000",
         ),
     ] {
@@ -1321,7 +1321,7 @@ fn deploy_seccomp_and_kata_config_enforce_required_hardening() {
         r#"internetworking_model = "none""#,
         "disable_vhost_net = true",
         "rootless = true",
-        "default_vcpus = 2",
+        "default_vcpus = 3",
         "default_memory = 1536",
         "sandbox_cgroup_only = true",
     ] {

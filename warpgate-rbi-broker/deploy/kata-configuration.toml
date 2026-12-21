@@ -29,8 +29,8 @@ rootless = true
 disable_vhost_net = true
 
 # Per-microVM CPU and memory defaults aligned with SessionProfile::Standard.
-default_vcpus = 2
-default_maxvcpus = 2
+default_vcpus = 3
+default_maxvcpus = 3
 default_memory = 1536
 default_maxmemory = 4096
 memory_slots = 10

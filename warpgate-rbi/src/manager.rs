@@ -113,6 +113,10 @@ const MEDIA_STATS_LOG_INTERVAL: Duration = Duration::from_secs(30);
 /// transport is available, allowing WebCodecs clients to activate H.264 at `t = 0` without
 /// ever starting or tearing down CDP JPEG screencasting.
 const SCREENCAST_FALLBACK_GRACE: Duration = Duration::from_millis(400);
+/// Extended grace delay once the viewer has advertised `MediaCapabilities { h264_webcodecs: true }`
+/// and the guest H.264 media channel is available, giving `Xvfb`/`ffmpeg` time to emit the first
+/// IDR without triggering a spurious fallback `Page.startScreencast`.
+const SCREENCAST_H264_NEGOTIATED_GRACE: Duration = Duration::from_millis(1500);
 /// Maximum number of queued client input messages drained and coalesced per `input_rx` wake.
 const MAX_INPUT_COALESCE_BATCH: usize = 64;
 /// Maximum number of H.264 AU inter-arrival samples retained per `MEDIA_STATS_LOG_INTERVAL` window.
@@ -1558,8 +1562,11 @@ async fn drive_admitted_session(
     let timer_handle = tokio::spawn(run_limit_timers(Arc::clone(session), timers));
 
     let driver = Arc::new(CdpDriver::new(Arc::clone(&sandbox.cdp_transport)));
-    let (input_tx, mut input_rx) = mpsc::channel::<RbiClientMessage>(INPUT_CHANNEL_CAPACITY);
-    session.bind_input(input_tx);
+    let mut input_rx = session.take_input_rx().unwrap_or_else(|| {
+        let (tx, rx) = mpsc::channel::<RbiClientMessage>(INPUT_CHANNEL_CAPACITY);
+        session.bind_input(tx);
+        rx
+    });
 
     let file_transfer_handle: Option<Arc<RbiFileTransferHandle>> = if options.transfer_policy.upload
         || options.transfer_policy.download
@@ -1782,61 +1789,6 @@ async fn drive_admitted_session(
                     }
                 }
 
-                () = &mut screencast_grace_sleep, if screencast_grace_armed => {
-                    screencast_grace_armed = false;
-                    if !viewer_h264_active
-                        && !screencast_started
-                        && driver.primary_page_session_id().await.is_some()
-                    {
-                        driver.start_screencast(media.current_params()).await?;
-                        screencast_started = true;
-                    }
-                }
-
-                () = &mut target_poll_sleep, if !page_navigated && target_poll_armed => {
-                    target_poll_attempts += 1;
-                    if let Err(err) = driver.request_targets().await {
-                        warn!(
-                            session_id = %target_session_id,
-                            attempt = target_poll_attempts,
-                            error = %err,
-                            "Failed to send CDP Target.getTargets poll"
-                        );
-                    }
-                    if target_poll_attempts >= TARGET_POLL_MAX_ATTEMPTS {
-                        warn!(
-                            session_id = %target_session_id,
-                            attempts = target_poll_attempts,
-                            "Exhausted CDP Target.getTargets poll budget without primary page attachment"
-                        );
-                        target_poll_armed = false;
-                    } else {
-                        target_poll_sleep
-                            .as_mut()
-                            .reset(tokio::time::Instant::now() + target_poll_delay(target_poll_attempts));
-                    }
-                }
-
-                _ = media_stats_interval.tick() => {
-                    let stats = media.stats();
-                    let params = media.current_params();
-                    let (au_dt_p50_ms, au_dt_p95_ms, au_dt_max_ms) = au_dt_stats.take_quantiles();
-                    info!(
-                        session_id = %target_session_id,
-                        frames_sent = stats.frames_sent,
-                        bytes_sent = stats.bytes_sent,
-                        outbox_drops = stats.outbox_drops,
-                        h264_active = viewer_h264_active,
-                        gop_shed_frames = gop_shedder.shed_frames(),
-                        au_dt_p50_ms,
-                        au_dt_p95_ms,
-                        au_dt_max_ms,
-                        quality = params.quality,
-                        every_nth_frame = params.every_nth_frame,
-                        "RBI steady-state media stats"
-                    );
-                }
-
                 maybe_input = input_rx.recv() => {
                     let Some(first_input) = maybe_input else {
                         break;
@@ -1865,64 +1817,72 @@ async fn drive_admitted_session(
                                             media_reader_task.set(task);
                                         }
                                     }
-                                    let max_buffered_frames = config.max_buffered_frames.max(1);
-                                    let max_buffered_frame_bytes =
-                                        config.max_buffered_frame_bytes.max(1);
-                                    if !viewer_h264_active
-                                        && initial_gop_cache.can_replay_within(
+                                    if viewer_h264_active {
+                                        gop_shedder.request_keyframe();
+                                    } else {
+                                        let max_buffered_frames = config.max_buffered_frames.max(1);
+                                        let max_buffered_frame_bytes =
+                                            config.max_buffered_frame_bytes.max(1);
+                                        if initial_gop_cache.can_replay_within(
                                             max_buffered_frames,
                                             max_buffered_frame_bytes,
-                                        )
-                                    {
-                                        let cached_frames = initial_gop_cache.drain();
-                                        let replayed_count = cached_frames.len();
-                                        viewer_h264_active = true;
-                                        gop_shedder = GopShedder::new();
-                                        screencast_grace_armed = false;
-                                        if screencast_started {
-                                            let _ = driver.stop_screencast().await;
-                                            screencast_started = false;
-                                        }
-                                        info!(
-                                            session_id = %target_session_id,
-                                            replayed_frames = replayed_count,
-                                            "Activated WRBI v2 H.264 media transport via InitialGopCache replay"
-                                        );
-                                        for cached in cached_frames {
-                                            let frame_bytes = cached.annex_b.len();
-                                            let seq = media.next_seq();
-                                            let frame = RbiServerMessage::H264Frame {
-                                                data: cached.annex_b,
-                                                width: cached.width,
-                                                height: cached.height,
-                                                seq,
-                                                timestamp_ms: cached.timestamp_ms,
-                                                is_keyframe: cached.is_keyframe,
-                                            };
-                                            let oversized = frame_bytes > max_buffered_frame_bytes;
-                                            let dropped_delta = session.push_frame(frame).await;
-                                            gop_shedder.on_outbox_push(
-                                                cached.is_keyframe,
-                                                dropped_delta,
-                                                oversized,
-                                            );
-                                            if first_frame_ms.is_none() {
-                                                let ttff_ms = duration_ms(started_at.elapsed());
-                                                first_frame_ms = Some(ttff_ms);
-                                                info!(
-                                                    session_id = %target_session_id,
-                                                    spawn_ms = launch_timings.spawn_ms,
-                                                    handshake_ms = launch_timings.handshake_ms,
-                                                    target_attach_ms = target_attach_ms.unwrap_or(0),
-                                                    first_frame_ms = ttff_ms,
-                                                    transport = "wrbi_v2_h264",
-                                                    "RBI first frame delivered"
-                                                );
+                                        ) {
+                                            let cached_frames = initial_gop_cache.drain();
+                                            let replayed_count = cached_frames.len();
+                                            viewer_h264_active = true;
+                                            gop_shedder = GopShedder::new();
+                                            screencast_grace_armed = false;
+                                            if screencast_started {
+                                                let _ = driver.stop_screencast().await;
+                                                screencast_started = false;
                                             }
-                                            let _ = media
-                                                .record_frame_delivery(frame_bytes, dropped_delta);
+                                            info!(
+                                                session_id = %target_session_id,
+                                                replayed_frames = replayed_count,
+                                                "Activated WRBI v2 H.264 media transport via InitialGopCache replay"
+                                            );
+                                            for cached in cached_frames {
+                                                let frame_bytes = cached.annex_b.len();
+                                                let seq = media.next_seq();
+                                                let frame = RbiServerMessage::H264Frame {
+                                                    data: cached.annex_b,
+                                                    width: cached.width,
+                                                    height: cached.height,
+                                                    seq,
+                                                    timestamp_ms: cached.timestamp_ms,
+                                                    is_keyframe: cached.is_keyframe,
+                                                };
+                                                let oversized = frame_bytes > max_buffered_frame_bytes;
+                                                let dropped_delta = session.push_frame(frame).await;
+                                                gop_shedder.on_outbox_push(
+                                                    cached.is_keyframe,
+                                                    dropped_delta,
+                                                    oversized,
+                                                );
+                                                if first_frame_ms.is_none() {
+                                                    let ttff_ms = duration_ms(started_at.elapsed());
+                                                    first_frame_ms = Some(ttff_ms);
+                                                    info!(
+                                                        session_id = %target_session_id,
+                                                        spawn_ms = launch_timings.spawn_ms,
+                                                        handshake_ms = launch_timings.handshake_ms,
+                                                        target_attach_ms = target_attach_ms.unwrap_or(0),
+                                                        first_frame_ms = ttff_ms,
+                                                        transport = "wrbi_v2_h264",
+                                                        "RBI first frame delivered"
+                                                    );
+                                                }
+                                                let _ = media
+                                                    .record_frame_delivery(frame_bytes, dropped_delta);
+                                            }
+                                            initial_gop_cache.clear();
+                                        } else if media_rx.is_some() && !screencast_started {
+                                            screencast_grace_sleep.as_mut().reset(
+                                                tokio::time::Instant::now()
+                                                    + SCREENCAST_H264_NEGOTIATED_GRACE,
+                                            );
+                                            screencast_grace_armed = page_navigated;
                                         }
-                                        initial_gop_cache.clear();
                                     }
                                 } else {
                                     client_h264_disabled = true;
@@ -2080,6 +2040,61 @@ async fn drive_admitted_session(
                     }
                 }
 
+                () = &mut screencast_grace_sleep, if screencast_grace_armed => {
+                    screencast_grace_armed = false;
+                    if !viewer_h264_active
+                        && !screencast_started
+                        && driver.primary_page_session_id().await.is_some()
+                    {
+                        driver.start_screencast(media.current_params()).await?;
+                        screencast_started = true;
+                    }
+                }
+
+                () = &mut target_poll_sleep, if !page_navigated && target_poll_armed => {
+                    target_poll_attempts += 1;
+                    if let Err(err) = driver.request_targets().await {
+                        warn!(
+                            session_id = %target_session_id,
+                            attempt = target_poll_attempts,
+                            error = %err,
+                            "Failed to send CDP Target.getTargets poll"
+                        );
+                    }
+                    if target_poll_attempts >= TARGET_POLL_MAX_ATTEMPTS {
+                        warn!(
+                            session_id = %target_session_id,
+                            attempts = target_poll_attempts,
+                            "Exhausted CDP Target.getTargets poll budget without primary page attachment"
+                        );
+                        target_poll_armed = false;
+                    } else {
+                        target_poll_sleep
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + target_poll_delay(target_poll_attempts));
+                    }
+                }
+
+                _ = media_stats_interval.tick() => {
+                    let stats = media.stats();
+                    let params = media.current_params();
+                    let (au_dt_p50_ms, au_dt_p95_ms, au_dt_max_ms) = au_dt_stats.take_quantiles();
+                    info!(
+                        session_id = %target_session_id,
+                        frames_sent = stats.frames_sent,
+                        bytes_sent = stats.bytes_sent,
+                        outbox_drops = stats.outbox_drops,
+                        h264_active = viewer_h264_active,
+                        gop_shed_frames = gop_shedder.shed_frames(),
+                        au_dt_p50_ms,
+                        au_dt_p95_ms,
+                        au_dt_max_ms,
+                        quality = params.quality,
+                        every_nth_frame = params.every_nth_frame,
+                        "RBI steady-state media stats"
+                    );
+                }
+
                 raw_frame = driver.recv_raw_frame() => {
                     let Some(raw) = raw_frame? else {
                         break;
@@ -2213,9 +2228,14 @@ async fn drive_admitted_session(
                                     screencast_started = true;
                                     screencast_grace_armed = false;
                                 } else if !screencast_grace_armed {
+                                    let grace = if client_h264_webcodecs {
+                                        SCREENCAST_H264_NEGOTIATED_GRACE
+                                    } else {
+                                        SCREENCAST_FALLBACK_GRACE
+                                    };
                                     screencast_grace_sleep
                                         .as_mut()
-                                        .reset(tokio::time::Instant::now() + SCREENCAST_FALLBACK_GRACE);
+                                        .reset(tokio::time::Instant::now() + grace);
                                     screencast_grace_armed = true;
                                 }
                             }

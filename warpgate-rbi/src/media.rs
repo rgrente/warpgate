@@ -11,13 +11,13 @@ pub const MIN_VIEWPORT_WIDTH: u16 = 320;
 pub const MIN_VIEWPORT_HEIGHT: u16 = 240;
 
 /// Default maximum buffered droppable frames per RBI session.
-pub const DEFAULT_MAX_BUFFERED_FRAMES: usize = 8;
+pub const DEFAULT_MAX_BUFFERED_FRAMES: usize = 16;
 /// Default maximum buffered droppable frame payload bytes per RBI session (4 MiB).
 pub const DEFAULT_MAX_BUFFERED_FRAME_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum number of H.264 Access Units retained in [`InitialGopCache`] before viewer activation.
-pub const MAX_CACHED_GOP_FRAMES: usize = 64;
-/// Maximum cumulative Annex-B bytes retained in [`InitialGopCache`] before viewer activation (2 MiB).
-pub const MAX_CACHED_GOP_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_CACHED_GOP_FRAMES: usize = 128;
+/// Maximum cumulative Annex-B bytes retained in [`InitialGopCache`] before viewer activation (4 MiB).
+pub const MAX_CACHED_GOP_BYTES: usize = 4 * 1024 * 1024;
 
 /// Default initial screencast quality (1-100).
 pub const DEFAULT_INITIAL_QUALITY: u8 = 75;

@@ -175,7 +175,7 @@
     let rafHandle: number | null = null
     let pingTimer: ReturnType<typeof setInterval> | null = null
     const MAX_CONSECUTIVE_DECODER_ERRORS = 3
-    const MAX_DECODE_QUEUE_SIZE = 8
+    const MAX_DECODE_QUEUE_SIZE = 16
     const FALLBACK_AVC_CODEC = 'avc1.42E01F'
     const MAX_DECODE_SUBMIT_QUEUE = 64
     const MAX_INPUT_TO_PHOTON_SAMPLES = 60
@@ -185,6 +185,7 @@
         new URLSearchParams(window.location.search).get('rbi_debug') === '1'
     let hasConnectedOnce = false
     let h264WebCodecsSupported = false
+    let h264ProbeResolved = false
     let h264FallbackTriggered = false
     let consecutiveDecoderErrors = 0
     let videoDecoder: VideoDecoder | null = null
@@ -549,7 +550,7 @@
         hudWidth = width
         hudHeight = height
         paintTimestamps.push(now)
-        if (paintTimestamps.length > 240) {
+        if (paintTimestamps.length > 360) {
             paintTimestamps.shift()
         }
         if (pendingInputProbeTs !== null) {
@@ -841,6 +842,7 @@
                     consecutiveDecoderErrors = 0
                     void probeH264WebCodecs().then(h264_webcodecs => {
                         h264WebCodecsSupported = h264_webcodecs
+                        h264ProbeResolved = true
                         if (ws?.state === SocketState.Connected) {
                             ws.send(
                                 JSON.stringify({
@@ -942,6 +944,17 @@
                     const size = viewportSize()
                     if (size) {
                         sendResize(size)
+                    }
+                    if (h264FallbackTriggered) {
+                        send({
+                            type: 'media_capabilities',
+                            h264_webcodecs: false,
+                        })
+                    } else if (h264ProbeResolved) {
+                        send({
+                            type: 'media_capabilities',
+                            h264_webcodecs: h264WebCodecsSupported,
+                        })
                     }
                 }
                 if (msg.phase === 'closed') {
