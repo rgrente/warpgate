@@ -1134,7 +1134,17 @@ pub fn build_chromium_launch_spec(
         "--disable-features=EncryptedClientHello".to_owned(),
     ];
     if cfg.x11_display.is_some() {
-        args.push("--window-position=0,0".to_owned());
+        args.extend([
+            "--ozone-platform=x11".to_owned(),
+            "--kiosk".to_owned(),
+            // Suppresses the ShowBadFlagsPrompt UI infobar for `--no-sandbox` inside the
+            // Kata microVM without relaxing TLS, SOP/CORS/CSP, or managed enterprise policies.
+            "--test-type".to_owned(),
+            "--noerrdialogs".to_owned(),
+            "--disable-infobars".to_owned(),
+            "--disable-session-crashed-bubble".to_owned(),
+            "--window-position=0,0".to_owned(),
+        ]);
     } else {
         args.push("--headless=new".to_owned());
     }
@@ -2390,7 +2400,42 @@ mod tests {
         assert_eq!(spec.x11_display.as_deref(), Some(":99"));
         assert!(!spec.args.iter().any(|a| a == "--headless=new"));
         assert!(spec.args.iter().any(|a| a == "--remote-debugging-pipe"));
-        assert!(spec.args.iter().any(|a| a == "--window-position=0,0"));
+        for required in [
+            "--ozone-platform=x11",
+            "--kiosk",
+            "--test-type",
+            "--noerrdialogs",
+            "--disable-infobars",
+            "--disable-session-crashed-bubble",
+            "--window-position=0,0",
+            "--window-size=1920,1080",
+        ] {
+            assert!(
+                spec.args.iter().any(|a| a == required),
+                "missing expected X11 kiosk arg {required} in {:?}",
+                spec.args
+            );
+        }
+
+        // Headless mode (`x11_display: None`) keeps `--headless=new` without X11 kiosk flags.
+        let headless_cfg = ChromiumLaunchConfig::hardened("https://app.internal/");
+        let headless_spec = build_chromium_launch_spec(&headless_cfg).unwrap();
+        assert!(headless_spec.args.iter().any(|a| a == "--headless=new"));
+        for x11_only in [
+            "--ozone-platform=x11",
+            "--kiosk",
+            "--test-type",
+            "--noerrdialogs",
+            "--disable-infobars",
+            "--disable-session-crashed-bubble",
+            "--window-position=0,0",
+        ] {
+            assert!(
+                !headless_spec.args.iter().any(|a| a == x11_only),
+                "unexpected X11-only arg {x11_only} in headless spec {:?}",
+                headless_spec.args
+            );
+        }
     }
 
     fn make_flv_header() -> Vec<u8> {

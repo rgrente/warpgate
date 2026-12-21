@@ -1242,9 +1242,62 @@ fn chromium_launch_spec_enforces_hardening_invariants() {
             .any(|a| a.starts_with("--remote-debugging-port")),
         "Chromium args must NEVER open a loopback CDP listener"
     );
+    assert!(spec.args.iter().any(|a| a == "--headless=new"));
+    for x11_only in [
+        "--ozone-platform=x11",
+        "--kiosk",
+        "--test-type",
+        "--noerrdialogs",
+        "--disable-infobars",
+        "--disable-session-crashed-bubble",
+        "--window-position=0,0",
+    ] {
+        assert!(
+            !spec.args.iter().any(|a| a == x11_only),
+            "headless Chromium args must not include X11-only flag {x11_only}"
+        );
+    }
     assert_eq!(
         spec.args.last().map(String::as_str),
         Some("https://app.internal.example/")
+    );
+
+    // X11 mode (`x11_display: Some(":99")`) launches chromeless `--kiosk` without `--headless=new`
+    // while preserving all hardening invariants.
+    let mut x11_cfg = cfg.clone();
+    x11_cfg.x11_display = Some(":99".to_owned());
+    let x11_spec = build_chromium_launch_spec(&x11_cfg).unwrap();
+    assert_eq!(x11_spec.x11_display.as_deref(), Some(":99"));
+    assert!(!x11_spec.args.iter().any(|a| a == "--headless=new"));
+    for required in [
+        "--remote-debugging-pipe",
+        "--ozone-platform=x11",
+        "--kiosk",
+        "--test-type",
+        "--noerrdialogs",
+        "--disable-infobars",
+        "--disable-session-crashed-bubble",
+        "--window-position=0,0",
+        "--window-size=1920,1080",
+    ] {
+        assert!(
+            x11_spec.args.iter().any(|a| a == required),
+            "X11 Chromium args missing required flag {required}"
+        );
+    }
+    assert!(
+        !x11_spec
+            .args
+            .iter()
+            .any(|a| a.contains("--ignore-certificate-errors")),
+        "X11 Chromium args must NEVER include --ignore-certificate-errors"
+    );
+    assert!(
+        !x11_spec
+            .args
+            .iter()
+            .any(|a| a.starts_with("--remote-debugging-port")),
+        "X11 Chromium args must NEVER open a loopback CDP listener"
     );
 
     // Reject root UID/GID.
