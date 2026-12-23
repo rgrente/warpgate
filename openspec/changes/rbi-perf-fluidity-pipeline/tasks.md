@@ -71,13 +71,13 @@
 *Starts only after `GATE-3c` (accepted `2026-12-21T17:53:11Z`). Executed exclusively on dedicated feature branch **`feat/rbi-perf-fluidity`** (continuing from `f68c413f`, zero push/merge to `integration/v032` before Romain's explicit `GO`) with preview deployment on `rbi-minimal` (`https://10.10.10.33:18892`). Tracked in detail in `openspec/changes/rbi-dynamic-viewport-resize/tasks.md` (`Gate 1.2b-SEC` + `Lots 1.2b-A..C`), reconciled with `60 fps` `FlvH264AuReader`, chromeless X11 `--kiosk`, single-navigation `about:blank` Chromium launch, and `--warm-pool-size 1`.*
 
 - [x] **P1.1** Complete `openspec/changes/rbi-dynamic-viewport-resize` (`Gate 1.2b-SEC`, `1.2b-A`, `1.2b-B`, `1.2b-C`) + single-navigation `about:blank` startup and `--warm-pool-size 1` on `feat/rbi-perf-fluidity`, redeploying `https://10.10.10.33:18892` (`rbi-minimal`) for Romain's real validation (`GATE-4`). *(Evidence: `MEA-173` `PASS`, `MEA-174` `205a4d9c`, `MEA-175` `ebeac5ca`, `MEA-176` `191c54d1` + `d674e944` on `origin/feat/rbi-perf-fluidity`, `test-rbi` `156/156`, `test-http` `82/82`, `biome ci` + `svelte-check`, guest OCI `sha256:0d8197082ad371642536da06ecf0b24cc2e344ed30946f0a4085eb2b7267f81f`, Kata 4.4.0 E2E live on `https://10.10.10.33:18892` with `--warm-pool-size 1` `spawn_ms=0` `first_frame_ms=1360`, live `60 fps` resize `960×600->1600×900`, crisp HiDPI `1280×720` @ `dpr=2.0` -> `1920×1080` `effective_dpr=1.5` & `1:1` click hit-test)*
-- [ ] **GATE-4 (Romain)** Hands-on HiDPI & live window-resize validation on `https://10.10.10.33:18892` and explicit GO before deciding/launching Step 5 (`Vague P2`).
+- [x] **GATE-4 (Romain)** Hands-on HiDPI & live window-resize validation on `https://10.10.10.33:18892` and explicit GO before deciding/launching Step 5 (`Vague P2`). *(Evidence: validated & accepted by Romain on `MEA-163` confirmation gate `5f3f8316-56c5-4071-898d-7820a12a7e33` — `GO Convergence finale sur integration/v032` — at `2026-12-23T13:45:17Z`; Step 5 / `Vague P2` not requested and kept optional/deferred)*
 
 ---
 
-## Step 5 (`Vague P2` — Conditional Structural Stream) — In-Guest `XDamage` + `XShmGetImage` + `libx264` 60 fps
+## Step 5 (`Vague P2` — Optional / Deferred Structural Stream) — In-Guest `XDamage` + `XShmGetImage` + `libx264` 60 fps
 
-*Starts only if Romain requests further structural fluidification beyond P0+P1 (`~42–58 ms @ 30 fps` → `~22–34 ms @ 60 fps` with `< 15 ms` on-demand IDR); requires its own dedicated OpenSpec change and dedicated `feat/*` branch prior to Dev.*
+*Deferred after `GATE-4` (`2026-12-23T13:45:17Z`): Romain approved direct final convergence of `Vague P0 (60 fps chromeless)` + `Vague P1 (dynamic resize, HiDPI & warm-pool)` onto `integration/v032`. Kept only as an optional future structural enhancement (`0 %` idle encoder CPU & `< 15 ms` on-demand IDR without `ffmpeg` subprocess).*
 
 - [ ] **P2.1** Author & validate dedicated OpenSpec change `rbi-xdamage-inproc-h264` (`xcb-shm` + `XDamage` event-driven capture + FFI `libx264` + `ForceKeyframe` RPC), execute Dev lots on dedicated `feat/*` branch, and deploy on `rbi-minimal` (`https://10.10.10.33:18892`) for final human validation.
 
