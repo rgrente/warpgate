@@ -53,4 +53,4 @@
 ## Human Validation (`GATE-4`) & Final Convergence onto `integration/v032`
 
 - [x] **GATE-4 (Romain)** Hands-on live resize (`60 fps`), HiDPI (`1:1` click alignment) & `--warm-pool-size 1` validation on `https://10.10.10.33:18892` and explicit GO for final convergence onto `integration/v032`. *(Evidence: validated & accepted by Romain on `MEA-163` confirmation gate `5f3f8316-56c5-4071-898d-7820a12a7e33` — `GO Convergence finale sur integration/v032` — at `2026-12-23T13:45:17Z`)*
-- [ ] **CONV-1.2b** Fast-forward human-validated `origin/feat/rbi-perf-fluidity` (`d674e944`) onto `origin/integration/v032` (`0` OpenSpec files in code tree, all verification checks green).
+- [x] **CONV-1.2b** Fast-forward human-validated `origin/feat/rbi-perf-fluidity` (`d674e944`) onto `origin/integration/v032` (`0` OpenSpec files in code tree, all verification checks green). *(Evidence: `MEA-177`, strict `--ff-only` push on `rgrente/warpgate` `origin/integration/v032` `ad070ef3 -> d674e944`, `test-rbi` `156/156`, `test-http` `82/82`, `biome ci` + `svelte-check` `0` errors/warnings, `Cranky.toml` clippy `0` deny, `0` OpenSpec artifacts in code tree)*

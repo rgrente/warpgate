@@ -87,4 +87,4 @@
 
 *Executed ONLY after Romain's explicit human `GO` on the validated `feat/*` head.*
 
-- [ ] **CONV-1** Fast-forward / merge the human-validated `feat/rbi-perf-fluidity` head onto `origin/integration/v032` (`0` OpenSpec files in code tree, all CI/lint/test gates green).
+- [x] **CONV-1** Fast-forward / merge the human-validated `feat/rbi-perf-fluidity` head onto `origin/integration/v032` (`0` OpenSpec files in code tree, all CI/lint/test gates green). *(Evidence: `MEA-177`, strict `--ff-only` push on `rgrente/warpgate` `origin/integration/v032` `ad070ef3 -> d674e944`, `test-rbi` `156/156`, `test-http` `82/82`, `biome ci` + `svelte-check` `220` files `0` errors/warnings, `Cranky.toml` clippy `0` deny, `0` OpenSpec artifacts in code tree, `0` writes to `upstream`/`main`)*
